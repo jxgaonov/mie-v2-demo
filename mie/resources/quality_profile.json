@@ -1,0 +1,10 @@
+{
+  "version": "quality-demo-1",
+  "metric_size": 960,
+  "focus_roi": [0.12, 0.12, 0.88, 0.88],
+  "blur_floor": 12.0,
+  "bright_clip_fraction": 0.45,
+  "dark_clip_fraction": 0.45,
+  "glare_region_limit": 0.28,
+  "retake_evidence_rules": ["SEVERE_BLUR", "SEVERE_EXPOSURE", "REQUIRED_REGION_OUT_OF_FRAME"]
+}

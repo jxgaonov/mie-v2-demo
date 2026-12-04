@@ -1,0 +1,17 @@
+{
+  "model_id": "best",
+  "file": "best.onnx",
+  "input_size": 640,
+  "color_space": "RGB",
+  "layout": "NCHW",
+  "letterbox": true,
+  "normalized": true,
+  "pad_value": 114,
+  "score_threshold": 0.25,
+  "iou_threshold": 0.5,
+  "max_candidates": 12,
+  "embedded_nms": false,
+  "output_coord": "model_xyxy",
+  "classes": ["supplier", "tpx"],
+  "notes": "若模型输出三类，把 classes 改为 [\"supplier\", \"stk\", \"ppr\"]。两类模型的 tpx 由码协议再分成 stk 或 ppr。"
+}

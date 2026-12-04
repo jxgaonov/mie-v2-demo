@@ -1,0 +1,13 @@
+{
+  "version": "geometry-demo-1",
+  "expand_ratio": 0.03,
+  "expand_px_cap": 48,
+  "max_canvas_side": 1600,
+  "max_canvas_pixels": 2500000,
+  "affine_tilt_deg": 5.0,
+  "mapping_error_px": 2.0,
+  "code_cover_min": 0.95,
+  "code_iou_merge": 0.80,
+  "neutral_bgr": [114, 114, 114],
+  "min_safe_pixels": 64
+}

@@ -1,0 +1,747 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from mie.domain.common import freeze, sha256_bytes, utc_now
+from mie.imaging.decode import bgr_to_png
+from mie.persistence.db import dumps, loads
+
+
+class Repository:
+    def __init__(self, db, assets_dir: Path, task_dir: Path) -> None:
+        self.db = db
+        self.assets_dir = Path(assets_dir)
+        self.task_dir = Path(task_dir)
+
+    def store_bytes(self, data: bytes, suffix: str, caller_id: str) -> str:
+        digest = sha256_bytes(data)
+        path = self.asset_path(digest, suffix)
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_bytes(data)
+            tmp.replace(path)
+        self.db.write(
+            lambda conn: conn.execute(
+                "INSERT OR IGNORE INTO asset_grants (asset_id, caller_id, suffix) VALUES (?, ?, ?)",
+                (digest, caller_id, suffix),
+            )
+        )
+        return digest
+
+    def store_image(self, bgr, caller_id: str) -> str:
+        return self.store_bytes(bgr_to_png(bgr), ".png", caller_id)
+
+    def grant_ok(self, asset_id: str, caller_id: str) -> bool:
+        def op(conn):
+            row = conn.execute(
+                "SELECT 1 FROM asset_grants WHERE asset_id=? AND caller_id=?",
+                (asset_id, caller_id),
+            ).fetchone()
+            return row is not None
+
+        return self.db.read(op)
+
+    def asset_path(self, asset_id: str, suffix: str) -> Path:
+        return self.assets_dir / asset_id[:2] / f"{asset_id}{suffix}"
+
+    def find_asset_file(self, asset_id: str) -> Path | None:
+        folder = self.assets_dir / asset_id[:2]
+        if not folder.exists():
+            return None
+        matches = list(folder.glob(f"{asset_id}.*"))
+        matches = [p for p in matches if not p.name.endswith(".tmp")]
+        return matches[0] if matches else None
+
+    def write_json(self, task_id: str, name: str, payload: Any) -> str:
+        folder = self.task_dir / task_id
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / name
+        data = json.dumps(freeze(payload), ensure_ascii=False, indent=2).encode("utf-8")
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(path)
+        return str(path)
+
+    def read_json(self, ref: str | None) -> Any:
+        if not ref:
+            return None
+        path = Path(ref)
+        if not path.exists():
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def insert_task(self, row: dict, images: list[dict]) -> None:
+        def op(conn):
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                  task_id, caller_id, req_digest, business_type, status, created_at, accepted_at,
+                  deadline_at, run_attempt, profile_snapshot_json, order_snapshot_json, config_json, meta_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                """,
+                (
+                    row["task_id"],
+                    row["caller_id"],
+                    row["req_digest"],
+                    row["business_type"],
+                    row["status"],
+                    row["created_at"],
+                    row["accepted_at"],
+                    row.get("deadline_at"),
+                    dumps(row["profile_snapshot"]),
+                    dumps(row.get("order_snapshot")),
+                    dumps(row["config"]),
+                    dumps(row.get("meta") or {}),
+                ),
+            )
+            for image in images:
+                conn.execute(
+                    """
+                    INSERT INTO task_images (
+                      raw_image_id, task_id, image_index, asset_ref, normalized_ref, sha256, mime,
+                      width, height, encoded_size, exif_orientation, encoded_to_raw_json, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        image["raw_image_id"],
+                        row["task_id"],
+                        image["image_index"],
+                        image["asset_ref"],
+                        image["normalized_ref"],
+                        image["sha256"],
+                        image["mime"],
+                        image["width"],
+                        image["height"],
+                        image["encoded_size"],
+                        image["exif_orientation"],
+                        dumps(image["encoded_to_raw"]),
+                        "REGISTERED",
+                    ),
+                )
+
+        self.db.write(op)
+
+    def get_task(self, task_id: str, caller_id: str | None = None) -> dict | None:
+        def op(conn):
+            if caller_id:
+                row = conn.execute(
+                    "SELECT * FROM tasks WHERE task_id=? AND caller_id=?",
+                    (task_id, caller_id),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            return _task(row) if row else None
+
+        return self.db.read(op)
+
+    def find_digest(self, caller_id: str, digest: str) -> dict | None:
+        def op(conn):
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE caller_id=? AND req_digest=?",
+                (caller_id, digest),
+            ).fetchone()
+            return _task(row) if row else None
+
+        return self.db.read(op)
+
+    def list_images(self, task_id: str) -> list[dict]:
+        def op(conn):
+            rows = conn.execute(
+                "SELECT * FROM task_images WHERE task_id=? ORDER BY image_index",
+                (task_id,),
+            ).fetchall()
+            return [_image(r) for r in rows]
+
+        return self.db.read(op)
+
+    def update_image_quality(self, raw_image_id: str, quality_status: str) -> None:
+        self.db.write(
+            lambda conn: conn.execute(
+                "UPDATE task_images SET quality_status=?, status=? WHERE raw_image_id=?",
+                (quality_status, quality_status, raw_image_id),
+            )
+        )
+
+    def insert_stage(self, row: dict) -> None:
+        self.db.write(lambda conn: _insert_stage(conn, row))
+
+    def set_stage_status(self, task_id: str, stage_id: str, revision: int, status: str, *, only_from: str = "BLOCKED") -> None:
+        self.db.write(
+            lambda conn: conn.execute(
+                """
+                UPDATE demo_stages SET status=?
+                WHERE task_id=? AND stage_id=? AND stage_revision=? AND status=?
+                """,
+                (status, task_id, stage_id, revision, only_from),
+            )
+        )
+
+    def latest_stage(self, task_id: str, stage_id: str) -> dict | None:
+        def op(conn):
+            row = conn.execute(
+                """
+                SELECT * FROM demo_stages
+                WHERE task_id=? AND stage_id=?
+                ORDER BY stage_revision DESC LIMIT 1
+                """,
+                (task_id, stage_id),
+            ).fetchone()
+            return _stage(row) if row else None
+
+        return self.db.read(op)
+
+    def list_stages(self, task_id: str) -> list[dict]:
+        def op(conn):
+            rows = conn.execute(
+                """
+                SELECT s.* FROM demo_stages s
+                JOIN (
+                  SELECT stage_id, MAX(stage_revision) AS rev
+                  FROM demo_stages WHERE task_id=? GROUP BY stage_id
+                ) c ON s.stage_id=c.stage_id AND s.stage_revision=c.rev
+                WHERE s.task_id=?
+                """,
+                (task_id, task_id),
+            ).fetchall()
+            return [_stage(r) for r in rows]
+
+        return self.db.read(op)
+
+    def claim_stage(self, task_id: str, stage_id: str, revision: int, token: str, run_attempt: int) -> bool:
+        def op(conn):
+            cur = conn.execute(
+                """
+                UPDATE demo_stages
+                SET status='RUNNING', claim_token=?, run_attempt=?, started_at=?
+                WHERE task_id=? AND stage_id=? AND stage_revision=?
+                  AND status IN ('READY', 'FAILED', 'STALE')
+                """,
+                (token, run_attempt, utc_now(), task_id, stage_id, revision),
+            )
+            return cur.rowcount == 1
+
+        return self.db.write(op)
+
+    def finish_stage(self, task_id: str, stage_id: str, revision: int, token: str, result: dict) -> bool:
+        def op(conn):
+            cur = conn.execute(
+                """
+                UPDATE demo_stages
+                SET status=?, output_ref=?, warnings_json=?, reason=?, queue_ms=?, execution_ms=?,
+                    finished_at=?, dispatches_json=?, claim_token=NULL
+                WHERE task_id=? AND stage_id=? AND stage_revision=? AND claim_token=? AND status='RUNNING'
+                """,
+                (
+                    result["status"],
+                    result.get("output_ref"),
+                    dumps(result.get("warnings") or []),
+                    result.get("reason"),
+                    result.get("queue_ms"),
+                    result.get("execution_ms"),
+                    utc_now(),
+                    dumps(result.get("dispatches") or []),
+                    task_id,
+                    stage_id,
+                    revision,
+                    token,
+                ),
+            )
+            if cur.rowcount != 1:
+                return False
+            conn.execute(
+                """
+                INSERT INTO stage_events (
+                  event_id, task_id, run_attempt, stage, stage_revision, status, duration_ms,
+                  warnings_json, payload_ref, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    result["event_id"],
+                    task_id,
+                    result.get("run_attempt"),
+                    stage_id,
+                    revision,
+                    result["status"],
+                    result.get("execution_ms"),
+                    dumps(result.get("warnings") or []),
+                    result.get("output_ref"),
+                    utc_now(),
+                ),
+            )
+            return True
+
+        return self.db.write(op)
+
+    def stale_downstream(self, task_id: str, stage_ids: list[str]) -> None:
+        def op(conn):
+            for stage_id in stage_ids:
+                row = conn.execute(
+                    """
+                    SELECT * FROM demo_stages WHERE task_id=? AND stage_id=?
+                    ORDER BY stage_revision DESC LIMIT 1
+                    """,
+                    (task_id, stage_id),
+                ).fetchone()
+                if row is None:
+                    continue
+                if row["status"] in {"BLOCKED", "READY"} and row["output_ref"] is None and row["stage_revision"] == 1:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO demo_stages (
+                      task_id, stage_id, stage_revision, status, prerequisites_json, warnings_json, reason, dispatches_json
+                    ) VALUES (?, ?, ?, 'STALE', ?, '[]', 'UPSTREAM_RERUN', '[]')
+                    """,
+                    (task_id, stage_id, row["stage_revision"] + 1, row["prerequisites_json"]),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO stage_events (
+                      event_id, task_id, stage, stage_revision, status, warnings_json, payload_ref, created_at
+                    ) VALUES (?, ?, ?, ?, 'STALE', '[]', ?, ?)
+                    """,
+                    (f"evt-{task_id}-{stage_id}-{row['stage_revision']}", task_id, stage_id, row["stage_revision"], row["output_ref"], utc_now()),
+                )
+
+        self.db.write(op)
+
+    def bump_stage(self, task_id: str, stage_id: str) -> dict:
+        def op(conn):
+            row = conn.execute(
+                """
+                SELECT * FROM demo_stages WHERE task_id=? AND stage_id=?
+                ORDER BY stage_revision DESC LIMIT 1
+                """,
+                (task_id, stage_id),
+            ).fetchone()
+            revision = row["stage_revision"] + 1
+            conn.execute(
+                """
+                INSERT INTO demo_stages (
+                  task_id, stage_id, stage_revision, status, prerequisites_json, warnings_json, dispatches_json
+                ) VALUES (?, ?, ?, 'READY', ?, '[]', '[]')
+                """,
+                (task_id, stage_id, revision, row["prerequisites_json"]),
+            )
+            fresh = conn.execute(
+                "SELECT * FROM demo_stages WHERE task_id=? AND stage_id=? AND stage_revision=?",
+                (task_id, stage_id, revision),
+            ).fetchone()
+            return _stage(fresh)
+
+        return self.db.write(op)
+
+    def set_task_status(self, task_id: str, status: str, **fields) -> None:
+        keys = ["status=?"]
+        values: list[Any] = [status]
+        for key, value in fields.items():
+            keys.append(f"{key}=?")
+            values.append(value)
+        values.append(task_id)
+        self.db.write(lambda conn: conn.execute(f"UPDATE tasks SET {', '.join(keys)} WHERE task_id=?", values))
+
+    def update_meta(self, task_id: str, mutator) -> dict:
+        def op(conn):
+            row = conn.execute("SELECT meta_json FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            meta = loads(row["meta_json"], {})
+            mutator(meta)
+            conn.execute("UPDATE tasks SET meta_json=? WHERE task_id=?", (dumps(meta), task_id))
+            return meta
+
+        return self.db.write(op)
+
+    def next_counter(self, task_id: str, name: str, start: int = 1) -> int:
+        holder = {}
+
+        def mutate(meta):
+            counters = meta.setdefault("counters", {})
+            value = int(counters.get(name, start - 1)) + 1
+            counters[name] = value
+            holder["value"] = value
+
+        self.update_meta(task_id, mutate)
+        return holder["value"]
+
+    def save_result(self, task_id: str, revision: int, response: dict, trace_ref: str) -> None:
+        def op(conn):
+            conn.execute(
+                """
+                INSERT INTO task_results (task_id, revision, response_json, trace_manifest_ref, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(task_id, revision) DO UPDATE SET
+                  response_json=excluded.response_json,
+                  trace_manifest_ref=excluded.trace_manifest_ref
+                """,
+                (task_id, revision, dumps(response), trace_ref, utc_now()),
+            )
+
+        self.db.write(op)
+
+    def latest_result(self, task_id: str) -> dict | None:
+        def op(conn):
+            row = conn.execute(
+                "SELECT * FROM task_results WHERE task_id=? ORDER BY revision DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "task_id": row["task_id"],
+                "revision": row["revision"],
+                "response": json.loads(row["response_json"]),
+                "trace_manifest_ref": row["trace_manifest_ref"],
+                "created_at": row["created_at"],
+            }
+
+        return self.db.read(op)
+
+    def list_events(self, task_id: str) -> list[dict]:
+        def op(conn):
+            rows = conn.execute(
+                "SELECT * FROM stage_events WHERE task_id=? ORDER BY created_at",
+                (task_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+        return self.db.read(op)
+
+    def insert_outbox(self, event_id: str, dedupe_key: str, task_id: str, payload: dict) -> None:
+        self.db.write(
+            lambda conn: conn.execute(
+                """
+                INSERT OR IGNORE INTO outbox (event_id, dedupe_key, event_type, task_id, payload_json, status, attempt, next_at)
+                VALUES (?, ?, 'archive', ?, ?, 'PENDING', 0, ?)
+                """,
+                (event_id, dedupe_key, task_id, dumps(payload), utc_now()),
+            )
+        )
+
+    def claim_outbox(self, limit: int = 5) -> list[dict]:
+        def op(conn):
+            rows = conn.execute(
+                """
+                SELECT * FROM outbox WHERE status='PENDING' ORDER BY next_at LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            claimed = []
+            for row in rows:
+                cur = conn.execute(
+                    "UPDATE outbox SET status='LEASED', attempt=attempt+1, lease_until=? WHERE event_id=? AND status='PENDING'",
+                    (utc_now(), row["event_id"]),
+                )
+                if cur.rowcount == 1:
+                    claimed.append(dict(row))
+            return claimed
+
+        return self.db.write(op)
+
+    def complete_outbox(self, event_id: str) -> None:
+        self.db.write(lambda conn: conn.execute("UPDATE outbox SET status='DONE', last_error=NULL WHERE event_id=?", (event_id,)))
+
+    def fail_outbox(self, event_id: str, error: str) -> None:
+        self.db.write(
+            lambda conn: conn.execute(
+                "UPDATE outbox SET status='PENDING', last_error=?, next_at=? WHERE event_id=?",
+                (error, utc_now(), event_id),
+            )
+        )
+
+    def insert_review_case(self, review_id: str, task_id: str, revision: int, target_key: str) -> None:
+        self.db.write(
+            lambda conn: conn.execute(
+                """
+                INSERT OR IGNORE INTO review_cases (review_id, task_id, base_revision, target_key, status, created_at)
+                VALUES (?, ?, ?, ?, 'OPEN', ?)
+                """,
+                (review_id, task_id, revision, target_key, utc_now()),
+            )
+        )
+
+    def add_review_event(self, event: dict) -> tuple[str, dict | None]:
+        """返回 created 或 replay。修订不一致时返回 conflict。"""
+
+        def op(conn):
+            existing = conn.execute(
+                "SELECT * FROM review_events WHERE idempotency_key=?",
+                (event["idempotency_key"],),
+            ).fetchone()
+            if existing:
+                return "replay", dict(existing)
+            latest = conn.execute(
+                "SELECT MAX(revision) AS rev FROM task_results WHERE task_id=?",
+                (event["task_id"],),
+            ).fetchone()
+            current = latest["rev"] if latest and latest["rev"] is not None else None
+            if current is None or int(event["base_revision"]) != int(current):
+                return "conflict", {"current_revision": current}
+            conn.execute(
+                """
+                INSERT INTO review_events (
+                  event_id, task_id, idempotency_key, base_revision, target_key, reviewer_id, outcome,
+                  corrected_value, evidence_ref, raw_image_id, label_id, field_key, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event["event_id"],
+                    event["task_id"],
+                    event["idempotency_key"],
+                    event["base_revision"],
+                    event["target_key"],
+                    event["reviewer_id"],
+                    event["outcome"],
+                    event.get("corrected_value"),
+                    event.get("evidence_ref"),
+                    event.get("raw_image_id"),
+                    event.get("label_id"),
+                    event.get("field_key"),
+                    utc_now(),
+                ),
+            )
+            return "created", None
+
+        return self.db.write(op)
+
+    def list_reviews(self, task_id: str) -> list[dict]:
+        def op(conn):
+            rows = conn.execute(
+                "SELECT * FROM review_events WHERE task_id=? ORDER BY created_at",
+                (task_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+        return self.db.read(op)
+
+    def ocr_get_by_key(self, key: str) -> dict | None:
+        def op(conn):
+            row = conn.execute("SELECT * FROM ocr_dispatches WHERE dispatch_key=?", (key,)).fetchone()
+            return dict(row) if row else None
+
+        return self.db.read(op)
+
+    def ocr_insert(self, row: dict) -> None:
+        self.db.write(
+            lambda conn: conn.execute(
+                """
+                INSERT INTO ocr_dispatches (
+                  request_id, dispatch_key, kind, task_id, raw_image_id, label_id, stage_id, stage_revision,
+                  run_attempt, state, device, input_ref, enqueue_seq, queued_at, deadline_at, reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row["request_id"],
+                    row["dispatch_key"],
+                    row["kind"],
+                    row["task_id"],
+                    row.get("raw_image_id"),
+                    row.get("label_id"),
+                    row["stage_id"],
+                    row["stage_revision"],
+                    row["run_attempt"],
+                    row["state"],
+                    row.get("device"),
+                    row.get("input_ref"),
+                    row["enqueue_seq"],
+                    row["queued_at"],
+                    row.get("deadline_at"),
+                    row.get("reason"),
+                ),
+            )
+        )
+
+    def ocr_update(self, request_id: str, **fields) -> None:
+        keys = []
+        values = []
+        for key, value in fields.items():
+            keys.append(f"{key}=?")
+            values.append(value)
+        values.append(request_id)
+        self.db.write(lambda conn: conn.execute(f"UPDATE ocr_dispatches SET {', '.join(keys)} WHERE request_id=?", values))
+
+    def ocr_pending_count(self, kind_group: str) -> int:
+        def op(conn):
+            if kind_group == "FIRST_READ":
+                kinds = ("FIRST_READ",)
+            else:
+                kinds = ("BATCH_REREAD", "ROLE_SCORE_OCR")
+            q = ",".join("?" * len(kinds))
+            row = conn.execute(
+                f"SELECT COUNT(*) AS n FROM ocr_dispatches WHERE kind IN ({q}) AND state IN ('QUEUED','RUNNING')",
+                kinds,
+            ).fetchone()
+            return int(row["n"])
+
+        return self.db.read(op)
+
+    def ocr_inflight_for_task(self, task_id: str) -> int:
+        def op(conn):
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM ocr_dispatches
+                WHERE task_id=? AND kind='FIRST_READ' AND state IN ('QUEUED','RUNNING')
+                """,
+                (task_id,),
+            ).fetchone()
+            return int(row["n"])
+
+        return self.db.read(op)
+
+    def vlm_active(self, task_id: str, raw_image_id: str, run_attempt: int) -> dict | None:
+        def op(conn):
+            row = conn.execute(
+                """
+                SELECT * FROM vlm_dispatches
+                WHERE task_id=? AND raw_image_id=? AND run_attempt=? AND quota_reserved=1
+                  AND state IN ('QUEUED','RUNNING','DONE','FAILED','TIMED_OUT')
+                ORDER BY enqueue_seq DESC LIMIT 1
+                """,
+                (task_id, raw_image_id, run_attempt),
+            ).fetchone()
+            return dict(row) if row else None
+
+        return self.db.read(op)
+
+    def vlm_pending_count(self) -> int:
+        def op(conn):
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM vlm_dispatches WHERE state IN ('QUEUED','RUNNING')"
+            ).fetchone()
+            return int(row["n"])
+
+        return self.db.read(op)
+
+    def vlm_insert(self, row: dict) -> None:
+        self.db.write(
+            lambda conn: conn.execute(
+                """
+                INSERT INTO vlm_dispatches (
+                  request_id, task_id, raw_image_id, run_attempt, purpose, stage_id, stage_revision,
+                  state, priority, enqueue_seq, quota_reserved, queued_at, deadline_at, reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row["request_id"],
+                    row["task_id"],
+                    row["raw_image_id"],
+                    row["run_attempt"],
+                    row["purpose"],
+                    row["stage_id"],
+                    row["stage_revision"],
+                    row["state"],
+                    row["priority"],
+                    row["enqueue_seq"],
+                    row["quota_reserved"],
+                    row["queued_at"],
+                    row.get("deadline_at"),
+                    row.get("reason"),
+                ),
+            )
+        )
+
+    def vlm_update(self, request_id: str, **fields) -> None:
+        keys = []
+        values = []
+        for key, value in fields.items():
+            keys.append(f"{key}=?")
+            values.append(value)
+        values.append(request_id)
+        self.db.write(lambda conn: conn.execute(f"UPDATE vlm_dispatches SET {', '.join(keys)} WHERE request_id=?", values))
+
+    def list_dispatches(self, task_id: str) -> dict:
+        def op(conn):
+            ocr = conn.execute("SELECT * FROM ocr_dispatches WHERE task_id=? ORDER BY enqueue_seq", (task_id,)).fetchall()
+            vlm = conn.execute("SELECT * FROM vlm_dispatches WHERE task_id=? ORDER BY enqueue_seq", (task_id,)).fetchall()
+            return {"ocr": [dict(r) for r in ocr], "vlm": [dict(r) for r in vlm]}
+
+        return self.db.read(op)
+
+
+def _insert_stage(conn, row: dict) -> None:
+    conn.execute(
+        """
+        INSERT INTO demo_stages (
+          task_id, stage_id, stage_revision, status, prerequisites_json, warnings_json, reason,
+          output_ref, queue_ms, execution_ms, dispatches_json, started_at, finished_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            row["task_id"],
+            row["stage_id"],
+            row["stage_revision"],
+            row["status"],
+            dumps(row.get("prerequisites") or []),
+            dumps(row.get("warnings") or []),
+            row.get("reason"),
+            row.get("output_ref"),
+            row.get("queue_ms"),
+            row.get("execution_ms"),
+            dumps(row.get("dispatches") or []),
+            row.get("started_at"),
+            row.get("finished_at"),
+        ),
+    )
+
+
+def _task(row) -> dict:
+    return {
+        "task_id": row["task_id"],
+        "caller_id": row["caller_id"],
+        "req_digest": row["req_digest"],
+        "business_type": row["business_type"],
+        "status": row["status"],
+        "created_at": row["created_at"],
+        "accepted_at": row["accepted_at"],
+        "deadline_at": row["deadline_at"],
+        "lease_until": row["lease_until"],
+        "run_attempt": row["run_attempt"],
+        "active_run": row["active_run"],
+        "run_mode": row["run_mode"],
+        "profile_snapshot": loads(row["profile_snapshot_json"], {}),
+        "order_snapshot": loads(row["order_snapshot_json"], None),
+        "config": loads(row["config_json"], {}),
+        "verification_status": row["verification_status"],
+        "meta": loads(row["meta_json"], {}),
+    }
+
+
+def _image(row) -> dict:
+    return {
+        "raw_image_id": row["raw_image_id"],
+        "task_id": row["task_id"],
+        "image_index": row["image_index"],
+        "asset_ref": row["asset_ref"],
+        "normalized_ref": row["normalized_ref"],
+        "sha256": row["sha256"],
+        "mime": row["mime"],
+        "width": row["width"],
+        "height": row["height"],
+        "encoded_size": row["encoded_size"],
+        "exif_orientation": row["exif_orientation"],
+        "encoded_to_raw": loads(row["encoded_to_raw_json"], []),
+        "quality_status": row["quality_status"],
+        "status": row["status"],
+    }
+
+
+def _stage(row) -> dict:
+    return {
+        "task_id": row["task_id"],
+        "stage_id": row["stage_id"],
+        "stage_revision": row["stage_revision"],
+        "status": row["status"],
+        "prerequisites": loads(row["prerequisites_json"], []),
+        "input_refs": row["input_refs"],
+        "output_ref": row["output_ref"],
+        "warnings": loads(row["warnings_json"], []),
+        "reason": row["reason"],
+        "queue_ms": row["queue_ms"],
+        "execution_ms": row["execution_ms"],
+        "claim_token": row["claim_token"],
+        "run_attempt": row["run_attempt"],
+        "started_at": row["started_at"],
+        "finished_at": row["finished_at"],
+        "dispatches": loads(row["dispatches_json"], []),
+    }

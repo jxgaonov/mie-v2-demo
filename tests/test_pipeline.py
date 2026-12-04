@@ -1,0 +1,328 @@
+from __future__ import annotations
+
+import base64
+import io
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from mie.api.app import create_app
+from mie.config import Settings
+from mie.evidence import resolve_fields
+from mie.imaging.geometry import apply_point, model_point_to_raw, translate_matrix
+from mie.recognition import extract_fields
+from mie.tools.annotations import export_samples, validate_samples
+from mie.verification import bind_packages, verify
+
+
+@pytest.fixture()
+def client(tmp_path: Path):
+    settings = Settings(
+        data_dir=tmp_path,
+        db_path=tmp_path / "mie.sqlite",
+        assets_dir=tmp_path / "assets",
+        detector_onnx=tmp_path / "missing.onnx",
+        inline_runner=True,
+    )
+    app = create_app(settings)
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+def test_model_point_maps_back_to_raw():
+    raw = model_point_to_raw(200, 273.33, work_w=960, work_h=540, raw_w=1920, raw_h=1080, model_size=640)
+    assert raw == pytest.approx((600, 400), abs=1.0)
+    far = model_point_to_raw(466.67, 423.33, work_w=960, work_h=540, raw_w=1920, raw_h=1080, model_size=640)
+    assert far == pytest.approx((1400, 850), abs=1.0)
+    mapped = apply_point(translate_matrix(580, 380), 44, 63)
+    assert mapped == pytest.approx((624, 443), abs=0.1)
+
+
+def test_receive_is_only_stage_one(client: TestClient):
+    payload = client.get("/v1/demo/appendix-images").json()
+    first = client.post("/v1/tasks", json=payload)
+    assert first.status_code == 201
+    body = first.json()
+    assert len(body["images"]) == 2
+    assert [item["image_index"] for item in body["images"]] == [0, 1]
+    stages = {item["stage_id"]: item["status"] for item in body["stages"]}
+    assert stages["RECEIVE"] == "COMPLETED"
+    assert stages["QUALITY"] == "READY"
+    assert stages["DETECT"] == "BLOCKED"
+    replay = client.post("/v1/tasks", json=payload)
+    assert replay.status_code == 200
+    assert replay.json()["task_id"] == body["task_id"]
+
+
+def test_same_task_id_rejects_different_bytes(client: TestClient):
+    payload = client.get("/v1/demo/appendix-images").json()
+    created = client.post("/v1/tasks", json=payload)
+    task_id = created.json()["task_id"]
+    payload["task_id"] = task_id
+    payload["image_base64"] = [payload["image_base64"][0]]
+    conflict = client.post("/v1/tasks", json=payload)
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "TASK_ID_CONFLICT"
+
+
+def test_bad_image_and_limits(client: TestClient):
+    bad = client.post("/v1/tasks", json=_task(["@@@"], order=False))
+    assert bad.status_code == 400
+    tiny = _png(8, 8)
+    gif = base64.b64encode(b"GIF89a").decode()
+    unsupported = client.post("/v1/tasks", json=_task([gif], order=False))
+    assert unsupported.status_code == 415
+    too_many = client.post("/v1/tasks", json=_task([tiny] * 5, order=False))
+    assert too_many.status_code == 413
+
+
+def test_appendix_run_all_reviews_batch_conflict(client: TestClient):
+    payload = client.get("/v1/demo/appendix-images").json()
+    created = client.post("/v1/tasks", json=payload)
+    task_id = created.json()["task_id"]
+    done = client.post(f"/v1/tasks/{task_id}/run-all")
+    if done.status_code != 200:
+        stages = client.get(f"/v1/tasks/{task_id}/stages").json()
+        pytest.fail(json.dumps(stages, ensure_ascii=False)[:4000])
+    body = done.json()
+    assert body["task_status"] == "DONE"
+    assert body["verification_status"] == "REVIEW"
+    assert body["order_verification"]["material"]["status"] == "MATCH"
+    assert body["order_verification"]["material"]["observed"] == "M-1008"
+    assert body["order_verification"]["batch"]["status"] == "REVIEW"
+    assert body["order_verification"]["batch"]["observed"] is None
+    assert body["order_verification"]["batch"]["reason"] == "BATCH_EVIDENCE_CONFLICT"
+    assert body["images"][0]["label-type"] == "mixed"
+    assert body["images"][0]["processing_status"] == "PARTIAL"
+    assert body["images"][1]["label-type"] == "tpx"
+    assert body["images"][1]["processing_status"] == "COMPLETE"
+    info = body["supplier_label"][0]["label_info"]
+    assert [item["key"] for item in info] == [
+        "material_name", "batch_no", "production_date", "expiry_date", "net_weight", "supplier"
+    ]
+    assert info[0]["value"] == "聚乙烯树脂 HDPE 5502"
+    assert info[1]["value"] is None
+    assert "STK-MAT-20261130-001234" in body["tpx_label"][0]["qr_codes"]
+    assert "PPR-20261130-0009" in body["tpx_label"][1]["qr_codes"]
+    assert body["process_info"]["kie_channel"] == "MIXED"
+    assert body["process_info"]["channel_details"][0]["base_channel"] == "UIE"
+    assert body["raw_image_id"] is None
+
+
+def test_manual_ocr_rerun_keeps_code_branch(client: TestClient):
+    payload = client.get("/v1/demo/appendix-images").json()
+    task_id = client.post("/v1/tasks", json=payload).json()["task_id"]
+    assert client.post(f"/v1/tasks/{task_id}/run-all").status_code == 200
+    calls = client.app.state.engines.ocr.calls
+    stages = {item["stage_id"]: item for item in client.get(f"/v1/tasks/{task_id}/stages").json()["stages"]}
+    stk_rev = stages["STK_CODES"]["stage_revision"]
+    again = client.post(
+        f"/v1/tasks/{task_id}/stages/OCR/execute",
+        json={"expected_revision": stages["OCR"]["stage_revision"], "rerun": False},
+    )
+    assert again.status_code == 202
+    assert client.app.state.engines.ocr.calls == calls
+    rerun = client.post(
+        f"/v1/tasks/{task_id}/stages/OCR/execute",
+        json={"expected_revision": stages["OCR"]["stage_revision"], "rerun": True},
+    )
+    assert rerun.status_code == 202
+    assert client.app.state.engines.ocr.calls == calls + 1
+    after = {item["stage_id"]: item for item in client.get(f"/v1/tasks/{task_id}/stages").json()["stages"]}
+    assert after["STK_CODES"]["stage_revision"] == stk_rev
+    assert after["STK_CODES"]["status"] == "COMPLETED"
+    assert after["EXTRACT"]["status"] == "STALE"
+    assert after["FINALIZE"]["status"] == "STALE"
+
+
+def test_retake_does_not_call_detector(client: TestClient):
+    payload = _task([_png(160, 120, color=128), _sharp_png()], order=True)
+    task_id = client.post("/v1/tasks", json=payload).json()["task_id"]
+    quality = client.post(f"/v1/tasks/{task_id}/stages/QUALITY/execute", json={})
+    assert quality.status_code == 202
+    stages = {item["stage_id"]: item for item in client.get(f"/v1/tasks/{task_id}/stages").json()["stages"]}
+    images = stages["QUALITY"]["outputs"]["images"]
+    assert images[0]["quality_status"] == "RETAKE"
+    assert images[1]["quality_status"] in {"PASS", "PASS_WITH_WARNING"}
+    before = client.app.state.engines.detector.calls
+    client.post(f"/v1/tasks/{task_id}/stages/DETECT/execute", json={})
+    assert client.app.state.engines.detector.calls == before + 1
+
+
+def test_missing_dependency(client: TestClient):
+    payload = client.get("/v1/demo/appendix-images").json()
+    task_id = client.post("/v1/tasks", json=payload).json()["task_id"]
+    denied = client.post(f"/v1/tasks/{task_id}/stages/OCR/execute", json={})
+    assert denied.status_code == 409
+    assert denied.json()["error"]["code"] == "STAGE_DEPENDENCY_MISSING"
+
+
+def test_qr_only_skips_text(client: TestClient):
+    payload = client.get("/v1/demo/appendix-images").json()
+    payload["config"]["qr_only"] = True
+    task_id = client.post("/v1/tasks", json=payload).json()["task_id"]
+    body = client.post(f"/v1/tasks/{task_id}/run-all").json()
+    assert body["process_info"]["kie_channel"] == "SKIPPED"
+    assert body["supplier_label"] == []
+    assert body["verification_status"] == "REVIEW"
+    assert any(item["qr_codes"] for item in body["tpx_label"])
+
+
+def test_review_is_idempotent_and_conflicts(client: TestClient):
+    payload = client.get("/v1/demo/appendix-images").json()
+    task_id = client.post("/v1/tasks", json=payload).json()["task_id"]
+    client.post(f"/v1/tasks/{task_id}/run-all")
+    trace = client.get(f"/v1/tasks/{task_id}/trace").json()
+    revision = trace["result_revision"]
+    review = {
+        "idempotency_key": "rev-1",
+        "based_on_result_revision": revision,
+        "label_id": "L-001",
+        "key": "batch_no",
+        "outcome": "UNRESOLVED",
+    }
+    created = client.post(f"/v1/tasks/{task_id}/reviews", json=review)
+    assert created.status_code == 201
+    replay = client.post(f"/v1/tasks/{task_id}/reviews", json=review)
+    assert replay.status_code == 200
+    review["idempotency_key"] = "rev-2"
+    review["based_on_result_revision"] = revision + 9
+    conflict = client.post(f"/v1/tasks/{task_id}/reviews", json=review)
+    assert conflict.status_code == 409
+
+
+def test_order_number_is_not_a_batch():
+    blocks = [
+        {"block_id": "B1", "text": "订单号：00123", "confidence": 0.95, "polygon_raw": [[0, 0], [10, 0], [10, 10], [0, 10]], "line_id": 0, "column_id": 0},
+        {"block_id": "B2", "text": "LOT: 00128", "confidence": 0.96, "polygon_raw": [[0, 20], [10, 20], [10, 30], [0, 30]], "line_id": 1, "column_id": 0},
+    ]
+    found = extract_fields(blocks, engine="rule-kie", label_bounds=(0, 0, 100, 100))
+    batches = [item["value"] for item in found if item["key"] == "batch_no"]
+    assert batches == ["00128"]
+
+
+def test_conflict_survives_expected_value():
+    candidates = [
+        {"key": "batch_no", "value": "00123", "value_raw": "00123", "engine": "PaddleOCR", "engine_score": 0.9, "evidence_ids": ["E1"], "role_basis": "LOT"},
+        {"key": "batch_no", "value": "00128", "value_raw": "00128", "engine": "PARSeq", "engine_score": 0.9, "evidence_ids": ["E2"], "role_basis": "PARSEQ"},
+    ]
+    resolved = resolve_fields(candidates, required_keys=["batch_no"])
+    assert resolved[0]["status"] == "CONFLICT"
+    assert resolved[0]["value"] is None
+
+
+def test_material_mismatch_skips_batch():
+    profile = {"material_name_map": {}, "tpx_entities": {"STK-1": {"material_code": "M-2009", "package_id": "PKG-1"}}, "package_binding_sources": ["TPX_ENTITY_MAP"]}
+    labels = [{"label_id": "L1", "role": "stk", "role_status": "CONFIRMED", "raw_image_id": "A"}]
+    codes = [{"label_id": "L1", "raw_image_id": "A", "payload": "STK-1", "accepted": True, "evidence_id": "E1"}]
+    binding = bind_packages(labels, codes, profile)
+    snapshot = {"order_id": "O", "order_line_id": "1", "snapshot_version": "1", "source": "TPX", "expected": {"material_code": "M-1008", "batch_mode": "COMPARE", "allowed_batch_nos": ["00123"]}}
+    result = verify(snapshot, {}, binding, profile, identification_only=False)
+    assert result["verification_status"] == "MISMATCH"
+    assert result["batch"]["status"] == "SKIPPED"
+
+
+def test_annotations_reject_bad_span_and_keep_group_together(tmp_path: Path):
+    good = _sample("S1", "LOT: 00123", 5, 10, "00123", "supplier")
+    bad = _sample("S2", "LOT: 00123", 0, 3, "00123", "supplier")
+    unknown = _sample("S3", "LOT: 00123", 5, 10, "00123", "unknown")
+    unknown["sample_id"] = "S3"
+    unknown["group"]["capture_batch"] = "B17"
+    good["group"]["capture_batch"] = "B17"
+    path = tmp_path / "samples.jsonl"
+    path.write_text("\n".join(json.dumps(item, ensure_ascii=False) for item in (good, bad, unknown)) + "\n", encoding="utf-8")
+    errors = validate_samples(path)
+    assert any(item["sample_id"] == "S2" and item["code"] == "SPAN_MISMATCH" for item in errors)
+    clean = tmp_path / "clean.jsonl"
+    third = _sample("S4", "LOT: 00123", 5, 10, "00123", "stk")
+    third["group"] = dict(good["group"])
+    clean.write_text("\n".join(json.dumps(item, ensure_ascii=False) for item in (good, third, unknown)) + "\n", encoding="utf-8")
+    exported = export_samples(clean, "detect", tmp_path / "out")
+    assert exported["ok"]
+    splits = exported["manifest"]["splits"]
+    assert splits["S1"] == splits["S4"]
+    excluded = json.loads((tmp_path / "out" / "excluded.json").read_text(encoding="utf-8"))
+    assert any(item["sample_id"] == "S3" and item["reason"] == "UNKNOWN_ROLE" for item in excluded)
+    assert not (tmp_path / "out" / "train" / "S3.txt").exists()
+    assert not (tmp_path / "out" / "val" / "S3.txt").exists()
+    assert not (tmp_path / "out" / "test" / "S3.txt").exists()
+
+
+def test_gpu_slot_is_single():
+    from mie.adapters import GpuScheduler
+    import threading
+
+    gpu = GpuScheduler(1)
+    current = {"n": 0, "max": 0}
+    lock = threading.Lock()
+
+    def work():
+        ticket = gpu.acquire(0, 2)
+        assert ticket is not None
+        with lock:
+            current["n"] += 1
+            current["max"] = max(current["max"], current["n"])
+        threading.Event().wait(0.05)
+        with lock:
+            current["n"] -= 1
+        gpu.release(ticket)
+
+    threads = [threading.Thread(target=work) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(3)
+    assert current["max"] == 1
+
+
+def _task(images: list[str], order: bool) -> dict:
+    body = {
+        "image_base64": images,
+        "config": {"business_type": "material_preparation_verification", "enable_vlm_fallback": False, "qr_only": False},
+    }
+    if order:
+        body["order_context"] = {"order_id": "ORD-260201", "order_line_id": "10"}
+    return body
+
+
+def _png(width: int, height: int, color: int = 180) -> str:
+    image = Image.new("RGB", (width, height), (color, color, color))
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def _sharp_png() -> str:
+    image = np.full((180, 240, 3), 170, np.uint8)
+    cv2.rectangle(image, (20, 20), (200, 150), (20, 20, 20), 2)
+    for y in range(30, 140, 4):
+        cv2.line(image, (30, y), (190, y), (15, 15, 15), 1)
+    ok, buf = cv2.imencode(".png", image)
+    assert ok
+    return base64.b64encode(buf.tobytes()).decode()
+
+
+def _sample(sample_id: str, text: str, start: int, end: int, value: str, role: str) -> dict:
+    return {
+        "schema_version": 1,
+        "sample_id": sample_id,
+        "image": {"ref": f"{sample_id}.jpg", "sha256": "a" * 64, "width": 400, "height": 300, "space": "exif_normalized_raw"},
+        "group": {"capture_batch": "B1", "material": "M", "supplier": "S"},
+        "review_status": "APPROVED",
+        "instances": [{
+            "instance_id": "L1",
+            "role": role,
+            "role_basis": ["LOT_ANCHOR"],
+            "visible_regions": [{"outer": [[10, 10], [200, 10], [200, 180], [10, 180]], "holes": []}],
+            "occluded_regions": [],
+            "ambiguous_regions": [],
+            "blocks": [{"block_id": "B1", "text": text, "polygon_raw": [[20, 40], [180, 40], [180, 70], [20, 70]], "readability": "READABLE"}],
+            "fields": [{"key": "batch_no", "value_raw": value, "visibility": "VISIBLE", "role_basis": "LOT_ANCHOR_SAME_LINE", "spans": [{"block_id": "B1", "start": start, "end": end}]}],
+        }],
+        "codes": [],
+    }

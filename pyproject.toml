@@ -1,0 +1,32 @@
+[project]
+name = "mie-v2-demo"
+version = "0.1.0"
+description = "MIE 2.0 工厂物料标签识别与订单核验可交互 Demo"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn>=0.32",
+  "pydantic>=2.6",
+  "opencv-python-headless>=4.10",
+  "numpy>=1.26",
+  "pillow>=10.4",
+  "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+onnx = ["onnxruntime>=1.18"]
+dev = ["pytest>=8.2"]
+
+[project.scripts]
+mie = "mie.__main__:main"
+mie-annotations = "mie.tools.annotations:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["mie*"]

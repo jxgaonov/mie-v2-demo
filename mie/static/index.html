@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MIE 2.0 · 物料标签核验</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+  <header class="appbar">
+    <div class="brand">
+      <span class="mark">MIE</span>
+      <h1>物料标签核验</h1>
+      <span class="ver">2.0</span>
+    </div>
+    <div class="appbar-right">
+      <span id="service" class="service" title="服务状态"><i></i><span id="service-text">连接中</span></span>
+      <span id="task-pill" class="chip">未收图</span>
+      <button id="run-all" class="btn primary" disabled>全流程执行</button>
+    </div>
+  </header>
+
+  <section class="toolbar">
+    <div class="field">
+      <label for="business">业务</label>
+      <select id="business">
+        <option value="material_preparation_verification">备料核验</option>
+        <option value="receiving_verification">收料核验</option>
+      </select>
+    </div>
+    <span class="sep"></span>
+    <div class="field">
+      <label for="order-id">订单</label>
+      <input id="order-id" value="ORD-260201" class="w-140" />
+    </div>
+    <div class="field">
+      <label for="order-line">行</label>
+      <input id="order-line" value="10" class="w-56" />
+    </div>
+    <span class="sep"></span>
+    <label class="switch"><input id="vlm" type="checkbox" checked />字段补读</label>
+    <label class="switch"><input id="qr-only" type="checkbox" />仅扫码</label>
+    <label class="switch" title="忽略示例图的预置检测框，直接使用模型输出"><input id="model-detect" type="checkbox" />模型检测</label>
+    <span class="sep"></span>
+    <div class="field">
+      <label>图片</label>
+      <input id="files" type="file" accept="image/png,image/jpeg" multiple class="sr-only" />
+      <label for="files" class="btn ghost">选择图片</label>
+      <button id="load-fixture" class="btn ghost" type="button">示例双图</button>
+      <span id="file-count" class="muted">未选择</span>
+    </div>
+    <div class="toolbar-end">
+      <button id="receive" class="btn primary" type="button">收图</button>
+    </div>
+  </section>
+
+  <main>
+    <aside class="rail">
+      <div class="rail-head">
+        <span>流程</span>
+        <span id="progress" class="muted">0 / 12</span>
+      </div>
+      <ol id="stages" class="stages"></ol>
+      <div id="rail-total" class="rail-total hidden">
+        <span>全流程总耗时</span>
+        <strong id="rail-total-value"></strong>
+      </div>
+    </aside>
+
+    <section class="board">
+      <div class="board-bar">
+        <div class="thumbs" id="thumbs"></div>
+        <div class="views" id="views">
+          <button type="button" class="view on" data-view="raw">原图</button>
+          <button type="button" class="view" data-view="crop">裁剪结果</button>
+        </div>
+      </div>
+      <div class="canvas-wrap">
+        <canvas id="view" width="960" height="640"></canvas>
+        <div id="empty" class="empty"><span>收图后在这里查看原图</span></div>
+      </div>
+      <div class="labels" id="labels"></div>
+      <p id="caption" class="caption"></p>
+    </section>
+
+    <aside class="panel">
+      <div class="tabs">
+        <button type="button" class="tab on" data-tab="summary">概要</button>
+        <button type="button" class="tab" data-tab="json">原始数据</button>
+      </div>
+      <div id="summary" class="summary"></div>
+      <pre id="json" class="hidden"></pre>
+      <details class="env">
+        <summary>运行环境</summary>
+        <div id="env-body" class="env-body muted">读取中</div>
+      </details>
+    </aside>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,26 @@
+{
+  "bundle_version": "templates-demo-1",
+  "ocr_version": "paddleocr-v4",
+  "templates": [
+    {
+      "template_id": "SUP04-V2",
+      "version": "1",
+      "role": "supplier",
+      "anchors": [
+        {"text": "品名", "nx": 0.16, "ny": 0.16, "tol": 0.12},
+        {"text": "LOT", "nx": 0.16, "ny": 0.40, "tol": 0.12},
+        {"text": "生产日期", "nx": 0.16, "ny": 0.54, "tol": 0.12},
+        {"text": "有效期至", "nx": 0.16, "ny": 0.66, "tol": 0.12},
+        {"text": "净重", "nx": 0.16, "ny": 0.78, "tol": 0.12},
+        {"text": "供应商", "nx": 0.16, "ny": 0.90, "tol": 0.12}
+      ],
+      "baseline": {
+        "block_count": [4, 12],
+        "line_count": [4, 12],
+        "anchor_min": 4,
+        "sample_count": 8,
+        "source": "demo-calibration"
+      }
+    }
+  ]
+}

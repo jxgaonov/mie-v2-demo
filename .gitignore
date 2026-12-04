@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+models/*.onnx
+.idea/
+.vscode/

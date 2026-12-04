@@ -1,0 +1,44 @@
+{
+  "policy_version": "preparation-demo-1",
+  "business_type": "material_preparation_verification",
+  "required_roles": ["supplier", "stk", "ppr"],
+  "required_roles_scope": "task",
+  "required_supplier_fields": ["material_name", "batch_no"],
+  "required_order_checks": ["material", "batch"],
+  "batch_modes": ["COMPARE", "DISCOVER", "NOT_REQUIRED"],
+  "protocol_version": "fixture-stk-ppr-1",
+  "package_binding_sources": ["TPX_ENTITY_MAP", "ANNOTATED_FRAME"],
+  "uie_requires_code": false,
+  "material_name_map": {
+    "聚乙烯树脂 HDPE 5502": "M-1008",
+    "茶叶": "M-TEA"
+  },
+  "tpx_entities": {
+    "STK-MAT-20261130-001234": {
+      "material_code": "M-1008",
+      "package_id": "PKG-9001",
+      "role": "stk"
+    },
+    "PPR-20261130-0009": {
+      "material_code": "M-1008",
+      "package_id": "PKG-9001",
+      "role": "ppr"
+    }
+  },
+  "orders": {
+    "ORD-260201|10": {
+      "snapshot_version": "3",
+      "source": "TPX",
+      "expected": {
+        "material_code": "M-1008",
+        "batch_mode": "COMPARE",
+        "batch_number_type": "SUPPLIER_LOT",
+        "allowed_batch_nos": ["00123"]
+      }
+    }
+  },
+  "protocols": {
+    "stk": {"prefix": "STK-", "min_length": 8, "max_length": 64},
+    "ppr": {"prefix": "PPR-", "min_length": 8, "max_length": 64}
+  }
+}
