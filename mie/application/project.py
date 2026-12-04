@@ -121,7 +121,7 @@ def project_response(task: dict, repo, *, run_mode: str) -> dict:
         if label.get("role") != "supplier":
             continue
         route = (extracted.get(label["label_id"]) or {}).get("route") or {}
-        base = route.get("base_channel") or "SKIPPED"
+        base = route.get("executed_channel") or route.get("base_channel") or "SKIPPED"
         used.add(base)
         vlm_called = any(
             item.get("label_id") == label["label_id"] and item.get("state") == "DONE"
@@ -132,6 +132,8 @@ def project_response(task: dict, repo, *, run_mode: str) -> dict:
         channels.append({
             "label_id": label["label_id"],
             "base_channel": base,
+            "requested_channel": route.get("requested_channel") or base,
+            "executed_channel": base,
             "field_vlm_status": "DONE" if vlm_called else "SKIPPED",
             "resolved_by_vlm": [],
         })

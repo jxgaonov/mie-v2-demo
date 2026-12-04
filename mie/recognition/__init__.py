@@ -5,6 +5,8 @@ import re
 import unicodedata
 from typing import Any
 
+from mie.domain.common import FIELD_KEYS
+
 
 # 长词在前。品名不能截中「产品名称」，称重不能写成净重，保质期不能写成失效日期。
 ANCHOR_SPECS = [
@@ -86,83 +88,6 @@ def normalize_value(key: str, raw: str) -> str | None:
     return fold_width(raw) or None
 
 
-def block_center(block: dict) -> tuple[float, float]:
-    poly = block.get("polygon_raw") or [[0, 0], [0, 0]]
-    xs = [p[0] for p in poly]
-    ys = [p[1] for p in poly]
-    return (min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0
-
-
-def normalize_point(x: float, y: float, bounds: tuple[float, float, float, float]) -> tuple[float, float]:
-    x1, y1, x2, y2 = bounds
-    w = max(1.0, x2 - x1)
-    h = max(1.0, y2 - y1)
-    return (x - x1) / w, (y - y1) / h
-
-
-def match_template(blocks: list[dict], label_bounds: tuple[float, float, float, float], bundle: dict) -> dict:
-    """条件 A。动态值不能当锚词。多个模板相持则失败。"""
-    ranked = []
-    for template in bundle.get("templates") or []:
-        if template.get("role") != "supplier":
-            continue
-        hits = []
-        for anchor in template.get("anchors") or []:
-            found = _anchor_hit(blocks, label_bounds, anchor)
-            if found:
-                hits.append(found)
-        ranked.append((len(hits), template, hits))
-    ranked.sort(key=lambda item: item[0], reverse=True)
-    if not ranked or ranked[0][0] == 0:
-        return {"status": "FAIL", "reason": "TEMPLATE_NOT_FOUND", "template": None, "hits": []}
-    best_count, best, hits = ranked[0]
-    need = int((best.get("baseline") or {}).get("anchor_min", 1))
-    if best_count < need:
-        return {"status": "FAIL", "reason": "ANCHOR_MISS", "template": best, "hits": hits, "observed": best_count, "expected": need}
-    if len(ranked) > 1 and ranked[1][0] == best_count and ranked[1][0] > 0:
-        return {"status": "FAIL", "reason": "TEMPLATE_TIE", "template": None, "hits": hits}
-    return {"status": "PASS", "reason": None, "template": best, "hits": hits, "observed": best_count, "expected": need}
-
-
-def _anchor_hit(blocks: list[dict], bounds, anchor: dict) -> dict | None:
-    token = anchor["text"].lower()
-    tol = float(anchor.get("tol", 0.08))
-    for block in blocks:
-        if token not in (block.get("text") or "").lower():
-            continue
-        cx, cy = block_center(block)
-        nx, ny = normalize_point(cx, cy, bounds)
-        if abs(nx - float(anchor["nx"])) <= tol and abs(ny - float(anchor["ny"])) <= tol:
-            return {"anchor": anchor["text"], "block_id": block["block_id"], "nx": nx, "ny": ny}
-    return None
-
-
-def layout_check(blocks: list[dict], template: dict | None, bundle: dict) -> dict:
-    """条件 C。没有已发布基线时失败，并与模板匹配分开记录。"""
-    if not template:
-        return {"status": "FAIL", "reason": "BASELINE_MISSING", "observed": None, "expected": None, "block_ids": []}
-    baseline = template.get("baseline")
-    if not baseline:
-        return {"status": "FAIL", "reason": "BASELINE_MISSING", "observed": None, "expected": None, "block_ids": []}
-    if baseline.get("ocr_version") and bundle.get("ocr_version") and baseline["ocr_version"] != bundle["ocr_version"]:
-        return {
-            "status": "FAIL",
-            "reason": "BASELINE_VERSION_MISMATCH",
-            "observed": bundle.get("ocr_version"),
-            "expected": baseline.get("ocr_version"),
-            "block_ids": [b["block_id"] for b in blocks],
-        }
-    count = len([b for b in blocks if (b.get("text") or "").strip()])
-    lines = len({b.get("line_id") for b in blocks})
-    lo, hi = baseline.get("block_count") or [1, 99]
-    llo, lhi = baseline.get("line_count") or [1, 99]
-    observed = {"block_count": count, "line_count": lines}
-    expected = {"block_count": [lo, hi], "line_count": [llo, lhi]}
-    if not (lo <= count <= hi and llo <= lines <= lhi):
-        return {"status": "FAIL", "reason": "LAYOUT_OUT_OF_RANGE", "observed": observed, "expected": expected, "block_ids": [b["block_id"] for b in blocks]}
-    return {"status": "PASS", "reason": None, "observed": observed, "expected": expected, "block_ids": []}
-
-
 def confidence_check(blocks: list[dict]) -> dict:
     usable = [b for b in blocks if (b.get("text") or "").strip()]
     if not usable:
@@ -191,14 +116,14 @@ def code_requirement_check(required: bool, code_ready: bool | None) -> dict:
     return {"status": "FAIL", "reason": "CODE_NOT_CONFIRMED", "observed": False, "expected": True, "block_ids": []}
 
 
-def decide_route(checks: list[dict]) -> dict:
+def decide_route(checks: list[dict], *, mode: str = "off") -> dict:
     by_id = {item["check_id"]: item for item in checks}
     ok = all(by_id[key]["status"] == "PASS" for key in ("A", "B", "C", "D")) and by_id["E"]["status"] in {"PASS", "NOT_APPLICABLE"}
+    requested = "UIE" if mode == "enforce" and ok else "RULE"
     return {
-        "base_channel": "UIE" if ok else "RULE",
-        "template_id": by_id["A"].get("template_id"),
-        "template_version": by_id["A"].get("template_version"),
-        "baseline_version": by_id["C"].get("baseline_version"),
+        "base_channel": requested,
+        "requested_channel": requested,
+        "executed_channel": requested,
         "passed_checks": [item["check_id"] for item in checks if item["status"] == "PASS"],
         "checks": checks,
         "reason_codes": [item["reason"] for item in checks if item.get("reason")],
@@ -207,31 +132,60 @@ def decide_route(checks: list[dict]) -> dict:
 
 def build_checks(
     blocks: list[dict],
-    label_bounds,
-    bundle: dict,
     *,
     quality_status: str | None,
     crop_status: str | None,
     occluded_ratio: float,
     uie_requires_code: bool,
     code_ready: bool | None,
+    layout_result: dict | None,
+    thresholds: dict | None,
 ) -> list[dict]:
-    matched = match_template(blocks, label_bounds, bundle)
-    template = matched.get("template")
-    layout = layout_check(blocks, template if matched["status"] == "PASS" else None, bundle)
     conf = confidence_check(blocks)
     visible = visibility_check(quality_status, crop_status, occluded_ratio)
     code = code_requirement_check(uie_requires_code, code_ready)
-    baseline_version = None
-    if template and template.get("baseline"):
-        baseline_version = template["baseline"].get("source")
+    blocked = [item for item in (conf, visible, code) if item["status"] == "FAIL"]
+    if blocked:
+        skipped = {"status": "SKIPPED", "reason": blocked[0]["reason"], "observed": None, "expected": None, "block_ids": []}
+        supported, structure = skipped, dict(skipped)
+    else:
+        supported, structure = _heads_from_layout(layout_result, thresholds)
     return [
-        _check("A", matched, template_id=(template or {}).get("template_id"), template_version=(template or {}).get("version")),
+        _check("A", supported),
         _check("B", conf),
-        _check("C", layout, baseline_version=baseline_version),
+        _check("C", structure),
         _check("D", visible),
         _check("E", code),
     ]
+
+
+def _heads_from_layout(result: dict | None, thresholds: dict | None) -> tuple[dict, dict]:
+    status = (result or {}).get("status")
+    reason = (result or {}).get("reason") or "LAYOUT_INFERENCE_FAILED"
+    if status != "OK":
+        state = "SKIPPED" if status == "SKIPPED" else "FAIL"
+        blank = {"status": state, "reason": reason, "observed": None, "expected": None, "block_ids": []}
+        return blank, dict(blank)
+    scores = (result or {}).get("scores") or {}
+    supported = _score_head(scores.get("a"), (thresholds or {}).get("a"), "LAYOUT_UNSUPPORTED_OR_UNCERTAIN")
+    structure = _score_head(scores.get("c"), (thresholds or {}).get("c"), "LAYOUT_STRUCTURE_LOW")
+    return supported, structure
+
+
+def _score_head(score, threshold, low_reason: str) -> dict:
+    observed = float(score) if isinstance(score, (int, float)) and not isinstance(score, bool) else None
+    if observed is None or threshold is None or not isinstance(threshold, (int, float)) or isinstance(threshold, bool):
+        return {"status": "FAIL", "reason": "LAYOUT_THRESHOLD_UNSET", "observed": observed, "expected": threshold, "block_ids": []}
+    if not (0 < float(threshold) < 1):
+        return {"status": "FAIL", "reason": "LAYOUT_THRESHOLD_UNSET", "observed": observed, "expected": threshold, "block_ids": []}
+    passed = observed >= float(threshold)
+    return {
+        "status": "PASS" if passed else "FAIL",
+        "reason": None if passed else low_reason,
+        "observed": observed,
+        "expected": float(threshold),
+        "block_ids": [],
+    }
 
 
 def _check(check_id: str, result: dict, **extra: Any) -> dict:
@@ -243,11 +197,56 @@ def _check(check_id: str, result: dict, **extra: Any) -> dict:
         "reason": result.get("reason"),
         "block_ids": result.get("block_ids") or [],
     }
-    item.update({k: v for k, v in extra.items() if v is not None})
-    if result.get("template") and check_id == "A" and result["status"] == "PASS":
-        item["template_id"] = result["template"]["template_id"]
-        item["template_version"] = result["template"]["version"]
+    item.update({key: value for key, value in extra.items() if value is not None})
     return item
+
+
+def serialize_ocr(blocks: list[dict]) -> tuple[str, list]:
+    lines = _group_lines(blocks)
+    text = ""
+    char_map: list = []
+    for index, line in enumerate(lines):
+        if index:
+            text += "\n"
+            char_map.append(None)
+        line_text, line_map = _join_line(line["blocks"])
+        text += line_text
+        char_map.extend(line_map)
+    return text, char_map
+
+
+def candidates_from_uie(content: str, char_map: list, results: list[dict], blocks: list[dict]) -> list[dict]:
+    by_id = {block["block_id"]: block for block in blocks if block.get("block_id")}
+    found = []
+    for item in results or []:
+        key = item.get("key")
+        start, end = item.get("start"), item.get("end")
+        raw = item.get("text") or ""
+        if key not in FIELD_KEYS or not isinstance(start, int) or not isinstance(end, int):
+            continue
+        if start < 0 or end > len(content) or start >= end or content[start:end] != raw:
+            continue
+        spans = _spans(char_map, start, end)
+        involved = [by_id[span["block_id"]] for span in spans if span["block_id"] in by_id]
+        if not spans or not involved:
+            continue
+        value = normalize_value(key, raw)
+        probability = item.get("probability")
+        score = float(probability) if isinstance(probability, (int, float)) and not isinstance(probability, bool) else 0.0
+        found.append({
+            "key": key,
+            "value_raw": raw,
+            "value": value,
+            "engine": "uie",
+            "ocr_score": min(float(block.get("confidence") or 0) for block in involved),
+            "engine_score": score,
+            "role_basis": "UIE_SPAN",
+            "polygon_raw": involved[0].get("polygon_raw"),
+            "block_ids": [block["block_id"] for block in involved],
+            "spans": spans,
+            "line_id": involved[0].get("line_id"),
+        })
+    return found
 
 
 def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dict]:

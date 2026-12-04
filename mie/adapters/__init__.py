@@ -287,6 +287,14 @@ class OcrEngine:
         except Exception:
             self._ocr = None
 
+    def signature(self) -> str:
+        configured = (getattr(self.settings, "ocr_signature", "") or "").strip()
+        if configured:
+            return configured
+        if self.backend and self.backend != "missing":
+            return self.backend
+        return ""
+
     def read(self, roi_bgr: np.ndarray, sha256: str, roi_to_raw: list[float] | None) -> tuple[list[dict], list[dict]]:
         self.calls += 1
         script = self.catalog.get(sha256)
@@ -385,6 +393,11 @@ class EngineBundle:
         self.ocr = OcrEngine(self.catalog, settings)
         self.parseq = ParseqEngine(self.catalog)
         self.vlm = VlmEngine(settings, self.catalog)
+        from mie.adapters.layout import LayoutEngine
+        from mie.adapters.uie import UieEngine
+
+        self.layout = LayoutEngine(settings)
+        self.uie = UieEngine(settings)
         self.gpu = GpuScheduler(settings.gpu_max_running)
         self.ocr_sched = OcrScheduler(repo, self.gpu, settings) if repo is not None else None
         self.vlm_sched = VlmScheduler(repo, self.gpu, settings) if repo is not None else None

@@ -72,10 +72,25 @@ class Settings:
     detect_max_candidates: int = 12
     prompt_version: str = "field-vlm-demo-1"
     profile_version: str = "preparation-demo-1"
+    resources_dir: Path = field(default_factory=lambda: RESOURCES)
+    geometry_profile: Path = field(default_factory=lambda: RESOURCES / "geometry_profile.json")
+    quality_profile: Path = field(default_factory=lambda: RESOURCES / "quality_profile.json")
+    preparation_profile: Path = field(default_factory=lambda: RESOURCES / "preparation_demo.json")
+    receiving_profile: Path = field(default_factory=lambda: RESOURCES / "receiving_demo.json")
+    layout_mode: str = "off"
+    layout_model: Path = field(default_factory=lambda: PROJECT_ROOT / "models" / "layout.onnx")
+    layout_manifest: Path = field(default_factory=lambda: PROJECT_ROOT / "models" / "layout.manifest.json")
+    layout_max_ms: int = 50
+    ocr_signature: str = ""
+    uie_base_url: str = ""
 
     @classmethod
     def from_env(cls) -> Settings:
         root = Path(os.environ.get("MIE_DATA_DIR", PROJECT_ROOT / "data"))
+        resources = Path(os.environ.get("MIE_RESOURCES_DIR", RESOURCES))
+        layout_mode = os.environ.get("MIE_LAYOUT_MODE", "off").strip().lower()
+        if layout_mode not in {"off", "shadow", "enforce"}:
+            layout_mode = "off"
         return cls(
             data_dir=root,
             db_path=Path(os.environ.get("MIE_DB_PATH", root / "mie.sqlite")),
@@ -111,6 +126,17 @@ class Settings:
             detect_input=_int("MIE_DETECT_INPUT", 640),
             detect_score=float(os.environ.get("MIE_DETECT_SCORE", "0.25")),
             detect_max_candidates=_int("MIE_DETECT_MAX_CANDIDATES", 12),
+            resources_dir=resources,
+            geometry_profile=Path(os.environ.get("MIE_GEOMETRY_PROFILE", resources / "geometry_profile.json")),
+            quality_profile=Path(os.environ.get("MIE_QUALITY_PROFILE", resources / "quality_profile.json")),
+            preparation_profile=Path(os.environ.get("MIE_PREPARATION_PROFILE", resources / "preparation_demo.json")),
+            receiving_profile=Path(os.environ.get("MIE_RECEIVING_PROFILE", resources / "receiving_demo.json")),
+            layout_mode=layout_mode,
+            layout_model=Path(os.environ.get("MIE_LAYOUT_MODEL", PROJECT_ROOT / "models" / "layout.onnx")),
+            layout_manifest=Path(os.environ.get("MIE_LAYOUT_MANIFEST", PROJECT_ROOT / "models" / "layout.manifest.json")),
+            layout_max_ms=_int("MIE_LAYOUT_MAX_MS", 50),
+            ocr_signature=os.environ.get("MIE_OCR_SIGNATURE", ""),
+            uie_base_url=os.environ.get("MIE_UIE_BASE_URL", ""),
         )
 
     def ensure_dirs(self) -> None:

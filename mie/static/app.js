@@ -372,12 +372,53 @@ function summaryBlocks() {
   ])}</section>`);
 
   blocks.push(fieldBlocks());
+  const checks = layoutRows();
+  if (checks) blocks.push(checks);
 
   if (warnings.length) {
     blocks.push(`<section class="sec"><h2>提示</h2>${warnings.map((text) => `<div class="note">${text}</div>`).join("")}</section>`);
   }
 
   return blocks.join("");
+}
+
+function layoutRows() {
+  if (state.stage !== "EXTRACT") return "";
+  const stage = state.stages.find((item) => item.stage_id === "EXTRACT");
+  const labels = stage?.outputs?.labels || [];
+  if (!labels.length) return "";
+  const names = { A: "版式支持", B: "识别置信", C: "结构覆盖", D: "可见性", E: "读码要求" };
+  const plain = (value) => {
+    if (value == null || value === "") return "—";
+    if (typeof value === "number") return Number.isInteger(value) ? String(value) : value.toFixed(3);
+    if (typeof value === "string") return value;
+    return JSON.stringify(value);
+  };
+  const rows = (pairs) => `<dl class="kv">${pairs.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
+  const body = labels
+    .map((item) => {
+      const route = item.route || {};
+      const timings = route.timings_ms || {};
+      const engine = (item.candidates || []).find((cand) => cand.engine)?.engine || route.executed_channel || "—";
+      const checks = (route.checks || [])
+        .map(
+          (check) => `<li class="fld">
+          <span class="fk">${check.check_id} ${names[check.check_id] || ""}</span>
+          <span class="fv">${check.status} · 观测 ${esc(plain(check.observed))} · 门槛 ${esc(plain(check.expected))}</span>
+          <span class="fc">${esc(check.reason || "")}</span>
+        </li>`,
+        )
+        .join("");
+      return `<h2 class="sub">${esc(item.label_id || "")}</h2>${rows([
+        ["请求通道", route.requested_channel || "—"],
+        ["实际通道", route.executed_channel || route.base_channel || "—"],
+        ["引擎", engine],
+        ["版式版本", route.layout_release_id || "—"],
+        ["耗时", `排队 ${timings.layout_queue || 0} / 预处理 ${timings.layout_preprocess || 0} / 推理 ${timings.layout_inference || 0} / UIE ${timings.uie || 0} ms`],
+      ])}<ul class="fields">${checks}</ul>`;
+    })
+    .join("");
+  return `<section class="sec"><h2>版式检查</h2>${body}</section>`;
 }
 
 function renderSummary() {

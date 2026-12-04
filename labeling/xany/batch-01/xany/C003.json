@@ -1,0 +1,38 @@
+{
+  "version": "2.5.0",
+  "flags": {},
+  "shapes": [
+    {
+      "label": "supplier",
+      "shape_type": "rectangle",
+      "group_id": 1,
+      "description": "",
+      "difficult": true,
+      "points": [[50, 50], [700, 500]],
+      "flags": {}
+    },
+    {
+      "label": "occluded",
+      "shape_type": "rectangle",
+      "group_id": 1,
+      "description": "",
+      "difficult": false,
+      "points": [[200, 200], [400, 450]],
+      "flags": {}
+    },
+    {
+      "label": "field_batch_no",
+      "shape_type": "rectangle",
+      "group_id": 1,
+      "description": "",
+      "difficult": true,
+      "points": [[80, 200], [220, 250]],
+      "flags": {}
+    }
+  ],
+  "imagePath": "C003.png",
+  "imageData": null,
+  "imageWidth": 800,
+  "imageHeight": 600,
+  "checked": true
+}

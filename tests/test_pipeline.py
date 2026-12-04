@@ -110,7 +110,7 @@ def test_appendix_run_all_reviews_batch_conflict(client: TestClient):
     assert "STK-MAT-20261130-001234" in body["tpx_label"][0]["qr_codes"]
     assert "PPR-20261130-0009" in body["tpx_label"][1]["qr_codes"]
     assert body["process_info"]["kie_channel"] == "MIXED"
-    assert body["process_info"]["channel_details"][0]["base_channel"] == "UIE"
+    assert body["process_info"]["channel_details"][0]["base_channel"] == "RULE"
     assert body["raw_image_id"] is None
 
 

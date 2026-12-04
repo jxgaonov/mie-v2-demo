@@ -31,7 +31,16 @@ from mie.imaging.labels import (
     warp_safe_roi,
 )
 from mie.imaging.quality import inspect_image
-from mie.recognition import batch_reread_needed, build_checks, decide_route, extract_fields, normalize_value
+from mie.adapters.uie import PROMPTS
+from mie.recognition import (
+    batch_reread_needed,
+    build_checks,
+    candidates_from_uie,
+    decide_route,
+    extract_fields,
+    normalize_value,
+    serialize_ocr,
+)
 from mie.verification import bind_packages, verify
 
 
@@ -278,7 +287,7 @@ def stage_ocr(task, repo, engines, settings, budget_ms: int) -> dict:
             "sha256": label["sha256"],
             "blocks": _kept_blocks(value.get("blocks") or [], label),
             "excluded_blocks": _excluded_blocks(value.get("blocks") or [], label),
-            "ocr_version": task["profile_snapshot"]["templates"].get("ocr_version"),
+            "ocr_signature": _ocr_signature(task, engines),
             "roi_version": label.get("roi_ref"),
         })
     queue_ms = sum(int(item.get("queue_ms") or 0) for item in dispatches)
@@ -292,37 +301,35 @@ def stage_extract(task, repo, engines, settings, budget_ms: int) -> dict:
     labels = [item for item in _labels(repo, task["task_id"]) if item.get("role") == "supplier"]
     if not labels:
         return {"status": "SKIPPED", "reason": "NO_SUPPLIER_ROI", "warnings": [], "payload": {"labels": []}}
-    bundle = task["profile_snapshot"]["templates"]
-    business = task["profile_snapshot"]["business"]
+    snapshot = task["profile_snapshot"]
+    layout_info = snapshot.get("layout")
+    legacy = layout_info is None and "templates" in snapshot
+    business = snapshot["business"]
+    geometry_version = (snapshot.get("geometry_profile") or {}).get("version")
+    mode = "off" if legacy else (layout_info or {}).get("mode") or "off"
     outputs = []
     for label in labels:
         doc = documents.get(label["label_id"]) or {"blocks": []}
         blocks = doc.get("blocks") or []
         bounds = polygon_bounds(label["polygon_raw"])
         occluded_ratio = _occluded_ratio(label)
+        layout_result = _layout_for_label(
+            label, blocks, doc, repo, engines, layout_info, legacy, mode, geometry_version, budget_ms
+        )
         checks = build_checks(
             blocks,
-            bounds,
-            bundle,
             quality_status=label.get("quality_status"),
             crop_status=label.get("crop_status"),
             occluded_ratio=occluded_ratio,
             uie_requires_code=bool(business.get("uie_requires_code")),
             code_ready=_code_ready(repo, task["task_id"], label),
+            layout_result=layout_result,
+            thresholds=(layout_info or {}).get("thresholds"),
         )
-        decision = decide_route(checks)
-        script = engines.catalog.get(label.get("sha256"))
-        engine = "rule-kie"
-        if decision["base_channel"] == "UIE" and script and script.get("allow_demo_uie"):
-            engine = "Paddle-UIE"
-        elif decision["base_channel"] == "UIE" and engines.ocr.backend == "paddleocr":
-            engine = "Paddle-UIE"
-        else:
-            decision = dict(decision)
-            if decision["base_channel"] == "UIE":
-                decision["base_channel"] = "RULE"
-                decision["reason_codes"] = [*(decision.get("reason_codes") or []), "UIE_ENGINE_UNAVAILABLE"]
-        candidates = extract_fields(blocks, engine=engine, label_bounds=bounds)
+        decision = decide_route(checks, mode=mode)
+        decision["layout_release_id"] = (layout_info or {}).get("release_id")
+        decision["timings_ms"] = dict(layout_result.get("timings_ms") or _blank_timings())
+        candidates = _extract_for_route(decision, blocks, bounds, engines, budget_ms)
         for cand in candidates:
             cand["field_candidate_id"] = f"FC-{repo.next_counter(task['task_id'], 'field')}"
             cand["evidence_ids"] = [f"E-{repo.next_counter(task['task_id'], 'evidence'):04d}"]
@@ -665,6 +672,70 @@ def _labels(repo, task_id: str) -> list[dict]:
 def _class_names(engines) -> list[str]:
     manifest = getattr(engines.detector, "_manifest", None) or {}
     return list(manifest.get("classes") or ["supplier", "tpx"])
+
+
+def _ocr_signature(task: dict, engines) -> str:
+    server = (task.get("profile_snapshot") or {}).get("server") or {}
+    configured = (server.get("ocr_signature") or "").strip()
+    if configured:
+        return configured
+    signature = getattr(engines.ocr, "signature", None)
+    return signature() if callable(signature) else ""
+
+
+def _blank_timings() -> dict:
+    return {"layout_queue": 0, "layout_preprocess": 0, "layout_inference": 0, "uie": 0}
+
+
+def _layout_for_label(label, blocks, doc, repo, engines, layout_info, legacy, mode, geometry_version, budget_ms: int) -> dict:
+    timings = _blank_timings()
+    if legacy:
+        return {"status": "SKIPPED", "reason": "LEGACY_LAYOUT_SNAPSHOT", "scores": None, "timings_ms": timings}
+    if mode == "off" or not layout_info:
+        return {"status": "SKIPPED", "reason": "LAYOUT_MODE_OFF", "scores": None, "timings_ms": timings}
+    if not layout_info.get("available"):
+        return {
+            "status": "FAILED",
+            "reason": layout_info.get("reason") or "LAYOUT_RELEASE_UNAVAILABLE",
+            "scores": None,
+            "timings_ms": timings,
+            "release_id": layout_info.get("release_id"),
+        }
+    roi = None
+    if label.get("crop_status") == "READY" and label.get("roi_ref"):
+        roi = load_bgr(repo.asset_path(label["roi_ref"], ".png"))
+    limit = min(int(layout_info.get("max_ms") or budget_ms), budget_ms)
+    return engines.layout.predict(
+        roi,
+        blocks,
+        raw_to_roi=label.get("raw_to_roi"),
+        ocr_signature=doc.get("ocr_signature") or "",
+        geometry_version=geometry_version,
+        release=layout_info,
+        budget_ms=limit,
+    )
+
+
+def _extract_for_route(decision: dict, blocks: list[dict], bounds, engines, budget_ms: int) -> list[dict]:
+    timings = decision.setdefault("timings_ms", _blank_timings())
+    if decision.get("requested_channel") != "UIE":
+        decision["executed_channel"] = "RULE"
+        decision["base_channel"] = "RULE"
+        return extract_fields(blocks, engine="rule-kie", label_bounds=bounds)
+    started = time.perf_counter()
+    try:
+        content, char_map = serialize_ocr(blocks)
+        results = engines.uie.extract(content, PROMPTS, timeout_s=max(0.2, budget_ms / 1000))
+        timings["uie"] = int((time.perf_counter() - started) * 1000)
+        decision["executed_channel"] = "UIE"
+        decision["base_channel"] = "UIE"
+        return candidates_from_uie(content, char_map, results, blocks)
+    except Exception:
+        timings["uie"] = int((time.perf_counter() - started) * 1000)
+        decision["executed_channel"] = "RULE"
+        decision["base_channel"] = "RULE"
+        decision["reason_codes"] = [*(decision.get("reason_codes") or []), "UIE_ENGINE_UNAVAILABLE"]
+        return extract_fields(blocks, engine="rule-kie", label_bounds=bounds)
 
 
 def _kept_blocks(blocks: list[dict], label: dict) -> list[dict]:

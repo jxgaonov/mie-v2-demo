@@ -1,0 +1,36 @@
+{
+  "schema_version": 2,
+  "bundle_version": "tpx-supplier-20261204.1",
+  "compatibility": {
+    "ocr_signature": "paddle-server-a",
+    "geometry_profile_version": "geom-v2",
+    "line_builder_version": "lines-v1",
+    "coord_space": "rectified_label_body_normalized"
+  },
+  "templates": [
+    {
+      "template_id": "SUP-A-V1",
+      "version": "1",
+      "role": "supplier",
+      "anchors": [
+        {"key": "anchor_header", "aliases": ["固定品牌抬头"], "region": [0.03, 0.04, 0.42, 0.16], "required": true},
+        {"key": "anchor_material", "aliases": ["产品名称", "物料名称", "品名"], "required": true},
+        {"key": "anchor_batch", "aliases": ["批次号", "批号", "LOT", "Batch"], "region": [0.04, 0.48, 0.28, 0.61], "required": true},
+        {"key": "anchor_weight", "aliases": ["净重", "Net Weight"], "required": false}
+      ],
+      "fields": {
+        "material_name": {"anchor": "anchor_material", "relation": "same_line_right", "exclude_anchors": []},
+        "batch_no": {"anchor": "anchor_batch", "value_region": [0.22, 0.48, 0.80, 0.61], "relation": "same_line_right", "exclude_anchors": ["订单号", "PO"]},
+        "production_date": {"anchor": "anchor_production_date", "relation": "same_line_right", "exclude_anchors": []},
+        "expiry_date": {"anchor": "anchor_expiry_date", "relation": "same_line_right", "exclude_anchors": ["保质期"]},
+        "net_weight": {"anchor": "anchor_weight", "relation": "same_line_right", "exclude_anchors": ["毛重"]},
+        "supplier": {"anchor": "anchor_supplier", "relation": "same_line_right", "exclude_anchors": ["生产商", "制造商"]}
+      },
+      "baseline": {
+        "row_rules": [
+          {"anchor": "anchor_header", "above": "anchor_batch", "required": true}
+        ]
+      }
+    }
+  ]
+}
