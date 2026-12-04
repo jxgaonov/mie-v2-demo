@@ -5,93 +5,9 @@ from pathlib import Path
 
 from PIL import Image
 
-from mie.tools.annotations import export_samples, validate_samples
+from mie.tools.annotations import export_samples
 from mie.tools.dataset import replay_ocr
-from mie.tools.xany import DETECT_CLASSES, PREDEFINED_CLASSES, ROLE_ALIASES, import_xany
-
-
-ROOT = Path(__file__).resolve().parents[1]
-BATCH = ROOT / "labeling" / "xany" / "batch-01"
-
-
-def test_label_files_match_the_importer_contract():
-    classes = (BATCH / "classes.txt").read_text(encoding="utf-8").splitlines()
-    detect = (BATCH / "classes_detect.txt").read_text(encoding="utf-8").splitlines()
-    aliases = json.loads((BATCH / "label_aliases.json").read_text(encoding="utf-8"))
-    assert classes == PREDEFINED_CLASSES
-    assert detect == DETECT_CLASSES
-    assert aliases == ROLE_ALIASES
-
-
-def test_shipped_batch_imports_and_exports(tmp_path: Path):
-    _render_batch_images()
-    out = tmp_path / "samples.jsonl"
-    report = import_xany(BATCH / "images", BATCH / "xany", out, meta_path=BATCH / "sample_meta.csv", aliases_path=BATCH / "label_aliases.json")
-    assert report["ok"], report["blocking"]
-    again = import_xany(BATCH / "images", BATCH / "xany", tmp_path / "samples-again.jsonl", meta_path=BATCH / "sample_meta.csv")
-    assert again["ok"]
-    assert out.read_bytes() == (tmp_path / "samples-again.jsonl").read_bytes()
-    samples = {item["sample_id"]: item for item in _read(out)}
-    supplier = samples["A001"]["instances"][0]
-    assert supplier["role"] == "supplier"
-    assert supplier["bbox_raw"] == [160, 240, 960, 720]
-    assert supplier["template_id"] == "SUP-A-V1"
-    assert supplier["fields"][0]["key"] == "batch_no"
-    assert supplier["fields"][0]["spans"] == [{"block_id": "G1-B02", "start": 0, "end": 5}]
-    assert samples["A001"]["image"]["coord_space"] == "raw_exif_applied"
-    roles = [item["role"] for item in samples["B002"]["instances"]]
-    assert roles == ["supplier", "stk", "ppr"]
-    assert [item["payload"] for item in samples["B002"]["codes"]] == ["SUP-QR-1", "STK-1008"]
-    assert samples["B002"]["instances"][1]["occluded_regions"]
-    assert samples["C003"]["instances"][0]["difficult"] is True
-    assert validate_samples(out) == []
-
-    detected = export_samples(out, "detect", tmp_path / "detect", class_profile="three-role", images=BATCH / "images")
-    assert detected["ok"]
-    yaml_text = (tmp_path / "detect" / "data.yaml").read_text(encoding="utf-8")
-    assert "train: images/train" in yaml_text
-    assert "val: images/val" in yaml_text
-    assert "test: images/test" in yaml_text
-    label = (tmp_path / "detect" / "labels" / "train" / "A001.txt").read_text(encoding="utf-8").strip()
-    assert label == "0 0.350000 0.400000 0.500000 0.400000"
-    assert (tmp_path / "detect" / "images" / "train" / "A001.png").is_file()
-    excluded = json.loads((tmp_path / "detect" / "excluded.json").read_text(encoding="utf-8"))
-    assert any(item["sample_id"] == "C003" and item["reason"] == "DIFFICULT" for item in excluded)
-    assert not (tmp_path / "detect" / "labels" / "test" / "C003.txt").exists()
-    b002 = (tmp_path / "detect" / "labels" / "val" / "B002.txt").read_text(encoding="utf-8").strip().splitlines()
-    assert [line.split()[0] for line in b002] == ["0", "1", "2"]
-
-    evaluated = export_samples(out, "eval", tmp_path / "eval")
-    assert evaluated["ok"]
-    eval_ids = [json.loads(line)["sample_id"] for line in (tmp_path / "eval" / "eval.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert eval_ids == ["C003"]
-
-    retired = export_samples(out, "templates", tmp_path / "templates", spec=BATCH / "template_specs.json")
-    assert not retired["ok"]
-    assert retired["errors"][0]["code"] == "TEMPLATE_EXPORT_RETIRED"
-    review = tmp_path / "layout_review.jsonl"
-    review.write_text(json.dumps({
-        "sample_id": "A001",
-        "group_id": 1,
-        "layout_family": "SUP-A-L01",
-        "layout_support": "SUPPORTED",
-        "structure_review": "VISIBLE_COMPLETE",
-    }, ensure_ascii=False) + "\n", encoding="utf-8")
-    observed = tmp_path / "layout_ocr.jsonl"
-    observed.write_text(json.dumps({
-        "sample_id": "A001",
-        "instance_id": "G1",
-        "ocr_signature": "ocr-test",
-        "geometry_profile_version": "geometry-demo-1",
-        "blocks": [{"text": "批次号", "confidence": 0.95, "polygon_roi": [[8, 8], [40, 8], [40, 20], [8, 20]]}],
-    }, ensure_ascii=False) + "\n", encoding="utf-8")
-    laid = export_samples(out, "layout", tmp_path / "layout", review=review, ocr_observations=observed)
-    assert laid["ok"], laid
-    record = json.loads((tmp_path / "layout" / "records.jsonl").read_text(encoding="utf-8").splitlines()[0])
-    assert record["layout_support"] == 1
-    assert record["structure_complete"] == 1
-    assert record["layout_family"] == "SUP-A-L01"
-    assert "00123" not in (tmp_path / "layout" / "records.jsonl").read_text(encoding="utf-8")
+from mie.tools.xany import import_xany
 
 
 def test_two_point_rectangle_and_detect_migration_keep_tpx(tmp_path: Path):
@@ -367,25 +283,6 @@ def test_replay_uses_ocr_blocks_instead_of_annotation_blocks(tmp_path: Path):
     assert rows[0]["line_count"] == 2
     assert rows[0]["anchors"][0]["matched"] is True
     assert rows[0]["block_count"] != len(sample["instances"][0]["blocks"])
-
-
-def _render_batch_images() -> None:
-    from PIL import ImageDraw
-
-    folder = BATCH / "images"
-    folder.mkdir(parents=True, exist_ok=True)
-    colors = {"A001.png": (235, 228, 210), "B002.png": (220, 230, 235), "C003.png": (230, 220, 220)}
-    pens = {"supplier": (30, 90, 160), "stk": (20, 120, 70), "ppr": (150, 70, 20), "qr": (20, 20, 20)}
-    for name, color in colors.items():
-        payload = json.loads((BATCH / "xany" / f"{Path(name).stem}.json").read_text(encoding="utf-8"))
-        image = Image.new("RGB", (payload["imageWidth"], payload["imageHeight"]), color)
-        draw = ImageDraw.Draw(image)
-        for shape in payload["shapes"]:
-            xs = [point[0] for point in shape["points"]]
-            ys = [point[1] for point in shape["points"]]
-            pen = pens.get(shape["label"], (80, 80, 80))
-            draw.rectangle([min(xs), min(ys), max(xs), max(ys)], outline=pen, width=3)
-        image.save(folder / name)
 
 
 def _png(path: Path, width: int, height: int, color=(240, 240, 240)) -> None:

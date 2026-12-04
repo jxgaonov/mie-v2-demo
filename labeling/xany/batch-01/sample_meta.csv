@@ -1,6 +1,0 @@
-image_relpath,sample_id,physical_item_id,capture_batch,supplier,split,review_status,coverage,image_sha256,annotation_sha256,group_id,template_id,baseline_eligible,field_status,holdout,composition
-A001.png,A001,PACK-014,C20261204-01,SUP-A,train,APPROVED,detect_complete;fields_partial,,,1,SUP-A-V1,true,,
-B002.png,B002,PACK-015,C20261204-02,SUP-A,val,APPROVED,detect_complete;fields_partial,,,1,SUP-A-V1,false,,
-B002.png,B002,PACK-015,C20261204-02,SUP-A,val,APPROVED,detect_complete;fields_partial,,,2,,,
-B002.png,B002,PACK-015,C20261204-02,SUP-A,val,APPROVED,detect_complete;fields_partial,,,3,,,
-C003.png,C003,PACK-016,C20261204-03,SUP-A,test,APPROVED,detect_complete;fields_partial,,,1,,false,,

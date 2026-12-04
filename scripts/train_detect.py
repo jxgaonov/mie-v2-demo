@@ -3,9 +3,11 @@
 默认使用三类：supplier=0、stk=1、ppr=2。训练产物写到 models/detect/<profile>/，
 不覆盖现有 models/best.onnx。确认要给演示服务使用时再加 --install。
 
+图片目录和样本表必须显式传入，脚本不再内置样例批次。
+
 示例：
-  py -3.11 scripts/train_detect.py --export-only
-  py -3.11 scripts/train_detect.py --epochs 30 --device cpu
+  py -3.11 scripts/train_detect.py --images <图片目录> --meta <sample_meta.csv> --export-only
+  py -3.11 scripts/train_detect.py --images <图片目录> --meta <sample_meta.csv> --epochs 30 --device cpu
 """
 
 from __future__ import annotations
@@ -28,9 +30,9 @@ from mie.tools.xany import import_xany  # noqa: E402
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="导出检测集并在本机训练 YOLO")
-    parser.add_argument("--images", type=Path, default=ROOT / "labeling" / "xany" / "batch-01" / "images")
+    parser.add_argument("--images", type=Path, required=True, help="底图目录")
     parser.add_argument("--annotations", type=Path, default=None, help="默认与图片目录相同，JSON 放在图片旁边")
-    parser.add_argument("--meta", type=Path, default=ROOT / "labeling" / "xany" / "batch-01" / "sample_meta.csv")
+    parser.add_argument("--meta", type=Path, required=True, help="样本元数据 CSV")
     parser.add_argument("--samples", type=Path, default=ROOT / "data" / "samples.jsonl")
     parser.add_argument("--dataset", type=Path, default=None)
     parser.add_argument("--class-profile", choices=sorted(CLASS_PROFILES), default="three-role")
@@ -55,7 +57,7 @@ def main() -> None:
         images,
         annotations,
         args.samples,
-        meta_path=args.meta if args.meta else None,
+        meta_path=args.meta,
     )
     if not report["ok"]:
         _fail("导入未通过", report.get("blocking") or report.get("review") or [])
