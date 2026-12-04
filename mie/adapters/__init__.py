@@ -8,17 +8,15 @@ import cv2
 import numpy as np
 
 from mie.domain.common import new_id, utc_now, warning
-from mie.imaging.geometry import apply_polygon, invert_affine, letterbox_params, polygon_bounds, work_matrix
+from mie.imaging.geometry import apply_polygon, invert_affine, letterbox_params, work_matrix
 
 
 class FixtureCatalog:
-    """按原图 SHA-256 提供附录夹具和测试脚本。未知图片不会走夹具。"""
+    """按原图 SHA-256 查找已登记脚本。没有登记的图片不会走夹具。"""
 
     def __init__(self) -> None:
         self.by_sha: dict[str, dict] = {}
-        self.images: dict[str, dict] = {}
         self._lock = threading.Lock()
-        self._build_appendix()
 
     def register(self, sha256: str, script: dict) -> None:
         with self._lock:
@@ -28,112 +26,6 @@ class FixtureCatalog:
         if not sha256:
             return None
         return self.by_sha.get(sha256)
-
-    def _build_appendix(self) -> None:
-        img072, sha072 = _render(960, 640, [(40, 30, 500, 520), (560, 80, 920, 360)])
-        img073, sha073 = _render(960, 640, [(80, 70, 520, 430)])
-        supplier = [[40, 30], [500, 30], [500, 520], [40, 520]]
-        stk = [[560, 80], [920, 80], [920, 360], [560, 360]]
-        ppr = [[80, 70], [520, 70], [520, 430], [80, 430]]
-        self.register(sha072, {
-            "name": "IMG-072",
-            "candidates": [
-                {"role_hint": "supplier", "score": 0.93, "polygon_raw": supplier, "stack_order": 1},
-                {"role_hint": "stk", "score": 0.95, "polygon_raw": stk, "stack_order": 2},
-            ],
-            "codes": [
-                {
-                    "symbology": "QR",
-                    "payload": "STK-MAT-20261130-001234",
-                    "quad_raw": [[600, 140], [880, 140], [880, 300], [600, 300]],
-                }
-            ],
-            "ocr_blocks": _appendix_blocks(supplier),
-            "parseq": {"batch_no": "00128", "score": 0.88},
-            "vlm": {"batch_no": None},
-            "allow_demo_uie": True,
-        })
-        self.register(sha073, {
-            "name": "IMG-073",
-            "candidates": [
-                {"role_hint": "ppr", "score": 0.94, "polygon_raw": ppr, "stack_order": 1},
-            ],
-            "codes": [
-                {
-                    "symbology": "QR",
-                    "payload": "PPR-20261130-0009",
-                    "quad_raw": [[150, 150], [430, 150], [430, 330], [150, 330]],
-                }
-            ],
-            "ocr_blocks": [],
-            "allow_demo_uie": False,
-        })
-        self.images["img072"] = {"sha256": sha072, "png": img072, "media_type": "image/png"}
-        self.images["img073"] = {"sha256": sha073, "png": img073, "media_type": "image/png"}
-
-    def appendix_request_images(self) -> list[str]:
-        return [
-            base64.b64encode(self.images["img072"]["png"]).decode("ascii"),
-            base64.b64encode(self.images["img073"]["png"]).decode("ascii"),
-        ]
-
-
-def _render(width: int, height: int, rects: list[tuple[int, int, int, int]]) -> tuple[bytes, str]:
-    image = np.full((height, width, 3), 168, np.uint8)
-    for left, top, right, bottom in rects:
-        cv2.rectangle(image, (left, top), (right, bottom), (214, 214, 214), -1)
-        cv2.rectangle(image, (left, top), (right, bottom), (20, 20, 20), 3)
-        for y in range(top + 10, bottom - 8, 7):
-            cv2.line(image, (left + 8, y), (right - 8, y), (45, 45, 45), 1)
-    ok, buf = cv2.imencode(".png", image)
-    if not ok:
-        raise RuntimeError("fixture png encode failed")
-    data = buf.tobytes()
-    import hashlib
-
-    return data, hashlib.sha256(data).hexdigest()
-
-
-def _block(text: str, cx: float, cy: float, confidence: float, block_id: str, line_id: int) -> dict:
-    w, h = 220.0, 34.0
-    poly = [
-        [cx - w / 2, cy - h / 2],
-        [cx + w / 2, cy - h / 2],
-        [cx + w / 2, cy + h / 2],
-        [cx - w / 2, cy + h / 2],
-    ]
-    return {
-        "block_id": block_id,
-        "text": text,
-        "confidence": confidence,
-        "polygon_raw": [[round(p[0], 2), round(p[1], 2)] for p in poly],
-        "line_id": line_id,
-        "column_id": 0,
-    }
-
-
-def _appendix_blocks(label: list[list[float]]) -> list[dict]:
-    x1, y1, x2, y2 = polygon_bounds(label)
-    width = x2 - x1
-    height = y2 - y1
-
-    def center(nx: float, ny: float) -> tuple[float, float]:
-        return x1 + nx * width, y1 + ny * height
-
-    rows = [
-        ("B1", "品名：聚乙烯树脂 HDPE 5502", 0.94, 0),
-        ("B2", "LOT: 00123", 0.82, 1),
-        ("B3", "生产日期：2026-11-20", 0.96, 2),
-        ("B4", "有效期至：2028-11-19", 0.95, 3),
-        ("B5", "净重：25kg", 0.94, 4),
-        ("B6", "供应商：示例石化有限公司", 0.93, 5),
-    ]
-    anchors = [0.16, 0.40, 0.54, 0.66, 0.78, 0.90]
-    blocks = []
-    for (block_id, text, conf, line), ny in zip(rows, anchors):
-        cx, cy = center(0.16, ny)
-        blocks.append(_block(text, cx, cy, conf, block_id, line))
-    return blocks
 
 
 class Detector:
@@ -168,20 +60,14 @@ class Detector:
         self,
         work_bgr: np.ndarray,
         raw_size: tuple[int, int],
-        sha256: str,
-        allow_fixture: bool = True,
+        _sha256: str,
     ) -> tuple[list[dict], list[dict]]:
         self.calls += 1
         warnings = []
-        script = self.catalog.get(sha256) if allow_fixture else None
-        if script:
-            warnings.append(warning("FIXTURE_DETECTOR", "本图命中已登记夹具，检测框来自夹具脚本"))
-            return [dict(item) for item in script.get("candidates") or []], warnings
         if self._session is None:
             warnings.append(warning("DETECTOR_MODEL_MISSING", "未找到 best.onnx，本图没有检测候选"))
             return [], warnings
-        found = self._run_onnx(work_bgr, raw_size)
-        return found, warnings
+        return self._run_onnx(work_bgr, raw_size), warnings
 
     def _run_onnx(self, work_bgr: np.ndarray, raw_size: tuple[int, int]) -> list[dict]:
         size = int(self._manifest.get("input_size", self.settings.detect_input))

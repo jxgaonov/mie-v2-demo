@@ -62,6 +62,15 @@ def project_response(task: dict, repo, *, run_mode: str) -> dict:
                     "source": field.get("source") if value is not None else "",
                     "warning": warning,
                     "evidence_ids": field.get("evidence_ids") or [],
+                    "decisions": [
+                        {
+                            "value_raw": cand.get("value_raw"),
+                            "acceptance": cand.get("acceptance"),
+                            "reason": cand.get("reason"),
+                        }
+                        for cand in field.get("candidates") or []
+                        if cand.get("acceptance")
+                    ],
                 })
             observations = []
             for cand in (extracted.get(label["label_id"]) or {}).get("candidates") or []:

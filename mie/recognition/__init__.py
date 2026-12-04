@@ -15,6 +15,7 @@ ANCHOR_SPECS = [
     ("production_date", "field", ["生产日期", "制造日期", "MFG"]),
     ("expiry_date", "field", ["有效期至", "失效日期", "有效期", "EXP"]),
     ("shelf_life", "observation", ["保质期"]),
+    ("origin", "observation", ["原产地", "产地"]),
     ("net_weight", "field", ["净重", "Net Weight"]),
     ("gross_weight", "exclude", ["毛重", "Gross Weight", "Gross"]),
     ("weighing", "observation", ["散装称重", "称重"]),
@@ -30,7 +31,8 @@ _PHRASES = sorted(
 _DURATION = re.compile(r"\d+\s*(?:个\s*月|个月|天|年)")
 _BATCH_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/\-]*")
 AMBIGUOUS_CHARS = set("0O1Il8B")
-_FIELD_SCORE = {"ANCHOR_SAME_LINE": 0.86, "ANCHOR_NEXT_LINE": 0.78, "TITLE_REGION": 0.8}
+_FIELD_SCORE = {"ANCHOR_SAME_LINE": 0.86, "ANCHOR_NEXT_LINE": 0.78}
+_NON_NAME_LABELS = ("原产地", "产地", "地址", "规格")
 
 
 def fold_width(text: str) -> str:
@@ -265,12 +267,17 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
             basis = "ANCHOR_SAME_LINE"
             source_blocks = line["blocks"]
             source_map = char_map
-            if not raw and index + 1 < len(lines) and _near_line(line, lines[index + 1]) and not _find_anchors(_join_line(lines[index + 1]["blocks"])[0]):
-                raw = _join_line(lines[index + 1]["blocks"])[0].strip(" ：:;")
-                value_start = 0
-                basis = "ANCHOR_NEXT_LINE"
-                source_blocks = lines[index + 1]["blocks"]
-                source_map = _join_line(source_blocks)[1]
+            if not raw and index + 1 < len(lines):
+                next_text, next_map = _join_line(lines[index + 1]["blocks"])
+                if _near_line(line, lines[index + 1]) and not _find_anchors(next_text):
+                    located = next_text.strip(" ：:;")
+                    found_at = next_text.find(located) if located else -1
+                    if found_at >= 0:
+                        raw = located
+                        value_start = found_at
+                        basis = "ANCHOR_NEXT_LINE"
+                        source_blocks = lines[index + 1]["blocks"]
+                        source_map = next_map
             if hit["kind"] == "exclude" or not raw:
                 continue
             item = _emit(hit, raw, engine, basis, source_blocks, source_map, value_start)
@@ -279,12 +286,16 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
             consumed_until = max(consumed_until, hit["end"])
         if hits:
             continue
-        cy = _line_center(line)
         joined = text.strip()
-        if (cy - y1) / height <= 0.28 and _looks_like_title(joined, blocks):
-            candidates.append(_candidate("material_name", joined, normalize_value("material_name", joined), engine, line["blocks"], "TITLE_REGION", 0, len(joined), line["blocks"]))
+        if not joined:
+            continue
+        start, end = _raw_span(text, joined)
+        if _non_name_line(joined):
+            candidates.append(_candidate("material_name", joined, None, engine, line["blocks"], "FIELD_PREFIX_REJECTED", start, end, line["blocks"], char_map))
         elif _isolated_word(joined):
-            candidates.append(_candidate("material_name", joined, normalize_value("material_name", joined), engine, line["blocks"], "FIELD_ROLE_UNCONFIRMED", 0, len(joined), line["blocks"]))
+            candidates.append(_candidate("material_name", joined, normalize_value("material_name", joined), engine, line["blocks"], "FIELD_ROLE_UNCONFIRMED", start, end, line["blocks"], char_map))
+        elif (_line_center(line) - y1) / height <= 0.28 and _looks_like_title(joined, blocks):
+            candidates.append(_candidate("material_name", joined, normalize_value("material_name", joined), engine, line["blocks"], "TITLE_CLUE", start, end, line["blocks"], char_map))
     return [item for item in candidates if item]
 
 
@@ -391,8 +402,12 @@ def _value_after(text: str, start: int, end: int) -> tuple[str, int]:
         cursor += 1
     while cursor < end and text[cursor] in " \t":
         cursor += 1
-    raw = text[cursor:end].strip(" ；;，,")
-    return raw, cursor
+    window = text[cursor:end]
+    raw = window.strip(" ；;，,")
+    if not raw:
+        return "", cursor
+    offset = window.find(raw)
+    return raw, cursor + (offset if offset >= 0 else 0)
 
 
 def _emit(hit: dict, raw: str, engine: str, basis: str, blocks: list[dict], char_map: list, value_start: int) -> dict | None:
@@ -402,14 +417,25 @@ def _emit(hit: dict, raw: str, engine: str, basis: str, blocks: list[dict], char
         return _candidate(key, raw, fold_width(raw), engine, blocks, f"OBSERVATION_{key.upper()}", value_start, value_start + len(raw), blocks, char_map)
     if key == "expiry_date" and norm_date(raw) is None and _DURATION.search(fold_width(raw)):
         return _candidate("shelf_life", raw, fold_width(raw), engine, blocks, "OBSERVATION_SHELF_LIFE", value_start, value_start + len(raw), blocks, char_map)
+    span_end = None
     if key == "batch_no":
-        token = _BATCH_TOKEN.search(fold_width(raw))
-        raw = token.group(0) if token else ""
-        value_start = value_start
+        direct = _BATCH_TOKEN.search(raw)
+        if direct:
+            value_start += direct.start()
+            raw = direct.group(0)
+        else:
+            folded = fold_width(raw)
+            token = _BATCH_TOKEN.search(folded)
+            if not token:
+                return None
+            span_end = value_start + len(raw)
+            raw = token.group(0)
     value = normalize_value(key, raw) if raw else None
     if not raw or (key in {"production_date", "expiry_date", "net_weight", "batch_no"} and not value):
         return None
-    return _candidate(key, raw, value, engine, blocks, basis, value_start, value_start + len(raw), blocks, char_map)
+    if span_end is None:
+        span_end = value_start + len(raw)
+    return _candidate(key, raw, value, engine, blocks, basis, value_start, span_end, blocks, char_map)
 
 
 def _line_center(line: dict) -> float:
@@ -417,11 +443,30 @@ def _line_center(line: dict) -> float:
 
 
 def _looks_like_title(text: str, blocks: list[dict]) -> bool:
-    if _find_anchors(text):
+    if _find_anchors(text) or _non_name_line(text):
         return False
     joined = "\n".join(block.get("text") or "" for block in blocks)
     has_context = any(token in joined for token in ("净重", "规格", "LOT", "批号", "供应商", "生产日期"))
     return has_context and len(text) >= 2
+
+
+def _non_name_line(text: str) -> bool:
+    folded = fold_width(text).strip()
+    if not folded:
+        return False
+    if ":" in folded or "：" in folded:
+        return True
+    compact = re.sub(r"\s+", "", folded)
+    return any(compact.startswith(label) for label in _NON_NAME_LABELS)
+
+
+def _raw_span(text: str, raw: str) -> tuple[int, int]:
+    if not raw:
+        return 0, 0
+    start = text.find(raw)
+    if start < 0:
+        start = 0
+    return start, start + len(raw)
 
 
 def _isolated_word(text: str) -> bool:

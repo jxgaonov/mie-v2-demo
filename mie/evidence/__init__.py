@@ -9,30 +9,32 @@ ENGINE_FLOOR = {
     "Qwen2.5-VL": None,
 }
 
+# 标题线索、角色未确认和字段前缀残片没有语义资格，不能和明确锚词争用同一个字段。
+_INELIGIBLE_ROLE = {
+    "FIELD_ROLE_UNCONFIRMED": "FIELD_ROLE_UNCONFIRMED",
+    "TITLE_CLUE": "TITLE_CLUE",
+    "TITLE_REGION": "TITLE_CLUE",
+    "FIELD_PREFIX_REJECTED": "FIELD_PREFIX_REJECTED",
+}
+_THRESHOLD_REJECT = {"FIELD_OCCLUDED", "BELOW_THRESHOLD", "NO_VALUE"}
+
 
 def resolve_fields(candidates: list[dict], *, required_keys: list[str], occluded_polygons: list | None = None) -> list[dict]:
     """按标签字段隔离候选。同值合并，合格但不一致则 CONFLICT，订单期望值不能消解冲突。"""
     grouped: dict[str, list[dict]] = {}
     for cand in candidates:
-        if cand.get("role_basis") == "FIELD_ROLE_UNCONFIRMED":
-            grouped.setdefault(cand["key"], [])
-            grouped[cand["key"]].append({**cand, "_reject": "FIELD_ROLE_UNCONFIRMED"})
-            continue
-        if _occluded(cand.get("polygon_raw"), occluded_polygons or []):
-            grouped.setdefault(cand["key"], [])
-            grouped[cand["key"]].append({**cand, "_reject": "FIELD_OCCLUDED"})
-            continue
-        grouped.setdefault(cand["key"], []).append(cand)
+        item = _classify(cand, occluded_polygons or [])
+        grouped.setdefault(item["key"], []).append(item)
 
     keys = list(dict.fromkeys([*required_keys, *grouped.keys()]))
     resolved = []
     for key in keys:
         items = grouped.get(key) or []
         rejected = [item for item in items if item.get("_reject")]
-        accepted = [item for item in items if not item.get("_reject") and _passes_floor(item) and item.get("value")]
+        accepted = [item for item in items if not item.get("_reject")]
         if not accepted:
-            reason = rejected[0]["_reject"] if rejected else "NOT_FOUND"
-            resolved.append(_empty(key, "NOT_FOUND", reason, rejected or items))
+            reason = _missing_reason(rejected)
+            resolved.append(_empty(key, "NOT_FOUND", reason, [_publish(item, "REJECTED") for item in rejected]))
             continue
         by_value: dict[str, list[dict]] = {}
         for item in accepted:
@@ -50,9 +52,10 @@ def resolve_fields(candidates: list[dict], *, required_keys: list[str], occluded
                 "source": best.get("engine") or "",
                 "evidence_ids": _ids(group),
                 "reason": None,
-                "candidates": group,
+                "candidates": [_publish(item, "ACCEPTED") for item in group] + [_publish(item, "REJECTED") for item in rejected],
             })
             continue
+        conflict = "BATCH_EVIDENCE_CONFLICT" if key == "batch_no" else "FIELD_CONFLICT"
         resolved.append({
             "key": key,
             "status": "CONFLICT",
@@ -61,10 +64,48 @@ def resolve_fields(candidates: list[dict], *, required_keys: list[str], occluded
             "confidence": None,
             "source": "",
             "evidence_ids": _ids(accepted),
-            "reason": "BATCH_EVIDENCE_CONFLICT" if key == "batch_no" else "FIELD_CONFLICT",
-            "candidates": accepted,
+            "reason": conflict,
+            "candidates": [_publish(item, "CONFLICT") for item in accepted] + [_publish(item, "REJECTED") for item in rejected],
         })
     return resolved
+
+
+def _classify(cand: dict, occluded_polygons: list) -> dict:
+    item = dict(cand)
+    basis = item.get("role_basis") or ""
+    if basis in _INELIGIBLE_ROLE:
+        item["_reject"] = _INELIGIBLE_ROLE[basis]
+        return item
+    if _occluded(item.get("polygon_raw"), occluded_polygons):
+        item["_reject"] = "FIELD_OCCLUDED"
+        return item
+    if not item.get("value"):
+        item["_reject"] = "NO_VALUE"
+        return item
+    if not _passes_floor(item):
+        item["_reject"] = "BELOW_THRESHOLD"
+        return item
+    return item
+
+
+def _missing_reason(rejected: list[dict]) -> str:
+    failed = [item for item in rejected if item.get("_reject") in _THRESHOLD_REJECT]
+    chosen = (failed or rejected or [None])[0]
+    if not chosen:
+        return "NOT_FOUND"
+    return chosen["_reject"]
+
+
+def _publish(item: dict, acceptance: str) -> dict:
+    published = {key: value for key, value in item.items() if key != "_reject"}
+    published["acceptance"] = acceptance
+    if acceptance == "ACCEPTED":
+        published.pop("reason", None)
+    elif acceptance == "REJECTED":
+        published["reason"] = item.get("_reject")
+    else:
+        published["reason"] = "BATCH_EVIDENCE_CONFLICT" if item.get("key") == "batch_no" else "FIELD_CONFLICT"
+    return published
 
 
 def _passes_floor(item: dict) -> bool:

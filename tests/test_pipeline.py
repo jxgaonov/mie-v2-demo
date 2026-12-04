@@ -45,7 +45,7 @@ def test_model_point_maps_back_to_raw():
 
 
 def test_receive_is_only_stage_one(client: TestClient):
-    payload = client.get("/v1/demo/appendix-images").json()
+    payload = _two_images()
     first = client.post("/v1/tasks", json=payload)
     assert first.status_code == 201
     body = first.json()
@@ -102,7 +102,7 @@ def test_legacy_digest_unique_still_accepts_repeat(tmp_path: Path):
     )
     app = create_app(settings)
     with TestClient(app) as legacy_client:
-        payload = legacy_client.get("/v1/demo/appendix-images").json()
+        payload = _two_images()
         first = legacy_client.post("/v1/tasks", json=payload)
         second = legacy_client.post("/v1/tasks", json=payload)
     assert first.status_code == 201
@@ -111,7 +111,7 @@ def test_legacy_digest_unique_still_accepts_repeat(tmp_path: Path):
 
 
 def test_same_task_id_rejects_different_bytes(client: TestClient):
-    payload = client.get("/v1/demo/appendix-images").json()
+    payload = _two_images()
     created = client.post("/v1/tasks", json=payload)
     task_id = created.json()["task_id"]
     payload["task_id"] = task_id
@@ -132,8 +132,8 @@ def test_bad_image_and_limits(client: TestClient):
     assert too_many.status_code == 413
 
 
-def test_appendix_run_all_reviews_batch_conflict(client: TestClient):
-    payload = client.get("/v1/demo/appendix-images").json()
+def test_appendix_run_all_without_model_does_not_invent_boxes(client: TestClient):
+    payload = _two_images()
     created = client.post("/v1/tasks", json=payload)
     task_id = created.json()["task_id"]
     done = client.post(f"/v1/tasks/{task_id}/run-all")
@@ -143,34 +143,28 @@ def test_appendix_run_all_reviews_batch_conflict(client: TestClient):
     body = done.json()
     assert body["task_status"] == "DONE"
     assert body["verification_status"] == "REVIEW"
-    assert body["order_verification"]["material"]["status"] == "MATCH"
-    assert body["order_verification"]["material"]["observed"] == "M-1008"
-    assert body["order_verification"]["batch"]["status"] == "REVIEW"
-    assert body["order_verification"]["batch"]["observed"] is None
-    assert body["order_verification"]["batch"]["reason"] == "BATCH_EVIDENCE_CONFLICT"
-    assert body["images"][0]["label-type"] == "mixed"
-    assert body["images"][0]["processing_status"] == "PARTIAL"
-    assert body["images"][1]["label-type"] == "tpx"
-    assert body["images"][1]["processing_status"] == "COMPLETE"
-    info = body["supplier_label"][0]["label_info"]
-    assert [item["key"] for item in info] == [
-        "material_name", "batch_no", "production_date", "expiry_date", "net_weight", "supplier"
-    ]
-    assert info[0]["value"] == "聚乙烯树脂 HDPE 5502"
-    assert info[1]["value"] is None
-    assert "STK-MAT-20261130-001234" in body["tpx_label"][0]["qr_codes"]
-    assert "PPR-20261130-0009" in body["tpx_label"][1]["qr_codes"]
-    assert body["process_info"]["kie_channel"] == "MIXED"
-    assert body["process_info"]["channel_details"][0]["base_channel"] == "RULE"
-    assert body["raw_image_id"] is None
+    assert body["supplier_label"] == []
+    assert body["tpx_label"] == []
+    assert body["order_verification"]["material"]["status"] == "REVIEW"
+    assert body["order_verification"]["material"]["reason"] == "NO_BINDING_SIGNAL"
+    assert body["order_verification"]["batch"]["status"] == "SKIPPED"
+    assert [item["label-type"] for item in body["images"]] == [None, None]
+    assert body["process_info"]["kie_channel"] == "SKIPPED"
+    stages = {item["stage_id"]: item for item in client.get(f"/v1/tasks/{task_id}/stages").json()["stages"]}
+    assert stages["DETECT"]["status"] == "COMPLETED"
+    assert [item["code"] for item in stages["DETECT"]["warnings"]] == ["DETECTOR_MODEL_MISSING", "DETECTOR_MODEL_MISSING"]
+    assert stages["OCR"]["status"] == "SKIPPED"
+    assert stages["OCR"]["reason"] == "NO_SUPPLIER_ROI"
 
 
-def test_manual_ocr_rerun_keeps_code_branch(client: TestClient):
-    payload = client.get("/v1/demo/appendix-images").json()
+def test_ocr_rerun_without_labels_does_not_call_engine(client: TestClient):
+    payload = _two_images()
     task_id = client.post("/v1/tasks", json=payload).json()["task_id"]
     assert client.post(f"/v1/tasks/{task_id}/run-all").status_code == 200
     calls = client.app.state.engines.ocr.calls
     stages = {item["stage_id"]: item for item in client.get(f"/v1/tasks/{task_id}/stages").json()["stages"]}
+    assert stages["OCR"]["status"] == "SKIPPED"
+    assert stages["OCR"]["reason"] == "NO_SUPPLIER_ROI"
     stk_rev = stages["STK_CODES"]["stage_revision"]
     again = client.post(
         f"/v1/tasks/{task_id}/stages/OCR/execute",
@@ -183,10 +177,10 @@ def test_manual_ocr_rerun_keeps_code_branch(client: TestClient):
         json={"expected_revision": stages["OCR"]["stage_revision"], "rerun": True},
     )
     assert rerun.status_code == 202
-    assert client.app.state.engines.ocr.calls == calls + 1
+    assert client.app.state.engines.ocr.calls == calls
     after = {item["stage_id"]: item for item in client.get(f"/v1/tasks/{task_id}/stages").json()["stages"]}
     assert after["STK_CODES"]["stage_revision"] == stk_rev
-    assert after["STK_CODES"]["status"] == "COMPLETED"
+    assert after["STK_CODES"]["status"] == "SKIPPED"
     assert after["EXTRACT"]["status"] == "STALE"
     assert after["FINALIZE"]["status"] == "STALE"
 
@@ -206,7 +200,7 @@ def test_retake_does_not_call_detector(client: TestClient):
 
 
 def test_missing_dependency(client: TestClient):
-    payload = client.get("/v1/demo/appendix-images").json()
+    payload = _two_images()
     task_id = client.post("/v1/tasks", json=payload).json()["task_id"]
     denied = client.post(f"/v1/tasks/{task_id}/stages/OCR/execute", json={})
     assert denied.status_code == 409
@@ -214,18 +208,18 @@ def test_missing_dependency(client: TestClient):
 
 
 def test_qr_only_skips_text(client: TestClient):
-    payload = client.get("/v1/demo/appendix-images").json()
+    payload = _two_images()
     payload["config"]["qr_only"] = True
     task_id = client.post("/v1/tasks", json=payload).json()["task_id"]
     body = client.post(f"/v1/tasks/{task_id}/run-all").json()
     assert body["process_info"]["kie_channel"] == "SKIPPED"
     assert body["supplier_label"] == []
+    assert body["tpx_label"] == []
     assert body["verification_status"] == "REVIEW"
-    assert any(item["qr_codes"] for item in body["tpx_label"])
 
 
 def test_review_is_idempotent_and_conflicts(client: TestClient):
-    payload = client.get("/v1/demo/appendix-images").json()
+    payload = _two_images()
     task_id = client.post("/v1/tasks", json=payload).json()["task_id"]
     client.post(f"/v1/tasks/{task_id}/run-all")
     trace = client.get(f"/v1/tasks/{task_id}/trace").json()
@@ -374,6 +368,121 @@ def test_conflict_survives_expected_value():
     resolved = resolve_fields(candidates, required_keys=["batch_no"])
     assert resolved[0]["status"] == "CONFLICT"
     assert resolved[0]["value"] is None
+    assert {item["acceptance"] for item in resolved[0]["candidates"]} == {"CONFLICT"}
+
+
+def test_origin_fragment_does_not_clear_product_name():
+    blocks = [
+        {"block_id": "B0", "text": "地：四川", "confidence": 0.96, "polygon_raw": _box(0, 8, 120), "line_id": 0, "column_id": 0},
+        {"block_id": "B1", "text": "产品名称：佛手", "confidence": 0.99, "polygon_raw": _box(0, 48, 180), "line_id": 1, "column_id": 0},
+        {"block_id": "B2", "text": "生产日期：2026-09-02", "confidence": 0.95, "polygon_raw": _box(0, 140, 240), "line_id": 2, "column_id": 0},
+        {"block_id": "B3", "text": "保质期：24个月", "confidence": 0.94, "polygon_raw": _box(0, 180, 180), "line_id": 3, "column_id": 0},
+        {"block_id": "B4", "text": "散装称重：10千克", "confidence": 0.94, "polygon_raw": _box(0, 220, 200), "line_id": 4, "column_id": 0},
+        {"block_id": "B5", "text": "生产商：合肥一茶一花农业发展专业合作社", "confidence": 0.92, "polygon_raw": _box(0, 260, 360), "line_id": 5, "column_id": 0},
+    ]
+    found = extract_fields(blocks, engine="rule-kie", label_bounds=(0, 0, 400, 400))
+    by_key = {}
+    for item in found:
+        by_key.setdefault(item["key"], []).append(item)
+    resolved = {item["key"]: item for item in resolve_fields(found, required_keys=["material_name", "batch_no", "production_date", "expiry_date", "net_weight", "supplier"])}
+    assert resolved["material_name"]["status"] == "RECOGNIZED"
+    assert resolved["material_name"]["value"] == "佛手"
+    rejected = [item for item in resolved["material_name"]["candidates"] if item["acceptance"] == "REJECTED"]
+    assert any(item["value_raw"] == "地：四川" and item["reason"] == "FIELD_PREFIX_REJECTED" for item in rejected)
+    assert resolved["production_date"]["value"] == "2026-09-02"
+    for key in ("batch_no", "expiry_date", "net_weight", "supplier"):
+        assert resolved[key]["status"] == "NOT_FOUND"
+        assert resolved[key]["value"] is None
+    assert "origin" not in by_key
+    assert by_key["shelf_life"][0]["role_basis"] == "OBSERVATION_SHELF_LIFE"
+    assert by_key["weighing"][0]["value_raw"].startswith("10")
+    assert "合作社" in by_key["manufacturer"][0]["value_raw"]
+
+
+def test_confirmed_origin_is_observation_not_name():
+    blocks = [
+        {"block_id": "B1", "text": "产地：四川", "confidence": 0.95, "polygon_raw": _box(0, 10, 160), "line_id": 0, "column_id": 0},
+        {"block_id": "B2", "text": "地址：成都市", "confidence": 0.94, "polygon_raw": _box(0, 50, 180), "line_id": 1, "column_id": 0},
+        {"block_id": "B3", "text": "规格：500g", "confidence": 0.94, "polygon_raw": _box(0, 90, 160), "line_id": 2, "column_id": 0},
+    ]
+    found = extract_fields(blocks, engine="rule-kie", label_bounds=(0, 0, 400, 300))
+    origins = [item for item in found if item["key"] == "origin"]
+    assert len(origins) == 1
+    assert origins[0]["value_raw"] == "四川"
+    assert origins[0]["role_basis"] == "OBSERVATION_ORIGIN"
+    assert origins[0]["spans"][0]["start"] > 0
+    names = [item for item in found if item["key"] == "material_name"]
+    assert names
+    assert all(item["role_basis"] == "FIELD_PREFIX_REJECTED" and item["value"] is None for item in names)
+    resolved = resolve_fields(found, required_keys=["material_name"])
+    assert resolved[0]["status"] == "NOT_FOUND"
+    assert resolved[0]["value"] is None
+
+
+def test_two_explicit_names_still_conflict():
+    blocks = [
+        {"block_id": "B1", "text": "产品名称：佛手", "confidence": 0.97, "polygon_raw": _box(0, 10, 180), "line_id": 0, "column_id": 0},
+        {"block_id": "B2", "text": "品名：陈皮", "confidence": 0.96, "polygon_raw": _box(0, 50, 160), "line_id": 1, "column_id": 0},
+    ]
+    found = extract_fields(blocks, engine="rule-kie", label_bounds=(0, 0, 400, 200))
+    resolved = resolve_fields(found, required_keys=["material_name"])
+    assert resolved[0]["status"] == "CONFLICT"
+    assert resolved[0]["value"] is None
+    assert resolved[0]["reason"] == "FIELD_CONFLICT"
+    assert {item["value"] for item in resolved[0]["candidates"]} == {"佛手", "陈皮"}
+    assert {item["acceptance"] for item in resolved[0]["candidates"]} == {"CONFLICT"}
+
+
+def test_value_span_skips_separator_characters():
+    same_line = [{
+        "block_id": "B1",
+        "text": "产品名称：佛手；",
+        "confidence": 0.99,
+        "polygon_raw": _box(0, 10, 180),
+        "line_id": 0,
+        "column_id": 0,
+    }]
+    found = extract_fields(same_line, engine="rule-kie", label_bounds=(0, 0, 400, 200))
+    name = next(item for item in found if item["key"] == "material_name")
+    assert name["value_raw"] == "佛手"
+    assert name["spans"] == [{"block_id": "B1", "start": 5, "end": 7}]
+
+    split = [
+        {"block_id": "B1", "text": "产品名称", "confidence": 0.95, "polygon_raw": _box(0, 10, 120), "line_id": 0, "column_id": 0},
+        {"block_id": "B2", "text": "：佛手", "confidence": 0.95, "polygon_raw": _box(0, 44, 80), "line_id": 1, "column_id": 0},
+    ]
+    found = extract_fields(split, engine="rule-kie", label_bounds=(0, 0, 400, 200))
+    name = next(item for item in found if item["key"] == "material_name")
+    assert name["role_basis"] == "ANCHOR_NEXT_LINE"
+    assert name["value"] == "佛手"
+    assert name["spans"] == [{"block_id": "B2", "start": 1, "end": 3}]
+
+
+def test_candidate_acceptance_is_projected_per_evidence():
+    from mie.application.stages import _evidence_from_candidate
+
+    label = {"raw_image_id": "R1", "label_id": "L1"}
+    rejected = _evidence_from_candidate("T1", label, {
+        "evidence_ids": ["E9"],
+        "value_raw": "地：四川",
+        "engine": "rule-kie",
+        "role_basis": "FIELD_PREFIX_REJECTED",
+        "acceptance": "REJECTED",
+        "reason": "FIELD_PREFIX_REJECTED",
+        "block_ids": ["B0"],
+    }, "RECOGNIZED")
+    accepted = _evidence_from_candidate("T1", label, {
+        "evidence_ids": ["E1"],
+        "value_raw": "佛手",
+        "engine": "rule-kie",
+        "role_basis": "ANCHOR_SAME_LINE",
+        "acceptance": "ACCEPTED",
+        "block_ids": ["B1"],
+    }, "RECOGNIZED")
+    assert rejected["acceptance"] == "REJECTED"
+    assert rejected["reason"] == "FIELD_PREFIX_REJECTED"
+    assert accepted["acceptance"] == "ACCEPTED"
+    assert accepted["reason"] is None
 
 
 def test_material_mismatch_skips_batch():
@@ -438,6 +547,10 @@ def test_gpu_slot_is_single():
     for thread in threads:
         thread.join(3)
     assert current["max"] == 1
+
+
+def _two_images() -> dict:
+    return _task([_sharp_png(), _sharp_png()], order=True)
 
 
 def _task(images: list[str], order: bool) -> dict:

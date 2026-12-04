@@ -126,12 +126,7 @@ def stage_detect(task, repo, engines, settings, budget_ms: int) -> dict:
             continue
         work = load_bgr(repo.asset_path(item["work_image"]["ref"], ".png"))
         raw_w, raw_h = item["normalized_raw"]["size"]
-        use_model = bool((task.get("config") or {}).get("detect_with_model"))
-        found, notes = engines.detector.detect(work, (raw_w, raw_h), item["sha256"], allow_fixture=not use_model)
-        if use_model:
-            notes = [
-                warning("DETECTOR_MODEL_FORCED", "按任务要求忽略夹具，检测框来自模型", raw_image_id=item["raw_image_id"])
-            ] + list(notes)
+        found, notes = engines.detector.detect(work, (raw_w, raw_h), item["sha256"])
         warnings.extend(notes)
         if len(found) > settings.detect_max_candidates:
             warnings.append(warning("CANDIDATE_LIMIT_REACHED", "候选超过上限，未评估的角色不进入归属", raw_image_id=item["raw_image_id"]))
@@ -828,6 +823,10 @@ def _revision(repo, task_id: str, stage_id: str) -> int:
 
 
 def _evidence_from_candidate(task_id: str, label: dict, cand: dict, status: str) -> dict:
+    acceptance = cand.get("acceptance")
+    if acceptance not in {"ACCEPTED", "REJECTED", "CONFLICT"}:
+        acceptance = "ACCEPTED" if status == "RECOGNIZED" else "CONFLICT" if status == "CONFLICT" else "REJECTED"
+    reason = None if acceptance == "ACCEPTED" else cand.get("reason") or cand.get("role_basis")
     return {
         "evidence_id": (cand.get("evidence_ids") or [None])[0],
         "task_id": task_id,
@@ -838,8 +837,8 @@ def _evidence_from_candidate(task_id: str, label: dict, cand: dict, status: str)
         "polygon_raw": cand.get("polygon_raw"),
         "value_raw": cand.get("value_raw"),
         "role_basis": cand.get("role_basis"),
-        "acceptance": "ACCEPTED" if status == "RECOGNIZED" else "CONFLICT" if status == "CONFLICT" else "REJECTED",
-        "reason": cand.get("role_basis"),
+        "acceptance": acceptance,
+        "reason": reason,
     }
 
 

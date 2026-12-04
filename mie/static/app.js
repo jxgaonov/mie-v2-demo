@@ -286,10 +286,26 @@ const OBSERVATION_LABEL = {
   shelf_life: "保质期",
   weighing: "称重",
   manufacturer: "生产商",
+  origin: "产地",
 };
+
+const DECISION_LABEL = { ACCEPTED: "采纳", REJECTED: "拒绝", CONFLICT: "冲突" };
 
 const esc = (text) =>
   String(text).replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
+
+function decisionLines(field) {
+  const decisions = field.decisions || [];
+  const notable = decisions.some((item) => item.acceptance && item.acceptance !== "ACCEPTED");
+  if (!notable) return "";
+  return decisions
+    .map((item) => {
+      const label = DECISION_LABEL[item.acceptance] || item.acceptance || "";
+      const why = item.acceptance === "ACCEPTED" || !item.reason ? "" : ` · ${item.reason}`;
+      return `<li class="fwarn">${esc(item.value_raw || "—")} · ${esc(label + why)}</li>`;
+    })
+    .join("");
+}
 
 function fieldBlocks() {
   const groups = (state.task?.supplier_label || []).filter((entry) => (entry.label_info || []).length);
@@ -307,7 +323,7 @@ function fieldBlocks() {
           <span class="fk">${FIELD_LABEL[field.key] || field.key}</span>
           <span class="fv">${has ? esc(field.value) : "未识别"}</span>
           <span class="fc">${conf}</span>
-        </li>${field.warning ? `<li class="fwarn">${esc(field.warning)}</li>` : ""}`;
+        </li>${field.warning ? `<li class="fwarn">${esc(field.warning)}</li>` : ""}${decisionLines(field)}`;
       })
       .join("")}</ul>`;
 
@@ -506,7 +522,7 @@ function drawThumbs() {
 
 async function receive() {
   if (!state.files.length) {
-    flash("先选择图片，或载入示例双图", true);
+    flash("先选择图片", true);
     return;
   }
   const orderId = $("order-id").value.trim();
@@ -516,7 +532,6 @@ async function receive() {
       business_type: $("business").value,
       enable_vlm_fallback: $("vlm").checked,
       qr_only: $("qr-only").checked,
-      detect_with_model: $("model-detect").checked,
     },
   };
   if (orderId) {
@@ -551,16 +566,6 @@ $("files").addEventListener("change", async (event) => {
     state.files.push({ name: file.name, base64 });
   }
   $("file-count").textContent = state.files.length ? `${state.files.length} 张` : "未选择";
-});
-
-$("load-fixture").addEventListener("click", async () => {
-  const fixture = await api("/v1/demo/appendix-images");
-  state.files = fixture.image_base64.map((item, index) => ({ name: `appendix-${index}.png`, base64: item }));
-  $("order-id").value = fixture.order_context.order_id;
-  $("order-line").value = fixture.order_context.order_line_id;
-  $("vlm").checked = true;
-  $("file-count").textContent = `${state.files.length} 张`;
-  flash($("model-detect").checked ? "已载入 2 张示例图 · 检测将走模型" : "已载入 2 张示例图");
 });
 
 $("receive").addEventListener("click", () => receive().catch((error) => flash(error.message, true)));

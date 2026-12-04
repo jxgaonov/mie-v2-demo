@@ -39,7 +39,6 @@ class TaskConfigIn(BaseModel):
     business_type: str
     enable_vlm_fallback: bool = False
     qr_only: bool = False
-    detect_with_model: bool = False
 
 
 class TaskCreate(BaseModel):
@@ -104,19 +103,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "gpu_max_running": settings.gpu_max_running,
             "enable_vlm_crop": settings.enable_vlm_crop,
             "enable_parseq": settings.enable_parseq,
-        }
-
-    @app.get("/v1/demo/appendix-images")
-    def appendix_images():
-        images = app.state.engines.catalog.appendix_request_images()
-        return {
-            "image_base64": images,
-            "order_context": {"order_id": "ORD-260201", "order_line_id": "10"},
-            "config": {
-                "business_type": "material_preparation_verification",
-                "enable_vlm_fallback": True,
-                "qr_only": False,
-            },
         }
 
     @app.post("/v1/tasks")
@@ -321,7 +307,6 @@ def _accept(app: FastAPI, caller: str, payload: TaskCreate):
         "business_type": payload.config.business_type,
         "enable_vlm_fallback": payload.config.enable_vlm_fallback,
         "qr_only": payload.config.qr_only,
-        "detect_with_model": payload.config.detect_with_model,
         "schema": "mie-demo-4.1",
     }
     digest = digest_of(digest_body)
@@ -333,7 +318,6 @@ def _accept(app: FastAPI, caller: str, payload: TaskCreate):
         "business_type": payload.config.business_type,
         "enable_vlm_fallback": bool(payload.config.enable_vlm_fallback) and settings.enable_vlm_fallback_server,
         "qr_only": payload.config.qr_only,
-        "detect_with_model": bool(payload.config.detect_with_model),
         "order_requested": payload.order_context is not None,
     }
     now = utc_now()

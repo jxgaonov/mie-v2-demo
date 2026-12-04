@@ -17,12 +17,22 @@ def call(method, path, payload=None):
         return json.loads(resp.read())
 
 
+SAMPLE_PNG = (
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAAAwCAIAAAAuKetIAAAAZklEQVR4nNXOQREAIADDsFL/"
+    "ciYQETy4RkHONsokTuIkTuIkTuIkTuIkTuIkTuIkTuIkTuIkTuIkTuIkTuIkTuIkTuIkTuIk"
+    "TuIkTuIkTuIkTuIkTuIkTuIkTuIkTuIkTuL8HXh1AUMVAnxqQJBKAAAAAElFTkSuQmCC"
+)
+
+
 def main():
-    fixture = call("GET", "/v1/demo/appendix-images")
     body = {
-        "image_base64": fixture["image_base64"][:1],
-        "order_context": fixture["order_context"],
-        "config": {**fixture["config"], "detect_with_model": False},
+        "image_base64": [SAMPLE_PNG],
+        "order_context": {"order_id": "ORD-260201", "order_line_id": "10"},
+        "config": {
+            "business_type": "material_preparation_verification",
+            "enable_vlm_fallback": True,
+            "qr_only": False,
+        },
     }
     task = call("POST", "/v1/tasks", body)
     tid = task["task_id"]
