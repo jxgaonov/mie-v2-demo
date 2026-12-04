@@ -28,8 +28,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   order_snapshot_json TEXT,
   config_json TEXT NOT NULL,
   verification_status TEXT,
-  meta_json TEXT NOT NULL DEFAULT '{}',
-  UNIQUE (caller_id, req_digest)
+  meta_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS task_images (
@@ -207,6 +206,84 @@ CREATE TABLE IF NOT EXISTS asset_grants (
 CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, next_at);
 """
 
+_TASK_COLUMNS = (
+    "task_id",
+    "caller_id",
+    "req_digest",
+    "business_type",
+    "status",
+    "created_at",
+    "accepted_at",
+    "deadline_at",
+    "lease_until",
+    "run_attempt",
+    "active_run",
+    "run_mode",
+    "profile_snapshot_json",
+    "order_snapshot_json",
+    "config_json",
+    "verification_status",
+    "meta_json",
+)
+
+
+def _drop_task_digest_unique(conn: sqlite3.Connection) -> None:
+    """旧库把 (caller_id, req_digest) 做成唯一约束，相同图片会无法再收一次。"""
+    if not _task_digest_is_unique(conn):
+        return
+    if conn.in_transaction:
+        conn.commit()
+    listed = ", ".join(_TASK_COLUMNS)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        conn.executescript(
+            f"""
+            CREATE TABLE tasks_open (
+              task_id TEXT PRIMARY KEY,
+              caller_id TEXT NOT NULL,
+              req_digest TEXT NOT NULL,
+              business_type TEXT NOT NULL,
+              status TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              accepted_at TEXT NOT NULL,
+              deadline_at TEXT,
+              lease_until TEXT,
+              run_attempt INTEGER NOT NULL DEFAULT 0,
+              active_run TEXT,
+              run_mode TEXT,
+              profile_snapshot_json TEXT NOT NULL,
+              order_snapshot_json TEXT,
+              config_json TEXT NOT NULL,
+              verification_status TEXT,
+              meta_json TEXT NOT NULL DEFAULT '{{}}'
+            );
+            INSERT INTO tasks_open ({listed})
+            SELECT {listed} FROM tasks;
+            DROP TABLE tasks;
+            ALTER TABLE tasks_open RENAME TO tasks;
+            CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, deadline_at);
+            """
+        )
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
+
+
+def _task_digest_is_unique(conn: sqlite3.Connection) -> bool:
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone()
+    sql = " ".join((row[0] or "").split()) if row and row[0] else ""
+    if "UNIQUE (caller_id, req_digest)" in sql or "UNIQUE(caller_id, req_digest)" in sql:
+        return True
+    for index in conn.execute("PRAGMA index_list('tasks')"):
+        if not index["unique"]:
+            continue
+        name = str(index["name"])
+        if not name.replace("_", "").isalnum():
+            continue
+        columns = [item["name"] for item in conn.execute(f"PRAGMA index_info('{name}')")]
+        if columns == ["caller_id", "req_digest"]:
+            return True
+    return False
+
 
 class Database:
     def __init__(self, path: Path) -> None:
@@ -221,6 +298,8 @@ class Database:
             conn = self._connect()
             try:
                 conn.executescript(SCHEMA)
+                conn.commit()
+                _drop_task_digest_unique(conn)
                 conn.commit()
             finally:
                 conn.close()

@@ -326,13 +326,8 @@ def _accept(app: FastAPI, caller: str, payload: TaskCreate):
     }
     digest = digest_of(digest_body)
     repo = _repo(app)
-    existing = repo.find_digest(caller, digest)
-    if existing:
-        if payload.task_id and payload.task_id != existing["task_id"]:
-            raise ApiError(409, "TASK_ID_CONFLICT", "相同图片已登记为另一个任务", task_id=existing["task_id"])
-        return JSONResponse(status_code=200, content=_receive_snapshot(existing, repo))
     if payload.task_id and repo.get_task(payload.task_id) is not None:
-        raise ApiError(409, "TASK_ID_CONFLICT", "任务号已绑定不同图片", task_id=payload.task_id)
+        raise ApiError(409, "TASK_ID_CONFLICT", "任务号已存在", task_id=payload.task_id)
     task_id = payload.task_id or new_id()
     config = {
         "business_type": payload.config.business_type,

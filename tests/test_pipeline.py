@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import sqlite3
 from pathlib import Path
 
 import cv2
@@ -54,9 +55,59 @@ def test_receive_is_only_stage_one(client: TestClient):
     assert stages["RECEIVE"] == "COMPLETED"
     assert stages["QUALITY"] == "READY"
     assert stages["DETECT"] == "BLOCKED"
-    replay = client.post("/v1/tasks", json=payload)
-    assert replay.status_code == 200
-    assert replay.json()["task_id"] == body["task_id"]
+    again = client.post("/v1/tasks", json=payload)
+    assert again.status_code == 201
+    assert again.json()["task_id"] != body["task_id"]
+    again_stages = {item["stage_id"]: item["status"] for item in again.json()["stages"]}
+    assert again_stages["RECEIVE"] == "COMPLETED"
+    assert again_stages["QUALITY"] == "READY"
+    assert again_stages["DETECT"] == "BLOCKED"
+
+
+def test_legacy_digest_unique_still_accepts_repeat(tmp_path: Path):
+    db_path = tmp_path / "mie.sqlite"
+    legacy = sqlite3.connect(db_path)
+    legacy.executescript(
+        """
+        CREATE TABLE tasks (
+          task_id TEXT PRIMARY KEY,
+          caller_id TEXT NOT NULL,
+          req_digest TEXT NOT NULL,
+          business_type TEXT NOT NULL,
+          status TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          accepted_at TEXT NOT NULL,
+          deadline_at TEXT,
+          lease_until TEXT,
+          run_attempt INTEGER NOT NULL DEFAULT 0,
+          active_run TEXT,
+          run_mode TEXT,
+          profile_snapshot_json TEXT NOT NULL,
+          order_snapshot_json TEXT,
+          config_json TEXT NOT NULL,
+          verification_status TEXT,
+          meta_json TEXT NOT NULL DEFAULT '{}',
+          UNIQUE (caller_id, req_digest)
+        );
+        """
+    )
+    legacy.commit()
+    legacy.close()
+    settings = Settings(
+        data_dir=tmp_path,
+        db_path=db_path,
+        assets_dir=tmp_path / "assets",
+        detector_onnx=tmp_path / "missing.onnx",
+        inline_runner=True,
+    )
+    app = create_app(settings)
+    with TestClient(app) as legacy_client:
+        payload = legacy_client.get("/v1/demo/appendix-images").json()
+        first = legacy_client.post("/v1/tasks", json=payload)
+        second = legacy_client.post("/v1/tasks", json=payload)
+    assert first.status_code == 201
+    assert second.status_code == 201
+    assert first.json()["task_id"] != second.json()["task_id"]
 
 
 def test_same_task_id_rejects_different_bytes(client: TestClient):
