@@ -95,6 +95,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {
             "status": "ok",
             "detector": engines.detector.backend,
+            "detector_error": (getattr(engines.detector, "fault", None) or {}).get("message"),
             "ocr": engines.ocr.backend,
             "ocr_base_url": settings.ocr_base_url,
             "vlm": bool(settings.vlm_base_url),

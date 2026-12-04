@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shutil
 import sys
@@ -106,6 +107,7 @@ def main() -> None:
     onnx_dest = dest_dir / "best.onnx"
     shutil.copy2(onnx_src, onnx_dest)
     manifest = _manifest(args.class_profile, names, args.imgsz)
+    manifest["model_sha256"] = hashlib.sha256(onnx_dest.read_bytes()).hexdigest()
     manifest_path = dest_dir / "best.manifest.json"
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"模型 {onnx_dest}")

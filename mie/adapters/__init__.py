@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import base64
+import json
 import threading
 from typing import Any, Callable
 
 import cv2
 import numpy as np
 
-from mie.domain.common import new_id, utc_now, warning
+from mie.domain.common import new_id, sha256_bytes, utc_now, warning
 from mie.imaging.geometry import apply_polygon, invert_affine, letterbox_params, work_matrix
+from mie.imaging.labels import canonical_class_names, canonical_role
 
 
 class FixtureCatalog:
@@ -34,27 +36,94 @@ class Detector:
         self.catalog = catalog
         self.backend = "missing"
         self._session = None
-        self._manifest = _load_manifest(settings)
+        self._manifest: dict = {}
+        self.model: dict = {}
+        self.fault: dict | None = None
         self.calls = 0
         self._lock = threading.Lock()
         if settings.engine_mode != "fixture":
             self._try_load()
 
+    def model_public(self) -> dict:
+        return dict(self.model)
+
     def _try_load(self) -> None:
-        path = self.settings.detector_onnx
-        if not path.exists():
+        onnx_path, manifest_path = self.settings.detector_pair()
+        if not onnx_path.exists():
             self.backend = "missing"
+            self.fault = None
+            return
+        digest = sha256_bytes(onnx_path.read_bytes())
+        manifest, error = _read_manifest(manifest_path)
+        self.model = {"sha256": digest, "class_order_verified": False}
+        if error:
+            self.backend = "fault"
+            self.fault = error
+            return
+        self._manifest = manifest
+        classes = list(manifest["classes"])
+        self.model.update({
+            "model_id": manifest.get("model_id"),
+            "sha256": digest,
+            "classes": classes,
+            "roles": canonical_class_names(classes),
+            "input_size": int(manifest["input_size"]),
+            "box_format": manifest["box_format"],
+            "embedded_nms": bool(manifest["embedded_nms"]),
+            "class_order_verified": False,
+        })
+        expected = (manifest.get("model_sha256") or "").strip().lower()
+        if expected and expected != digest:
+            self.backend = "fault"
+            self.fault = {
+                "code": "DETECTOR_MANIFEST_MISMATCH",
+                "message": "检测清单的 model_sha256 与 ONNX 文件不一致",
+            }
             return
         try:
             import onnxruntime as ort
 
-            self._session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
-            self.backend = "onnx"
-            dummy = np.zeros((1, 3, self.settings.detect_input, self.settings.detect_input), np.float32)
-            self._session.run(None, {self._session.get_inputs()[0].name: dummy})
-        except Exception:
+            self._session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+            self._check_session(manifest)
+        except DetectorFault as exc:
             self._session = None
-            self.backend = "missing"
+            self.backend = "fault"
+            self.fault = {"code": exc.code, "message": exc.message}
+            return
+        except Exception as exc:
+            self._session = None
+            self.backend = "fault"
+            self.fault = {"code": "DETECTOR_INIT_FAILED", "message": f"检测模型初始化失败: {exc}"}
+            return
+        meta_names = _class_names_from_session(self._session)
+        if meta_names is not None and meta_names != classes:
+            self._session = None
+            self.backend = "fault"
+            self.fault = {
+                "code": "DETECTOR_MANIFEST_MISMATCH",
+                "message": f"清单类别 {classes} 与模型元数据 {meta_names} 不一致",
+            }
+            return
+        if meta_names is not None:
+            self.model["class_order_verified"] = True
+        self.backend = "onnx"
+        self.fault = None
+
+    def _check_session(self, manifest: dict) -> None:
+        size = int(manifest["input_size"])
+        shape = self._session.get_inputs()[0].shape
+        if len(shape) == 4:
+            height, width = _static_dim(shape[2]), _static_dim(shape[3])
+            if height and width and (height != size or width != size):
+                raise DetectorFault("DETECTOR_MANIFEST_MISMATCH", f"清单输入尺寸 {size} 与模型输入 {height}×{width} 不一致")
+        dummy = np.zeros((1, 3, size, size), np.float32)
+        outputs = self._session.run(None, {self._session.get_inputs()[0].name: dummy})
+        expected = 6 if manifest["embedded_nms"] else 4 + len(manifest["classes"])
+        if _prediction_rows(outputs[0], expected) is None:
+            raise DetectorFault(
+                "DETECTOR_MANIFEST_MISMATCH",
+                f"模型输出宽度不是 {expected}，与清单类别数 {len(manifest['classes'])} 不配套",
+            )
 
     def detect(
         self,
@@ -63,37 +132,48 @@ class Detector:
         _sha256: str,
     ) -> tuple[list[dict], list[dict]]:
         self.calls += 1
-        warnings = []
+        if self.fault:
+            return [], [warning(self.fault["code"], self.fault["message"])]
         if self._session is None:
-            warnings.append(warning("DETECTOR_MODEL_MISSING", "未找到 best.onnx，本图没有检测候选"))
-            return [], warnings
-        return self._run_onnx(work_bgr, raw_size), warnings
+            return [], [warning("DETECTOR_MODEL_MISSING", "未找到 best.onnx，本图没有检测候选")]
+        try:
+            return self._run_onnx(work_bgr, raw_size), []
+        except DetectorFault as exc:
+            return [], [warning(exc.code, exc.message)]
 
     def _run_onnx(self, work_bgr: np.ndarray, raw_size: tuple[int, int]) -> list[dict]:
-        size = int(self._manifest.get("input_size", self.settings.detect_input))
+        size = int(self._manifest["input_size"])
         blob, scale, pad_x, pad_y = _letterbox_blob(work_bgr, size)
         with self._lock:
             outputs = self._session.run(None, {self._session.get_inputs()[0].name: blob})
-        boxes = _decode_yolo(outputs[0], self._manifest, self.settings.detect_score)
+        expected = 6 if self._manifest.get("embedded_nms") else 4 + len(self._manifest["classes"])
+        rows = _prediction_rows(outputs[0], expected)
+        if rows is None:
+            raise DetectorFault("DETECTOR_OUTPUT_INVALID", "检测输出宽度与清单类别数不一致")
+        boxes = _decode_yolo(rows, self._manifest, self.settings.detect_score)
         work_h, work_w = work_bgr.shape[:2]
         raw_w, raw_h = raw_size
         matrix = work_matrix(work_w, work_h, raw_w, raw_h)
-        classes = self._manifest.get("classes") or ["supplier", "tpx"]
+        classes = list(self._manifest["classes"])
         candidates = []
         for box in boxes[: self.settings.detect_max_candidates]:
+            class_id = _exact_class_id(box["class_id"], len(classes))
+            if class_id is None:
+                raise DetectorFault("DETECTOR_OUTPUT_INVALID", "检测输出了清单范围外的类别 ID")
             x1 = (box["x1"] - pad_x) / scale
             y1 = (box["y1"] - pad_y) / scale
             x2 = (box["x2"] - pad_x) / scale
             y2 = (box["y2"] - pad_y) / scale
             work_poly = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
             raw_poly = apply_polygon(matrix, work_poly)
-            name = classes[box["class_id"]] if box["class_id"] < len(classes) else "unknown"
+            name = classes[class_id]
             candidates.append({
-                "role_hint": name,
+                "role_hint": canonical_role(name),
                 "score": box["score"],
                 "polygon_raw": raw_poly,
                 "polygon_work": work_poly,
                 "class_name": name,
+                "class_id": class_id,
             })
         return candidates
 
@@ -110,7 +190,7 @@ class CodeReader:
         except Exception:
             self._zxing = None
 
-    def read(self, raw_bgr: np.ndarray, sha256: str, window: tuple[int, int, int, int] | None) -> list[dict]:
+    def read(self, raw_bgr: np.ndarray, sha256: str, window: tuple[int, int, int, int] | None, *, enhance: bool = False) -> list[dict]:
         self.calls += 1
         found = []
         script = self.catalog.get(sha256)
@@ -128,11 +208,13 @@ class CodeReader:
                         "source": "fixture",
                     })
         if window is None:
-            return _merge_codes(found)
+            return merge_codes(found)
         left, top, right, bottom = window
         crop = raw_bgr[top:bottom, left:right]
+        if enhance:
+            crop = _enhance_code_window(crop)
         found.extend(self._decode_crop(crop, left, top))
-        return _merge_codes(found)
+        return merge_codes(found)
 
     def _decode_crop(self, crop: np.ndarray, left: int, top: int) -> list[dict]:
         found = []
@@ -536,13 +618,128 @@ class VlmScheduler:
         }
 
 
-def _load_manifest(settings) -> dict:
-    path = settings.detector_manifest
-    if not path.exists():
-        return {"classes": ["supplier", "tpx"], "input_size": 640, "box_format": "cxcywh"}
-    import json
+class DetectorFault(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
 
-    return json.loads(path.read_text(encoding="utf-8"))
+
+def _read_manifest(path) -> tuple[dict | None, dict | None]:
+    if not path.exists():
+        return None, {"code": "DETECTOR_MANIFEST_INVALID", "message": "检测清单不存在，不能按默认两类继续检测"}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None, {"code": "DETECTOR_MANIFEST_INVALID", "message": "检测清单无法解析"}
+    if not isinstance(data, dict):
+        return None, {"code": "DETECTOR_MANIFEST_INVALID", "message": "检测清单不是对象"}
+    error = _validate_manifest(data)
+    if error:
+        return None, error
+    return data, None
+
+
+def _validate_manifest(data: dict) -> dict | None:
+    classes = data.get("classes")
+    if not isinstance(classes, list) or not classes:
+        return {"code": "DETECTOR_MANIFEST_INVALID", "message": "检测清单缺少有序类别"}
+    seen = set()
+    for name in classes:
+        if not isinstance(name, str) or canonical_role(name) is None or name in seen:
+            return {"code": "DETECTOR_MANIFEST_INVALID", "message": f"检测清单类别不合法或重复: {name}"}
+        seen.add(name)
+    size = _whole_number(data.get("input_size"))
+    if size is None or size < 32:
+        return {"code": "DETECTOR_MANIFEST_INVALID", "message": "检测清单缺少合法的 input_size"}
+    if data.get("box_format") not in {"cxcywh", "xyxy"}:
+        return {"code": "DETECTOR_MANIFEST_INVALID", "message": "检测清单的 box_format 只能是 cxcywh 或 xyxy"}
+    if not isinstance(data.get("embedded_nms"), bool):
+        return {"code": "DETECTOR_MANIFEST_INVALID", "message": "检测清单缺少 embedded_nms"}
+    digest = data.get("model_sha256")
+    if digest is not None and (not isinstance(digest, str) or not digest.strip()):
+        return {"code": "DETECTOR_MANIFEST_INVALID", "message": "检测清单的 model_sha256 无效"}
+    data["input_size"] = size
+    return None
+
+
+def _whole_number(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return None
+
+
+def _static_dim(value) -> int | None:
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    return _whole_number(value)
+
+
+def _class_names_from_session(session) -> list[str] | None:
+    meta = getattr(session.get_modelmeta(), "custom_metadata_map", None) or {}
+    return _parse_class_names(meta.get("names"))
+
+
+def _parse_class_names(raw) -> list[str] | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        value = json.loads(raw)
+    except Exception:
+        try:
+            import ast
+
+            value = ast.literal_eval(raw)
+        except Exception:
+            return None
+    if isinstance(value, list) and value and all(isinstance(item, str) for item in value):
+        return [str(item) for item in value]
+    if isinstance(value, dict) and value:
+        try:
+            return [str(value[key]) for key in sorted(value, key=lambda item: int(item))]
+        except Exception:
+            return None
+    return None
+
+
+def _prediction_rows(output, width: int):
+    arr = np.array(output)
+    if arr.ndim == 3:
+        arr = arr[0]
+    if arr.ndim != 2:
+        return None
+    if arr.shape[1] == width:
+        return arr
+    if arr.shape[0] == width:
+        return arr.T
+    return None
+
+
+def _exact_class_id(value, count: int) -> int | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(number):
+        return None
+    rounded = int(round(number))
+    if abs(number - rounded) > 1e-3 or rounded < 0 or rounded >= count:
+        return None
+    return rounded
+
+
+def _enhance_code_window(crop: np.ndarray) -> np.ndarray:
+    if crop.size == 0:
+        return crop
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    height, width = gray.shape[:2]
+    tile = max(1, min(8, height, width))
+    equalized = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(tile, tile)).apply(gray)
+    return cv2.cvtColor(equalized, cv2.COLOR_GRAY2BGR)
 
 
 def _letterbox_blob(image: np.ndarray, size: int):
@@ -558,21 +755,24 @@ def _letterbox_blob(image: np.ndarray, size: int):
     return blob, scale, pad_x, pad_y
 
 
-def _decode_yolo(output, manifest: dict, score_floor: float) -> list[dict]:
-    arr = np.array(output)
-    if arr.ndim == 3:
-        arr = arr[0]
-    if arr.ndim == 2 and arr.shape[0] < arr.shape[1]:
-        arr = arr.T
+def _decode_yolo(arr: np.ndarray, manifest: dict, score_floor: float) -> list[dict]:
     if arr.size == 0:
         return []
     box_format = manifest.get("box_format", "cxcywh")
-    if arr.shape[1] == 6 and manifest.get("embedded_nms"):
+    if manifest.get("embedded_nms"):
         boxes = []
         for row in arr:
-            if float(row[4]) < score_floor:
+            score = float(row[4])
+            if score < score_floor:
                 continue
-            boxes.append({"x1": float(row[0]), "y1": float(row[1]), "x2": float(row[2]), "y2": float(row[3]), "score": float(row[4]), "class_id": int(row[5])})
+            boxes.append({
+                "x1": float(row[0]),
+                "y1": float(row[1]),
+                "x2": float(row[2]),
+                "y2": float(row[3]),
+                "score": score,
+                "class_id": float(row[5]),
+            })
         return boxes
     class_scores = arr[:, 4:]
     class_ids = class_scores.argmax(axis=1)
@@ -610,7 +810,7 @@ def _iou(a: dict, b: dict) -> float:
     return inter / (area_a + area_b - inter + 1e-6)
 
 
-def _merge_codes(found: list[dict]) -> list[dict]:
+def merge_codes(found: list[dict]) -> list[dict]:
     merged = []
     for code in found:
         twin = None

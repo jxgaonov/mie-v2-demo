@@ -8,8 +8,8 @@ import numpy as np
 
 from mie.imaging.geometry import (
     apply_point,
+    centroid,
     clip_box,
-    coverage,
     identity,
     invert_homography,
     point_in_polygon,
@@ -20,6 +20,31 @@ from mie.imaging.geometry import (
     scale_matrix,
     translate_matrix,
 )
+
+# 训练名和角色名。清单可以写标注时的类名，角色判定只看右侧的规范名。
+_ROLE_BY_CLASS = {
+    "supplier": "supplier",
+    "supplier_label": "supplier",
+    "tpx": "tpx",
+    "txp": "tpx",
+    "tpx_label": "tpx",
+    "txp_label": "tpx",
+    "stk": "stk",
+    "ppr": "ppr",
+}
+
+
+def canonical_role(name: str | None) -> str | None:
+    return _ROLE_BY_CLASS.get((name or "").strip().lower())
+
+
+def canonical_class_names(names: Sequence[str]) -> list[str]:
+    roles = []
+    for name in names:
+        role = canonical_role(str(name))
+        if role and role not in roles:
+            roles.append(role)
+    return roles
 
 
 def search_window(polygon: Sequence[Sequence[float]], width: int, height: int, profile: dict) -> tuple[int, int, int, int] | None:
@@ -34,55 +59,76 @@ def search_window(polygon: Sequence[Sequence[float]], width: int, height: int, p
 
 
 def refine_boundary(raw_bgr: np.ndarray, polygon: Sequence[Sequence[float]], profile: dict) -> dict:
-    """沿候选外沿收边。不可靠时回退保守框，并记录来源。"""
+    """沿候选外沿收边。不合格时回退到检测矩形，并写明原因。"""
     h, w = raw_bgr.shape[:2]
     window = search_window(polygon, w, h, profile)
     if window is None:
-        return {"ok": False, "reason": "WINDOW_EMPTY", "polygon_raw": [list(map(float, p)) for p in polygon]}
+        return _rect_fallback(polygon, w, h, "WINDOW_EMPTY", 0.0, None)
     left, top, right, bottom = window
     crop = raw_bgr[top:bottom, left:right]
-    fitted, support = _fit_quad(crop)
-    source = "CV_CONTOUR"
-    reason = None
-    if fitted is None or support < 0.35:
-        x1, y1, x2, y2 = polygon_bounds(polygon)
-        box = clip_box(x1, y1, x2, y2, w, h)
-        if box is None:
-            return {"ok": False, "reason": "WINDOW_EMPTY", "polygon_raw": [list(map(float, p)) for p in polygon]}
-        polygon_raw = quad_from_box(*box)
-        source = "SAFE_RECT"
-        reason = "CROP_GEOMETRY_FALLBACK"
+    quads = _contour_quads(crop)
+    support = max((item["score"] for item in quads), default=0.0)
+    score_min = float(profile.get("quad_score_min", 0.35))
+    for item in sorted(quads, key=lambda row: row["score"], reverse=True):
+        if item["score"] < score_min:
+            break
+        polygon_raw = [[p[0] + left, p[1] + top] for p in item["quad"]]
+        if _quad_acceptable(polygon_raw, polygon, profile):
+            return {
+                "ok": True,
+                "polygon_raw": [[float(p[0]), float(p[1])] for p in polygon_raw],
+                "geometry_source": "CV_CONTOUR",
+                "geometry_reason": None,
+                "edge_support": float(item["score"]),
+                "window": [left, top, right, bottom],
+                "reason": None,
+            }
+    if not quads:
+        reason = "NO_CONTOUR"
+    elif support < score_min:
+        reason = "LOW_EDGE_SUPPORT"
     else:
-        polygon_raw = [[p[0] + left, p[1] + top] for p in fitted]
-        if not _quad_sane(polygon_raw, polygon):
-            x1, y1, x2, y2 = polygon_bounds(polygon)
-            box = clip_box(x1, y1, x2, y2, w, h)
-            polygon_raw = quad_from_box(*box) if box else polygon_raw
-            source = "SAFE_RECT"
-            reason = "CROP_GEOMETRY_FALLBACK"
+        reason = "QUAD_REJECTED"
+    return _rect_fallback(polygon, w, h, reason, support, [left, top, right, bottom])
+
+
+def _rect_fallback(polygon, width: int, height: int, reason: str, support: float, window) -> dict:
+    x1, y1, x2, y2 = polygon_bounds(polygon)
+    box = clip_box(x1, y1, x2, y2, width, height)
+    if box is None:
+        return {
+            "ok": False,
+            "reason": "WINDOW_EMPTY",
+            "geometry_reason": "WINDOW_EMPTY",
+            "geometry_source": "SAFE_RECT",
+            "edge_support": float(support),
+            "polygon_raw": [[float(p[0]), float(p[1])] for p in polygon],
+            "window": window,
+        }
+    polygon_raw = quad_from_box(*box)
     return {
-        "ok": True,
+        "ok": reason != "WINDOW_EMPTY",
         "polygon_raw": [[float(p[0]), float(p[1])] for p in polygon_raw],
-        "geometry_source": source,
-        "edge_support": support,
-        "window": [left, top, right, bottom],
+        "geometry_source": "SAFE_RECT",
+        "geometry_reason": reason,
+        "edge_support": float(support),
+        "window": window,
         "reason": reason,
     }
 
 
-def _fit_quad(crop: np.ndarray) -> tuple[list | None, float]:
+def _contour_quads(crop: np.ndarray) -> list[dict]:
     if crop.size == 0:
-        return None, 0.0
+        return []
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
     edges = cv2.Canny(blur, 40, 140)
     contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
-        return None, 0.0
+        return []
     h, w = gray.shape[:2]
     area_img = float(h * w)
-    best = None
-    best_score = 0.0
+    found = []
     for contour in contours:
         area = cv2.contourArea(contour)
         if area < area_img * 0.05 or area > area_img * 0.98:
@@ -97,13 +143,10 @@ def _fit_quad(crop: np.ndarray) -> tuple[list | None, float]:
         if len(pts) != 4:
             continue
         ordered = _order_quad(pts)
-        # 靠近窗口外侧、面积合理的轮廓优先。
         margin = _border_distance(ordered, w, h)
         score = min(1.0, area / area_img) * 0.7 + max(0.0, 1.0 - margin / 40.0) * 0.3
-        if score > best_score:
-            best_score = score
-            best = ordered
-    return best, best_score
+        found.append({"quad": ordered, "score": float(score)})
+    return found
 
 
 def _border_distance(quad: list, w: int, h: int) -> float:
@@ -122,15 +165,72 @@ def _order_quad(pts: np.ndarray) -> list[list[float]]:
     return [[float(tl[0]), float(tl[1])], [float(tr[0]), float(tr[1])], [float(br[0]), float(br[1])], [float(bl[0]), float(bl[1])]]
 
 
-def _quad_sane(fitted: list, original: Sequence[Sequence[float]]) -> bool:
+def _quad_acceptable(fitted: Sequence[Sequence[float]], original: Sequence[Sequence[float]], profile: dict) -> bool:
+    if not _valid_quad(fitted):
+        return False
     if polygon_area(fitted) < 16:
         return False
     fx1, fy1, fx2, fy2 = polygon_bounds(fitted)
     ox1, oy1, ox2, oy2 = polygon_bounds(original)
-    # 拟合结果不应远离检测框。
     if fx1 < ox1 - 80 or fy1 < oy1 - 80 or fx2 > ox2 + 80 or fy2 > oy2 + 80:
         return False
-    return True
+    det_area = max(polygon_area(original), 1.0)
+    ratio = polygon_area(fitted) / det_area
+    if ratio < float(profile.get("quad_area_ratio_min", 0.45)):
+        return False
+    if ratio > float(profile.get("quad_area_ratio_max", 2.0)):
+        return False
+    overlap = _intersection_area(fitted, original) / polygon_area(fitted)
+    return overlap >= float(profile.get("quad_overlap_min", 0.7))
+
+
+def _valid_quad(polygon: Sequence[Sequence[float]]) -> bool:
+    if len(polygon) != 4:
+        return False
+    pts = []
+    for point in polygon:
+        if len(point) < 2:
+            return False
+        x, y = float(point[0]), float(point[1])
+        if not math.isfinite(x) or not math.isfinite(y):
+            return False
+        pts.append((x, y))
+    for i, a in enumerate(pts):
+        for b in pts[i + 1 :]:
+            if abs(a[0] - b[0]) < 1.0 and abs(a[1] - b[1]) < 1.0:
+                return False
+    return _convex(pts) and polygon_area(pts) > 1e-6
+
+
+def _convex(polygon: Sequence[Sequence[float]]) -> bool:
+    sign = 0
+    count = len(polygon)
+    for index in range(count):
+        x1, y1 = polygon[index]
+        x2, y2 = polygon[(index + 1) % count]
+        x3, y3 = polygon[(index + 2) % count]
+        cross = (x2 - x1) * (y3 - y2) - (y2 - y1) * (x3 - x2)
+        if abs(cross) < 1e-6:
+            continue
+        current = 1 if cross > 0 else -1
+        if sign and current != sign:
+            return False
+        sign = current
+    return sign != 0
+
+
+def _intersection_area(left: Sequence[Sequence[float]], right: Sequence[Sequence[float]]) -> float:
+    if len(left) < 3 or len(right) < 3:
+        return 0.0
+    first = np.asarray(left, dtype=np.float32).reshape(-1, 2)
+    second = np.asarray(right, dtype=np.float32).reshape(-1, 2)
+    if not np.isfinite(first).all() or not np.isfinite(second).all():
+        return 0.0
+    try:
+        area, _ = cv2.intersectConvexConvex(first, second)
+    except cv2.error:
+        return 0.0
+    return float(max(0.0, area))
 
 
 def build_visible_mask(
@@ -246,7 +346,7 @@ def warp_safe_roi(
     except ValueError:
         error = 1e9
     if error > float(profile.get("mapping_error_px", 2.0)) * 5:
-        return {"crop_status": "UNAVAILABLE", "reason": "CROP_GEOMETRY_FALLBACK", "mapping_error_px": error}
+        return {"crop_status": "UNAVAILABLE", "reason": "MAPPING_ERROR", "mapping_error_px": error}
     return {
         "crop_status": "READY",
         "reason": None,
@@ -299,20 +399,34 @@ def map_roi_point(roi_to_raw: Sequence[float], x: float, y: float) -> tuple[floa
 
 
 def code_owner(code_quad: Sequence[Sequence[float]], candidates: list[dict], cover_min: float) -> dict:
-    """按可见覆盖率把物理码绑定到唯一候选。跨框或只落在扩边时保留争议。"""
+    """按码四边形与原检测框的相交面积归属。扩边只用于找码，不参与归属。"""
+    if not _valid_quad(code_quad):
+        return {"owner_status": "UNBOUND", "owner_candidate_id": None, "coverage": 0.0, "conflict_candidate_ids": []}
+    area = polygon_area(code_quad)
+    cx, cy = centroid(code_quad)
     hits = []
-    cx, cy = (sum(p[0] for p in code_quad) / 4.0, sum(p[1] for p in code_quad) / 4.0)
+    best = 0.0
     for cand in candidates:
         poly = cand["polygon_raw"]
-        cover = coverage(code_quad, poly)
-        center_in = point_in_polygon(cx, cy, poly)
-        if cover >= cover_min and center_in:
+        cover = _intersection_area(code_quad, poly) / area if area > 1e-6 else 0.0
+        best = max(best, cover)
+        if cover >= cover_min and point_in_polygon(cx, cy, poly):
             hits.append((cover, cand))
     if len(hits) == 1:
-        return {"owner_status": "BOUND", "owner_candidate_id": hits[0][1]["candidate_id"], "coverage": hits[0][0]}
+        return {
+            "owner_status": "BOUND",
+            "owner_candidate_id": hits[0][1]["candidate_id"],
+            "coverage": hits[0][0],
+            "conflict_candidate_ids": [],
+        }
     if len(hits) > 1:
-        return {"owner_status": "CONFLICT", "owner_candidate_id": None, "coverage": max(h[0] for h in hits)}
-    return {"owner_status": "UNBOUND", "owner_candidate_id": None, "coverage": 0.0}
+        return {
+            "owner_status": "CONFLICT",
+            "owner_candidate_id": None,
+            "coverage": max(item[0] for item in hits),
+            "conflict_candidate_ids": [item[1]["candidate_id"] for item in hits],
+        }
+    return {"owner_status": "UNBOUND", "owner_candidate_id": None, "coverage": best, "conflict_candidate_ids": []}
 
 
 def protocol_of(payload: str, protocols: dict) -> tuple[str | None, str]:
@@ -327,6 +441,29 @@ def protocol_of(payload: str, protocols: dict) -> tuple[str | None, str]:
     if text.startswith("STK") or text.startswith("PPR"):
         return None, "INVALID"
     return None, "UNCONFIGURED"
+
+
+def code_retry_decision(cand: dict, codes: list[dict]) -> str:
+    """有码类提示且首读没有唯一有效码、也没有角色冲突时返回空字符串，表示可以补读。"""
+    hint = (cand.get("role_hint") or "").lower()
+    if any(cand.get("candidate_id") in (code.get("conflict_candidate_ids") or []) for code in codes):
+        return "CONFLICT"
+    owned = [
+        code
+        for code in codes
+        if code.get("owner_candidate_id") == cand.get("candidate_id") and code.get("owner_status") == "BOUND"
+    ]
+    valid = [code for code in owned if code.get("protocol_status") == "VALID" and code.get("protocol_role") in {"stk", "ppr"}]
+    roles = {code.get("protocol_role") for code in valid}
+    if len(roles) > 1 or (valid and hint == "supplier"):
+        return "CONFLICT"
+    if len(roles) == 1 and hint in {"stk", "ppr"} and hint != next(iter(roles)):
+        return "CONFLICT"
+    if roles:
+        return "NOT_NEEDED"
+    if hint in {"tpx", "stk", "ppr"}:
+        return ""
+    return "NOT_NEEDED"
 
 
 def assign_roles(candidates: list[dict], codes: list[dict], *, class_names: list[str]) -> list[dict]:

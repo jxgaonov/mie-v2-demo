@@ -19,10 +19,13 @@ from mie.imaging.geometry import (
     polygon_bounds,
     work_size_for,
 )
+from mie.adapters import merge_codes
 from mie.imaging.labels import (
     assign_roles,
     build_visible_mask,
+    canonical_class_names,
     code_owner,
+    code_retry_decision,
     mask_regions,
     occlusion_sets,
     protocol_of,
@@ -113,10 +116,19 @@ def stage_quality(task, repo, engines, settings, budget_ms: int) -> dict:
 
 
 def stage_detect(task, repo, engines, settings, budget_ms: int) -> dict:
+    fault = getattr(engines.detector, "fault", None)
+    model = engines.detector.model_public() if hasattr(engines.detector, "model_public") else {}
+    if fault:
+        return {
+            "status": "FAILED",
+            "reason": fault["code"],
+            "warnings": [warning(fault["code"], fault["message"])],
+            "payload": {"images": [], "model": model},
+        }
     quality = _payload(repo, task["task_id"], "QUALITY")
     usable = [item for item in quality.get("images") or [] if item["quality_status"] != "RETAKE"]
     if not usable:
-        return {"status": "SKIPPED", "reason": "ALL_IMAGES_RETAKE", "warnings": [], "payload": {"images": []}}
+        return {"status": "SKIPPED", "reason": "ALL_IMAGES_RETAKE", "warnings": [], "payload": {"images": [], "model": model}}
     class_names = _class_names(engines)
     outputs = []
     warnings = []
@@ -127,6 +139,14 @@ def stage_detect(task, repo, engines, settings, budget_ms: int) -> dict:
         work = load_bgr(repo.asset_path(item["work_image"]["ref"], ".png"))
         raw_w, raw_h = item["normalized_raw"]["size"]
         found, notes = engines.detector.detect(work, (raw_w, raw_h), item["sha256"])
+        fatal = next((note for note in notes if note.get("code") in _DETECTOR_FATAL), None)
+        if fatal:
+            return {
+                "status": "FAILED",
+                "reason": fatal["code"],
+                "warnings": notes,
+                "payload": {"images": [], "model": model},
+            }
         warnings.extend(notes)
         if len(found) > settings.detect_max_candidates:
             warnings.append(warning("CANDIDATE_LIMIT_REACHED", "候选超过上限，未评估的角色不进入归属", raw_image_id=item["raw_image_id"]))
@@ -143,11 +163,12 @@ def stage_detect(task, repo, engines, settings, budget_ms: int) -> dict:
                 "polygon_work": cand.get("polygon_work"),
                 "geometry_quality": "MODEL_BOX",
                 "class_name": cand.get("class_name") or cand.get("role_hint"),
+                "class_id": cand.get("class_id"),
                 "stack_order": cand.get("stack_order"),
                 "sha256": item["sha256"],
             })
         outputs.append({"raw_image_id": item["raw_image_id"], "image_index": item["image_index"], "sha256": item["sha256"], "candidates": candidates, "class_names": class_names})
-    return {"status": "COMPLETED", "warnings": warnings, "reason": None, "payload": {"images": outputs}}
+    return {"status": "COMPLETED", "warnings": warnings, "reason": None, "payload": {"images": outputs, "model": model}}
 
 
 def stage_crop(task, repo, engines, settings, budget_ms: int) -> dict:
@@ -158,46 +179,48 @@ def stage_crop(task, repo, engines, settings, budget_ms: int) -> dict:
     images = {item["raw_image_id"]: item for item in repo.list_images(task["task_id"])}
     geometry = task["profile_snapshot"]["geometry_profile"]
     protocols = task["profile_snapshot"]["business"].get("protocols") or {}
-    warnings = []
+    protocol_version = task["profile_snapshot"]["business"].get("protocol_version")
     labels = []
     observations = []
     pending = []
+    stage_started = time.perf_counter()
     for image_result in detected.get("images") or []:
         raw_image = images[image_result["raw_image_id"]]
         bgr = load_bgr(repo.asset_path(raw_image["normalized_ref"], ".png"))
         candidates = image_result.get("candidates") or []
-        image_codes = []
-        for cand in candidates:
-            window = search_window(cand["polygon_raw"], raw_image["width"], raw_image["height"], geometry)
-            reads = engines.codes.read(bgr, image_result.get("sha256") or raw_image["sha256"], window)
+        sha = image_result.get("sha256") or raw_image["sha256"]
+        class_names = canonical_class_names(image_result.get("class_names") or _class_names(engines))
+
+        def read_window(cand, enhance, _bgr=bgr, _sha=sha, _image=raw_image):
+            started = time.perf_counter()
+            window = search_window(cand["polygon_raw"], _image["width"], _image["height"], geometry)
+            if window is None:
+                return [], None, int((time.perf_counter() - started) * 1000)
+            reads = engines.codes.read(_bgr, _sha, window, enhance=enhance)
             for read in reads:
-                owner = code_owner(read["quad_raw"], candidates, float(geometry.get("code_cover_min", 0.95)))
-                role, protocol_status = protocol_of(read["payload"], protocols)
-                image_codes.append({
-                    "code_id": f"CODE-{raw_image['image_index']}-{len(image_codes) + 1}",
-                    "raw_image_id": raw_image["raw_image_id"],
-                    "symbology": read.get("symbology"),
-                    "payload": read["payload"],
-                    "quad_raw": read["quad_raw"],
-                    "source": read.get("source"),
-                    "owner_candidate_id": owner["owner_candidate_id"],
-                    "owner_status": owner["owner_status"],
-                    "coverage": owner["coverage"],
-                    "protocol_role": role,
-                    "protocol_status": "VALID" if protocol_status == "VALID" else protocol_status,
-                    "protocol_version": task["profile_snapshot"]["business"].get("protocol_version"),
-                })
-        class_names = image_result.get("class_names") or _class_names(engines)
-        decided = assign_roles(candidates, image_codes, class_names=class_names)
-        for code in image_codes:
-            owner_id = code.get("owner_candidate_id")
-            match = next((item for item in decided if item["candidate_id"] == owner_id), None)
-            code["owner_role"] = match.get("role") if match else None
-            observations.append(code)
+                read["read_pass"] = "retry" if enhance else "first"
+            return reads, window, int((time.perf_counter() - started) * 1000)
+
+        image_codes, decided = resolve_image_codes(
+            candidates,
+            read_window,
+            geometry,
+            protocols,
+            class_names=class_names,
+            protocol_version=protocol_version,
+            raw_image_id=raw_image["raw_image_id"],
+            image_index=raw_image["image_index"],
+            sha256=sha,
+            remaining_ms=lambda: budget_ms - (time.perf_counter() - stage_started) * 1000,
+        )
+        observations.extend(image_codes)
         masks = occlusion_sets(decided)
         for cand in decided:
+            cand["raw_image_id"] = raw_image["raw_image_id"]
+            cand["image_index"] = raw_image["image_index"]
+            cand["sha256"] = raw_image["sha256"]
+            cand["quality_status"] = quality.get(raw_image["raw_image_id"], {}).get("quality_status")
             if cand["role_status"] not in {"CONFIRMED", "UNCONFIRMED_RETRY"}:
-                warnings.append(warning("LABEL_ROLE_UNCERTAIN", "候选角色未确认", raw_image_id=raw_image["raw_image_id"]))
                 pending.append(cand)
                 continue
             t0 = time.perf_counter()
@@ -205,29 +228,34 @@ def stage_crop(task, repo, engines, settings, budget_ms: int) -> dict:
             boundary_ms = int((time.perf_counter() - t0) * 1000)
             polygon = refined.get("polygon_raw") or cand["polygon_raw"]
             extra = masks.get(cand["candidate_id"]) or {"occluders": [], "ambiguous": []}
-            t1 = time.perf_counter()
-            mask = build_visible_mask(raw_image["width"], raw_image["height"], polygon, extra["occluders"], extra["ambiguous"])
-            mask_ms = int((time.perf_counter() - t1) * 1000)
-            t2 = time.perf_counter()
-            warped = warp_safe_roi(bgr, polygon, mask, geometry)
-            warp_ms = int((time.perf_counter() - t2) * 1000)
-            if refined.get("reason"):
-                warnings.append(warning(refined["reason"], "裁剪几何已回退", raw_image_id=raw_image["raw_image_id"]))
+            if refined.get("geometry_reason") == "WINDOW_EMPTY":
+                mask = None
+                mask_ms = 0
+                warped = {"crop_status": "UNAVAILABLE", "reason": "WINDOW_EMPTY"}
+                warp_ms = 0
+            else:
+                t1 = time.perf_counter()
+                mask = build_visible_mask(raw_image["width"], raw_image["height"], polygon, extra["occluders"], extra["ambiguous"])
+                mask_ms = int((time.perf_counter() - t1) * 1000)
+                t2 = time.perf_counter()
+                warped = warp_safe_roi(bgr, polygon, mask, geometry)
+                warp_ms = int((time.perf_counter() - t2) * 1000)
+            timings = dict(cand.get("timings_ms") or {})
+            timings.update({"boundary_refine_ms": boundary_ms, "mask_build_ms": mask_ms, "crop_warp_ms": warp_ms})
             label = {
                 **cand,
-                "raw_image_id": raw_image["raw_image_id"],
-                "image_index": raw_image["image_index"],
-                "sha256": raw_image["sha256"],
                 "polygon_raw": polygon,
                 "geometry_source": refined.get("geometry_source") or "SAFE_RECT",
+                "geometry_reason": refined.get("geometry_reason"),
+                "edge_support": refined.get("edge_support"),
                 "geometry_method": warped.get("geometry_method"),
                 "crop_status": warped.get("crop_status"),
                 "crop_reason": warped.get("reason"),
-                "visible_regions": mask_regions(mask),
+                "mapping_error_px": warped.get("mapping_error_px"),
+                "visible_regions": mask_regions(mask) if mask is not None else [],
                 "occluded_regions": [{"outer": region, "holes": []} for region in extra["occluders"]],
                 "ambiguous_regions": [{"outer": region, "holes": []} for region in extra["ambiguous"]],
-                "timings_ms": {"boundary_refine_ms": boundary_ms, "mask_build_ms": mask_ms, "crop_warp_ms": warp_ms},
-                "quality_status": quality.get(raw_image["raw_image_id"], {}).get("quality_status"),
+                "timings_ms": timings,
             }
             if warped.get("crop_status") == "READY":
                 label["roi_ref"] = repo.store_image(warped["image"], task["caller_id"])
@@ -235,22 +263,244 @@ def stage_crop(task, repo, engines, settings, budget_ms: int) -> dict:
                 label["roi_size_px"] = warped["roi_size_px"]
                 label["raw_to_roi"] = warped["raw_to_roi"]
                 label["roi_to_raw"] = warped["roi_to_raw"]
-                label["mapping_error_px"] = warped.get("mapping_error_px")
             pending.append(label)
     confirmed = [item for item in pending if item.get("role_status") in {"CONFIRMED", "UNCONFIRMED_RETRY"} and item.get("raw_image_id")]
     confirmed = sorted(confirmed, key=lambda item: (item["image_index"], polygon_bounds(item["polygon_raw"])[1], polygon_bounds(item["polygon_raw"])[0], item["candidate_id"]))
     for item in confirmed:
         item["label_id"] = f"L-{repo.next_counter(task['task_id'], 'label'):03d}"
         labels.append(item)
+    unassigned = [item for item in pending if not item.get("label_id")]
     for code in observations:
         owner = next((item for item in labels if item["candidate_id"] == code.get("owner_candidate_id")), None)
         code["owner_label_id"] = owner["label_id"] if owner else None
+    warnings = _crop_warnings(labels, unassigned)
     return {
         "status": "COMPLETED",
         "warnings": warnings,
         "reason": None,
-        "payload": {"labels": labels, "observations": observations, "unassigned": [item for item in pending if not item.get("label_id")]},
+        "payload": {"labels": labels, "observations": observations, "unassigned": unassigned},
     }
+
+
+def resolve_image_codes(
+    candidates: list[dict],
+    read_window,
+    geometry: dict,
+    protocols: dict,
+    *,
+    class_names: list[str],
+    protocol_version: str | None,
+    raw_image_id: str,
+    image_index: int,
+    sha256: str,
+    remaining_ms,
+) -> tuple[list[dict], list[dict]]:
+    """先按原检测框读码，再对缺证据的有码类提示做有限补读，最后判定角色。"""
+    cover_min = float(geometry.get("code_cover_min", 0.95))
+    retry_enabled = bool(geometry.get("code_retry_enabled", True))
+    max_retries = int(geometry.get("code_retry_max_per_image", 2))
+    reserve = float(geometry.get("code_retry_reserve_ms", 800))
+    working = [dict(item) for item in candidates]
+    collected = []
+    windows = {}
+    read_ms = {}
+    decoded_first = {}
+    for cand in working:
+        reads, window, elapsed = read_window(cand, False)
+        cid = cand["candidate_id"]
+        windows[cid] = window
+        read_ms[cid] = elapsed
+        decoded_first[cid] = bool(reads)
+        collected.extend(_stamp_pass(reads, "first"))
+    first_obs = _decorate_codes(merge_codes(collected), working, cover_min, protocols, protocol_version, raw_image_id, image_index, sha256)
+    retry_ms = {}
+    retry_decoded = {}
+    retry_reason = {}
+    retry_reads = []
+    used = 0
+    for cand in working:
+        cid = cand["candidate_id"]
+        decision = code_retry_decision(cand, first_obs)
+        if decision:
+            retry_reason[cid] = decision
+            continue
+        if not retry_enabled:
+            retry_reason[cid] = "DISABLED"
+            continue
+        if windows.get(cid) is None:
+            retry_reason[cid] = "NO_WINDOW"
+            continue
+        if used >= max_retries:
+            retry_reason[cid] = "IMAGE_LIMIT"
+            continue
+        if remaining_ms() < reserve:
+            retry_reason[cid] = "BUDGET"
+            continue
+        reads, _, elapsed = read_window(cand, True)
+        used += 1
+        retry_ms[cid] = elapsed
+        retry_decoded[cid] = bool(reads)
+        retry_reason[cid] = None
+        retry_reads.extend(_stamp_pass(reads, "retry"))
+    observations = _decorate_codes(
+        merge_codes([*collected, *retry_reads]),
+        working,
+        cover_min,
+        protocols,
+        protocol_version,
+        raw_image_id,
+        image_index,
+        sha256,
+    )
+    for cand in working:
+        cid = cand["candidate_id"]
+        cand["code_attempts"] = {
+            "first": {
+                "executed": windows.get(cid) is not None,
+                "decoded": bool(decoded_first.get(cid)),
+                "elapsed_ms": read_ms.get(cid, 0),
+                **_attempt_view(first_obs, cid),
+            },
+            "retry": {
+                "executed": cid in retry_ms,
+                "decoded": bool(retry_decoded.get(cid)),
+                "reason": retry_reason.get(cid),
+                "elapsed_ms": retry_ms.get(cid, 0),
+                **(_attempt_view(observations, cid) if cid in retry_ms else {}),
+            },
+        }
+        cand["timings_ms"] = {"code_read_ms": read_ms.get(cid, 0), "code_retry_ms": retry_ms.get(cid, 0)}
+    decided = assign_roles(working, observations, class_names=class_names)
+    for code in observations:
+        owner_id = code.get("owner_candidate_id")
+        match = next((item for item in decided if item["candidate_id"] == owner_id), None)
+        code["owner_role"] = match.get("role") if match else None
+    for index, code in enumerate(observations, start=1):
+        code["code_id"] = f"CODE-{image_index}-{index}"
+    return observations, decided
+
+
+def _stamp_pass(reads: list[dict], read_pass: str) -> list[dict]:
+    stamped = []
+    for read in reads:
+        item = dict(read)
+        item["read_pass"] = read_pass
+        stamped.append(item)
+    return stamped
+
+
+def _decorate_codes(reads, candidates, cover_min, protocols, protocol_version, raw_image_id, image_index, sha256) -> list[dict]:
+    image_codes = []
+    for read in reads:
+        owner = code_owner(read["quad_raw"], candidates, cover_min)
+        role, protocol_status = protocol_of(read["payload"], protocols)
+        image_codes.append({
+            "raw_image_id": raw_image_id,
+            "image_index": image_index,
+            "sha256": sha256,
+            "symbology": read.get("symbology"),
+            "payload": read["payload"],
+            "quad_raw": read["quad_raw"],
+            "source": read.get("source"),
+            "read_pass": read.get("read_pass") or "first",
+            "owner_candidate_id": owner["owner_candidate_id"],
+            "owner_status": owner["owner_status"],
+            "coverage": owner["coverage"],
+            "conflict_candidate_ids": owner.get("conflict_candidate_ids") or [],
+            "protocol_role": role,
+            "protocol_status": "VALID" if protocol_status == "VALID" else protocol_status,
+            "protocol_version": protocol_version,
+        })
+    return image_codes
+
+
+def _attempt_view(codes: list[dict], candidate_id: str) -> dict:
+    related = []
+    for code in codes:
+        if code.get("owner_candidate_id") == candidate_id or candidate_id in (code.get("conflict_candidate_ids") or []):
+            related.append(code)
+    if not related:
+        return {"owner_status": None, "protocol_status": None, "protocol_role": None}
+    if any(code.get("owner_status") == "CONFLICT" for code in related):
+        return {"owner_status": "CONFLICT", "protocol_status": None, "protocol_role": None}
+    bound = [code for code in related if code.get("owner_status") == "BOUND"]
+    roles = {code.get("protocol_role") for code in bound if code.get("protocol_status") == "VALID" and code.get("protocol_role")}
+    return {
+        "owner_status": "BOUND" if bound else "UNBOUND",
+        "protocol_status": bound[0].get("protocol_status") if len(bound) == 1 else None,
+        "protocol_role": next(iter(roles)) if len(roles) == 1 else None,
+    }
+
+
+_CROP_FAIL_TEXT = {
+    "WINDOW_EMPTY": "窗口为空",
+    "NO_SAFE_REGION": "有效区域不足",
+    "MAPPING_ERROR": "坐标映射无效",
+    "NO_CONTOUR": "没有找到外轮廓",
+    "LOW_EDGE_SUPPORT": "边缘支撑不足",
+    "QUAD_REJECTED": "轮廓未通过几何检查",
+}
+
+
+def _crop_warnings(labels: list[dict], unassigned: list[dict]) -> list[dict]:
+    warnings = []
+    for item in unassigned:
+        warnings.append(warning(
+            "LABEL_ROLE_UNCERTAIN",
+            _role_warning_text(item),
+            raw_image_id=item.get("raw_image_id"),
+            candidate_id=item.get("candidate_id"),
+        ))
+    for item in labels:
+        if item.get("crop_status") != "READY":
+            reason = item.get("crop_reason") or item.get("geometry_reason") or "WINDOW_EMPTY"
+            detail = _CROP_FAIL_TEXT.get(reason, reason)
+            warnings.append(warning(
+                reason,
+                f"无法生成标签图：{detail}",
+                raw_image_id=item.get("raw_image_id"),
+                candidate_id=item.get("candidate_id"),
+                label_id=item.get("label_id"),
+            ))
+        elif item.get("geometry_reason"):
+            warnings.append(warning(
+                item["geometry_reason"],
+                "沿边拟合未通过，已用检测框裁剪",
+                raw_image_id=item.get("raw_image_id"),
+                candidate_id=item.get("candidate_id"),
+                label_id=item.get("label_id"),
+            ))
+        if item.get("role_status") == "UNCONFIRMED_RETRY":
+            warnings.append(warning(
+                "CODE_UNCONFIRMED",
+                _retry_status_text(item),
+                raw_image_id=item.get("raw_image_id"),
+                candidate_id=item.get("candidate_id"),
+                label_id=item.get("label_id"),
+            ))
+    return warnings
+
+
+def _role_warning_text(item: dict) -> str:
+    evidence = set(item.get("role_evidence") or [])
+    if evidence & {"CODE_ROLE_CONFLICT", "HINT_PROTOCOL_CONFLICT"}:
+        text = "角色未确认 · 类别与有效码冲突"
+    else:
+        text = "角色未确认 · 未找到可归属的有效码"
+    return _append_retry(text, item)
+
+
+def _retry_status_text(item: dict) -> str:
+    return _append_retry("有码类提示，尚无有效码", item)
+
+
+def _append_retry(text: str, item: dict) -> str:
+    retry = ((item.get("code_attempts") or {}).get("retry") or {})
+    if retry.get("executed"):
+        return f"{text}，已补读"
+    if retry.get("reason") == "BUDGET":
+        return f"{text}，补读因时间预算跳过"
+    return text
 
 
 def stage_ocr(task, repo, engines, settings, budget_ms: int) -> dict:
@@ -664,9 +914,20 @@ def _labels(repo, task_id: str) -> list[dict]:
     return list(_payload(repo, task_id, "CROP").get("labels") or [])
 
 
+_DETECTOR_FATAL = {
+    "DETECTOR_MANIFEST_INVALID",
+    "DETECTOR_MANIFEST_MISMATCH",
+    "DETECTOR_INIT_FAILED",
+    "DETECTOR_OUTPUT_INVALID",
+}
+
+
 def _class_names(engines) -> list[str]:
+    model = getattr(engines.detector, "model", None) or {}
+    if model.get("roles"):
+        return list(model["roles"])
     manifest = getattr(engines.detector, "_manifest", None) or {}
-    return list(manifest.get("classes") or ["supplier", "tpx"])
+    return canonical_class_names(manifest.get("classes") or [])
 
 
 def _ocr_signature(task: dict, engines) -> str:

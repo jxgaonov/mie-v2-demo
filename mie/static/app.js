@@ -147,11 +147,65 @@ const ROLE = {
   ppr: "PPR 码",
 };
 
-function cropLabels() {
-  const row = state.stages.find((item) => item.stage_id === "CROP");
-  const labels = row?.outputs?.labels || [];
+function cropOutput() {
+  return state.stages.find((item) => item.stage_id === "CROP")?.outputs || {};
+}
+
+function sameImage(item) {
   const image = state.task?.images?.[state.imageIndex];
-  return labels.filter((label) => !image?.raw_image_id || label.raw_image_id === image.raw_image_id);
+  if (!image?.raw_image_id) return true;
+  return item.raw_image_id === image.raw_image_id;
+}
+
+function cropLabels() {
+  return (cropOutput().labels || []).filter(sameImage);
+}
+
+function cropCards() {
+  const pending = (cropOutput().unassigned || []).filter((item) => item.raw_image_id && sameImage(item));
+  return [...cropLabels(), ...pending];
+}
+
+function cardKey(item) {
+  return item.label_id || item.candidate_id || "";
+}
+
+function cropCaption(item) {
+  const retry = item.code_attempts?.retry;
+  const modern = item.geometry_reason != null || item.code_attempts != null || item.edge_support != null;
+  const uncertain = item.role_status === "UNCERTAIN" || (!item.label_id && item.role_status && !["CONFIRMED", "UNCONFIRMED_RETRY"].includes(item.role_status));
+  if (uncertain) {
+    const evidence = item.role_evidence || [];
+    let text = evidence.includes("CODE_ROLE_CONFLICT") || evidence.includes("HINT_PROTOCOL_CONFLICT")
+      ? "角色未确认 · 类别与有效码冲突"
+      : "角色未确认 · 未找到可归属的有效码";
+    if (retry?.executed) text += " · 已补读";
+    else if (retry?.reason === "BUDGET") text += " · 补读因时间预算跳过";
+    return text;
+  }
+  if (item.role_status === "UNCONFIRMED_RETRY") {
+    let text = "有码类提示，尚无有效码";
+    if (retry?.executed) text += " · 已补读";
+    else if (retry?.reason === "BUDGET") text += " · 补读因时间预算跳过";
+    return text;
+  }
+  if (item.crop_status && item.crop_status !== "READY") {
+    const why = item.crop_reason || item.geometry_reason || "";
+    const text = {
+      WINDOW_EMPTY: "窗口为空",
+      NO_SAFE_REGION: "有效区域不足",
+      MAPPING_ERROR: "坐标映射无效",
+      NO_CONTOUR: "没有找到外轮廓",
+      LOW_EDGE_SUPPORT: "边缘支撑不足",
+      QUAD_REJECTED: "轮廓未通过几何检查",
+    }[why] || why;
+    return text ? `无法生成标签图 · ${text}` : "无法生成标签图";
+  }
+  if (item.geometry_reason && item.geometry_source === "SAFE_RECT" && item.crop_status === "READY") {
+    return "检测框裁剪，可继续识别";
+  }
+  if (!modern && item.geometry_source === "SAFE_RECT") return "回退";
+  return "";
 }
 
 function currentLabel() {
@@ -160,24 +214,27 @@ function currentLabel() {
 }
 
 function renderLabels() {
+  const cards = cropCards();
   const labels = cropLabels();
   const canCrop = labels.some((item) => item.roi_ref);
   if (!canCrop) state.view = "raw";
-  else if (!labels.some((item) => item.label_id === state.labelId)) state.labelId = labels[0].label_id;
+  else if (!cards.some((item) => cardKey(item) === state.labelId)) state.labelId = labels[0]?.label_id || null;
 
   $("views").querySelectorAll(".view").forEach((button) => {
     button.disabled = button.dataset.view === "crop" && !canCrop;
     button.classList.toggle("on", button.dataset.view === state.view);
   });
 
-  $("labels").innerHTML = labels
+  $("labels").innerHTML = cards
     .map((label) => {
+      const key = cardKey(label);
       const size = label.roi_size_px ? `${label.roi_size_px[0]}×${label.roi_size_px[1]}` : "未生成";
-      const fallback = label.geometry_source === "SAFE_RECT" ? '<span class="warn">回退</span>' : "";
-      const on = state.view === "crop" && label.label_id === state.labelId;
-      const role = ROLE[label.role] || label.role || "未定";
-      return `<button type="button" class="lbl ${label.role || ""}${on ? " on" : ""}" data-label="${label.label_id}">
-        <i></i>${label.label_id} · ${role} · ${size}${fallback}
+      const caption = cropCaption(label);
+      const on = key === state.labelId;
+      const role = ROLE[label.role] || ROLE[label.role_hint] || label.role || label.role_hint || "未定";
+      const id = label.label_id || label.candidate_id || "候选";
+      return `<button type="button" class="lbl ${label.role || ""}${on ? " on" : ""}" data-label="${esc(key)}">
+        <i></i><span>${esc(id)} · ${esc(role)} · ${esc(size)}${caption ? `<span class="warn"> · ${esc(caption)}</span>` : ""}</span>
       </button>`;
     })
     .join("");
@@ -235,7 +292,7 @@ function drawCrop(ctx, canvas) {
     ctx.textAlign = "start";
   };
   if (!label) return hint("本图没有裁剪结果");
-  if (!label.roi_ref) return hint(`${label.label_id} 没有生成裁剪图`);
+  if (!label.roi_ref) return hint(cropCaption(label) || `${label.label_id || label.candidate_id} 没有生成裁剪图`);
   const bitmap = state.blobs?.[label.roi_ref];
   if (!bitmap) return hint("裁剪图加载中…");
 
@@ -250,16 +307,22 @@ function drawCrop(ctx, canvas) {
 
 function paintPolys(ctx, payload, image, scale = 1) {
   const polys = [];
-  const push = (poly, color) => poly && polys.push({ poly, color });
+  const push = (poly, color, text) => poly && polys.push({ poly, color, text });
   (payload.images || []).forEach((item) => {
-    (item.candidates || []).forEach((cand) => push(cand.polygon_raw, "#c07a12"));
+    if (item.raw_image_id && image && item.raw_image_id !== image.raw_image_id) return;
+    (item.candidates || []).forEach((cand) => push(cand.polygon_raw, "#c07a12", cand.class_id == null ? "" : `${cand.class_id}:${cand.class_name || cand.role_hint || ""} ${Number(cand.score || 0).toFixed(2)}`));
   });
   (payload.labels || []).forEach((label) => {
     if (label.raw_image_id && image && label.raw_image_id !== image.raw_image_id) return;
-    push(label.polygon_raw, label.role === "supplier" ? "#1f7a4d" : "#1f5fa8");
+    push(label.polygon_raw, label.role === "supplier" ? "#1f7a4d" : "#1f5fa8", cropCaption(label));
+  });
+  (payload.unassigned || []).forEach((label) => {
+    if (!label.raw_image_id || (image && label.raw_image_id !== image.raw_image_id)) return;
+    push(label.polygon_raw, "#9a6408", cropCaption(label));
   });
   ctx.lineWidth = 2;
-  polys.forEach(({ poly, color }) => {
+  ctx.font = "12px Segoe UI";
+  polys.forEach(({ poly, color, text }) => {
     ctx.strokeStyle = color;
     ctx.beginPath();
     poly.forEach((point, index) => {
@@ -270,6 +333,10 @@ function paintPolys(ctx, payload, image, scale = 1) {
     });
     ctx.closePath();
     ctx.stroke();
+    if (text) {
+      ctx.fillStyle = color;
+      ctx.fillText(text, poly[0][0] * scale, Math.max(12, poly[0][1] * scale - 4));
+    }
   });
 }
 
@@ -387,6 +454,8 @@ function summaryBlocks() {
     ...extra,
   ])}</section>`);
 
+  const detected = detectRows();
+  if (detected) blocks.push(detected);
   blocks.push(fieldBlocks());
   const checks = layoutRows();
   if (checks) blocks.push(checks);
@@ -396,6 +465,27 @@ function summaryBlocks() {
   }
 
   return blocks.join("");
+}
+
+function detectRows() {
+  if (state.stage !== "DETECT") return "";
+  const stage = state.stages.find((item) => item.stage_id === "DETECT");
+  const payload = stage?.outputs || {};
+  const model = payload.model || {};
+  const rows = (payload.images || [])
+    .filter(sameImage)
+    .flatMap((item) => item.candidates || []);
+  const verified = model.class_order_verified ? "已核对" : "未核对元数据";
+  const head = [
+    ["模型", model.model_id || "—"],
+    ["类别", (model.classes || []).join(" / ") || "—"],
+    ["顺序", verified],
+  ];
+  const body = rows
+    .map((item) => `<li class="fld"><span class="fk">${esc(item.candidate_id || "")}</span><span class="fv">${item.class_id ?? "—"} · ${esc(item.class_name || item.role_hint || "")}</span><span class="fc">${Number(item.score || 0).toFixed(2)}</span></li>`)
+    .join("");
+  const table = `<dl class="kv">${head.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>`;
+  return `<section class="sec"><h2>检测候选</h2>${table}${body ? `<ul class="fields">${body}</ul>` : ""}</section>`;
 }
 
 function layoutRows() {
@@ -621,7 +711,8 @@ $("labels").addEventListener("click", (event) => {
   const button = event.target.closest("[data-label]");
   if (!button) return;
   state.labelId = button.dataset.label;
-  state.view = "crop";
+  const item = cropCards().find((card) => cardKey(card) === state.labelId);
+  state.view = item?.roi_ref ? "crop" : "raw";
   renderLabels();
   draw();
 });
@@ -657,7 +748,7 @@ function readBase64(file) {
 api("/v1/health")
   .then((health) => {
     $("service-text").textContent = "服务正常";
-    const detect = health.detector === "missing" ? "模型未就位" : "已就绪";
+    const detect = health.detector === "missing" ? "模型未就位" : health.detector === "fault" ? (health.detector_error || "模型清单不匹配") : "已就绪";
     $("env-body").innerHTML = [
       `标签检测：${detect}`,
       `OCR：${health.ocr_base_url || health.ocr || "-"}`,

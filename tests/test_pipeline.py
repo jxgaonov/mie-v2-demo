@@ -522,6 +522,246 @@ def test_annotations_reject_bad_span_and_keep_group_together(tmp_path: Path):
     assert not (tmp_path / "out" / "test" / "S3.txt").exists()
 
 
+def test_code_owner_uses_intersection_area():
+    from mie.imaging.labels import code_owner
+
+    box = {"candidate_id": "C1", "polygon_raw": [[0, 0], [100, 0], [100, 100], [0, 100]]}
+    other = {"candidate_id": "C2", "polygon_raw": [[200, 200], [300, 200], [300, 300], [200, 300]]}
+    clipped = [[10, 10], [90, 10], [90, 102], [10, 102]]
+    bound = code_owner(clipped, [box, other], 0.95)
+    assert bound["owner_status"] == "BOUND"
+    assert bound["owner_candidate_id"] == "C1"
+    assert bound["coverage"] > 0.95
+    low = [[10, 10], [90, 10], [90, 120], [10, 120]]
+    unbound = code_owner(low, [box], 0.95)
+    assert unbound["owner_status"] == "UNBOUND"
+    wide = {"candidate_id": "C2", "polygon_raw": [[0, 0], [120, 0], [120, 120], [0, 120]]}
+    conflict = code_owner([[20, 20], [80, 20], [80, 80], [20, 80]], [box, wide], 0.95)
+    assert conflict["owner_status"] == "CONFLICT"
+    assert conflict["owner_candidate_id"] is None
+    assert set(conflict["conflict_candidate_ids"]) == {"C1", "C2"}
+
+
+def test_refine_boundary_keeps_outer_quad_and_rejects_weak_or_inner_edges():
+    from mie.imaging.labels import refine_boundary
+
+    profile = {
+        "expand_ratio": 0.03,
+        "expand_px_cap": 48,
+        "quad_score_min": 0.35,
+        "quad_area_ratio_min": 0.45,
+        "quad_area_ratio_max": 2.0,
+        "quad_overlap_min": 0.7,
+    }
+    sharp = np.full((600, 800, 3), 180, np.uint8)
+    cv2.rectangle(sharp, (120, 120), (480, 380), (250, 250, 250), -1)
+    cv2.rectangle(sharp, (120, 120), (480, 380), (20, 20, 20), 3)
+    tight = refine_boundary(sharp, [[118, 118], [482, 118], [482, 382], [118, 382]], profile)
+    assert tight["geometry_source"] == "CV_CONTOUR"
+    assert tight["geometry_reason"] is None
+    assert tight["edge_support"] >= 0.35
+
+    faint = np.full((600, 800, 3), 230, np.uint8)
+    cv2.rectangle(faint, (120, 120), (480, 380), (245, 245, 245), -1)
+    weak = refine_boundary(faint, [[118, 118], [482, 118], [482, 382], [118, 382]], profile)
+    assert weak["geometry_source"] == "SAFE_RECT"
+    assert weak["geometry_reason"] in {"NO_CONTOUR", "LOW_EDGE_SUPPORT", "QUAD_REJECTED"}
+
+    inner = np.full((400, 500, 3), 180, np.uint8)
+    cv2.rectangle(inner, (180, 140), (260, 200), (20, 20, 20), -1)
+    rejected = refine_boundary(inner, [[20, 20], [480, 20], [480, 380], [20, 380]], profile)
+    assert rejected["geometry_source"] == "SAFE_RECT"
+    assert rejected["geometry_reason"] in {"LOW_EDGE_SUPPORT", "QUAD_REJECTED", "NO_CONTOUR"}
+
+
+def test_retry_recovers_tpx_and_stops_on_conflict_or_budget():
+    from mie.adapters import merge_codes
+    from mie.application.stages import resolve_image_codes
+
+    protocols = {
+        "stk": {"prefix": "STK-", "min_length": 8, "max_length": 64},
+        "ppr": {"prefix": "PPR-", "min_length": 8, "max_length": 64},
+    }
+    geometry = {"code_cover_min": 0.95, "code_retry_enabled": True, "code_retry_max_per_image": 1, "code_retry_reserve_ms": 500}
+    box = [[100, 100], [400, 100], [400, 320], [100, 320]]
+    code = {"symbology": "QR", "payload": "STK-00001234", "quad_raw": [[140, 140], [200, 140], [200, 200], [140, 200]], "source": "test"}
+    calls = []
+
+    def reader(cand, enhance):
+        calls.append((cand["candidate_id"], enhance))
+        if enhance and cand["candidate_id"] == "C1":
+            return [dict(code)], box, 3
+        return [], box, 2
+
+    observations, decided = resolve_image_codes(
+        [{"candidate_id": "C1", "role_hint": "tpx", "polygon_raw": box}],
+        reader,
+        geometry,
+        protocols,
+        class_names=["supplier", "tpx"],
+        protocol_version="fixture",
+        raw_image_id="RAW",
+        image_index=0,
+        sha256="abc",
+        remaining_ms=lambda: 5000,
+    )
+    assert decided[0]["role"] == "stk"
+    assert decided[0]["role_status"] == "CONFIRMED"
+    assert decided[0]["code_attempts"]["retry"]["executed"] is True
+    assert observations[0]["owner_status"] == "BOUND"
+    assert observations[0]["read_pass"] == "retry"
+    assert observations[0]["raw_image_id"] == "RAW"
+
+    calls.clear()
+    _, skipped = resolve_image_codes(
+        [{"candidate_id": "C1", "role_hint": "tpx", "polygon_raw": box}],
+        reader,
+        geometry,
+        protocols,
+        class_names=["supplier", "tpx"],
+        protocol_version="fixture",
+        raw_image_id="RAW",
+        image_index=0,
+        sha256="abc",
+        remaining_ms=lambda: 100,
+    )
+    assert skipped[0]["role_status"] == "UNCERTAIN"
+    assert skipped[0]["code_attempts"]["retry"]["reason"] == "BUDGET"
+    assert all(not enhance for _, enhance in calls)
+
+    inside = {"symbology": "QR", "payload": "STK-00001234", "quad_raw": [[20, 20], [80, 20], [80, 80], [20, 80]], "source": "test"}
+    seen = []
+
+    def conflicting(cand, enhance):
+        seen.append((cand["candidate_id"], enhance))
+        return [dict(inside)], box, 1
+
+    conflict_obs, conflicted = resolve_image_codes(
+        [
+            {"candidate_id": "A", "role_hint": "tpx", "polygon_raw": [[0, 0], [100, 0], [100, 100], [0, 100]]},
+            {"candidate_id": "B", "role_hint": "tpx", "polygon_raw": [[0, 0], [120, 0], [120, 120], [0, 120]]},
+        ],
+        conflicting,
+        {**geometry, "code_retry_max_per_image": 2},
+        protocols,
+        class_names=["supplier", "tpx"],
+        protocol_version="fixture",
+        raw_image_id="RAW",
+        image_index=1,
+        sha256="abc",
+        remaining_ms=lambda: 5000,
+    )
+    assert conflict_obs[0]["owner_status"] == "CONFLICT"
+    assert {item["role_status"] for item in conflicted} == {"UNCERTAIN"}
+    assert all(not enhance for _, enhance in seen)
+    assert all(item["code_attempts"]["retry"]["reason"] == "CONFLICT" for item in conflicted)
+
+    supplier_calls = []
+
+    def supplier_reader(cand, enhance):
+        supplier_calls.append(enhance)
+        return [dict(code)], box, 1
+
+    _, supplier = resolve_image_codes(
+        [{"candidate_id": "S", "role_hint": "supplier", "polygon_raw": box}],
+        supplier_reader,
+        geometry,
+        protocols,
+        class_names=["supplier", "tpx"],
+        protocol_version="fixture",
+        raw_image_id="RAW",
+        image_index=2,
+        sha256="abc",
+        remaining_ms=lambda: 5000,
+    )
+    assert supplier[0]["role_status"] == "UNCERTAIN"
+    assert "CODE_ROLE_CONFLICT" in supplier[0]["role_evidence"]
+    assert supplier_calls == [False]
+
+    _, stk = resolve_image_codes(
+        [{"candidate_id": "K", "role_hint": "stk", "polygon_raw": box}],
+        lambda cand, enhance: ([], box, 1),
+        geometry,
+        protocols,
+        class_names=["supplier", "stk", "ppr"],
+        protocol_version="fixture",
+        raw_image_id="RAW",
+        image_index=3,
+        sha256="abc",
+        remaining_ms=lambda: 5000,
+    )
+    assert stk[0]["role"] == "stk"
+    assert stk[0]["role_status"] == "UNCONFIRMED_RETRY"
+    assert stk[0]["code_attempts"]["retry"]["executed"] is True
+
+    near = {"payload": "STK-00001234", "quad_raw": [[0, 0], [10, 0], [10, 10], [0, 10]]}
+    far = {"payload": "STK-00001234", "quad_raw": [[100, 100], [110, 100], [110, 110], [100, 110]]}
+    assert len(merge_codes([near, dict(near), far])) == 2
+
+
+def test_detector_manifest_must_match_onnx(tmp_path: Path):
+    onnx = Path(__file__).resolve().parents[1] / "models" / "best.onnx"
+    if not onnx.is_file():
+        pytest.skip("没有随仓库提供的 best.onnx")
+    pytest.importorskip("onnxruntime")
+    from mie.adapters import Detector, FixtureCatalog
+
+    good = Path(__file__).resolve().parents[1] / "models" / "best.manifest.json"
+    matched = Detector(Settings(detector_onnx=onnx, detector_manifest=good, engine_mode="auto"), FixtureCatalog())
+    assert matched.fault is None
+    assert matched.backend == "onnx"
+    assert matched.model["classes"] == ["supplier_label", "txp_label"]
+    assert matched.model["roles"] == ["supplier", "tpx"]
+    assert matched.model["class_order_verified"] is True
+
+    swapped = tmp_path / "swapped.json"
+    body = json.loads(good.read_text(encoding="utf-8"))
+    body["classes"] = ["txp_label", "supplier_label"]
+    swapped.write_text(json.dumps(body), encoding="utf-8")
+    wrong = Detector(Settings(detector_onnx=onnx, detector_manifest=swapped, engine_mode="auto"), FixtureCatalog())
+    assert wrong.fault["code"] == "DETECTOR_MANIFEST_MISMATCH"
+
+    missing = tmp_path / "absent.json"
+    absent = Detector(Settings(detector_onnx=onnx, detector_manifest=missing, engine_mode="auto"), FixtureCatalog())
+    assert absent.fault["code"] == "DETECTOR_MANIFEST_INVALID"
+
+
+def test_mismatched_detector_does_not_produce_verification(tmp_path: Path):
+    onnx = Path(__file__).resolve().parents[1] / "models" / "best.onnx"
+    if not onnx.is_file():
+        pytest.skip("没有随仓库提供的 best.onnx")
+    pytest.importorskip("onnxruntime")
+    manifest = tmp_path / "three.json"
+    manifest.write_text(json.dumps({
+        "classes": ["supplier", "stk", "ppr"],
+        "input_size": 640,
+        "box_format": "cxcywh",
+        "embedded_nms": False,
+    }), encoding="utf-8")
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        db_path=tmp_path / "data" / "mie.sqlite",
+        assets_dir=tmp_path / "data" / "assets",
+        detector_onnx=onnx,
+        detector_manifest=manifest,
+        inline_runner=True,
+    )
+    app = create_app(settings)
+    with TestClient(app) as mismatched:
+        task_id = mismatched.post("/v1/tasks", json=_two_images()).json()["task_id"]
+        done = mismatched.post(f"/v1/tasks/{task_id}/run-all")
+        body = mismatched.get(f"/v1/tasks/{task_id}").json()
+        stages = {item["stage_id"]: item for item in mismatched.get(f"/v1/tasks/{task_id}/stages").json()["stages"]}
+    assert done.status_code == 202
+    assert stages["DETECT"]["status"] == "FAILED"
+    assert stages["DETECT"]["reason"] == "DETECTOR_MANIFEST_MISMATCH"
+    assert stages["FINALIZE"]["status"] != "COMPLETED"
+    assert body["verification_status"] is None
+    assert body["supplier_label"] == []
+    assert body["tpx_label"] == []
+    assert stages["DETECT"]["outputs"]["images"] == []
+
+
 def test_gpu_slot_is_single():
     from mie.adapters import GpuScheduler
     import threading

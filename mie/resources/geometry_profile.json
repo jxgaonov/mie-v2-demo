@@ -8,6 +8,13 @@
   "mapping_error_px": 2.0,
   "code_cover_min": 0.95,
   "code_iou_merge": 0.80,
+  "code_retry_enabled": true,
+  "code_retry_max_per_image": 2,
+  "code_retry_reserve_ms": 800,
+  "quad_score_min": 0.35,
+  "quad_area_ratio_min": 0.45,
+  "quad_area_ratio_max": 2.0,
+  "quad_overlap_min": 0.7,
   "neutral_bgr": [114, 114, 114],
   "min_safe_pixels": 64
 }

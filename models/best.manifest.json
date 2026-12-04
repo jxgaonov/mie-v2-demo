@@ -11,7 +11,9 @@
   "iou_threshold": 0.5,
   "max_candidates": 12,
   "embedded_nms": false,
-  "output_coord": "model_xyxy",
-  "classes": ["supplier", "tpx"],
-  "notes": "若模型输出三类，把 classes 改为 [\"supplier\", \"stk\", \"ppr\"]。两类模型的 tpx 由码协议再分成 stk 或 ppr。"
+  "box_format": "cxcywh",
+  "output_coord": "model_cxcywh",
+  "model_sha256": "cf37262cfc3c19e6774fb2ec4ed2353c60aea8a8c73501ae80a443bb01776c30",
+  "classes": ["supplier_label", "txp_label"],
+  "notes": "类别顺序与 best.onnx 元数据一致。supplier_label 对应供应商，txp_label 对应内部标签，stk/ppr 仍由码协议区分。三类模型使用 [\"supplier\", \"stk\", \"ppr\"] 的配套清单。"
 }

@@ -139,6 +139,10 @@ class Settings:
             uie_base_url=os.environ.get("MIE_UIE_BASE_URL", ""),
         )
 
+    def detector_pair(self) -> tuple[Path, Path]:
+        """ONNX 与清单成对使用。模型文件存在时，缺失清单不能再回退成两类默认。"""
+        return self.detector_onnx, self.detector_manifest
+
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.assets_dir.mkdir(parents=True, exist_ok=True)

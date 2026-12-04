@@ -305,8 +305,10 @@ main {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 26px;
-  padding: 0 10px;
+  height: auto;
+  min-height: 26px;
+  max-width: 100%;
+  padding: 4px 10px;
   border: 1px solid var(--line-2);
   border-radius: 999px;
   background: #fff;
@@ -314,6 +316,8 @@ main {
   font: inherit;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  text-align: left;
   cursor: pointer;
 }
 .lbl i { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); }
