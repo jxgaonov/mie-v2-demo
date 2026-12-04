@@ -6,18 +6,29 @@ import unicodedata
 from typing import Any
 
 
-ANCHOR_PATTERNS = [
-    ("batch_no", re.compile(r"(?:LOT|Batch|批号|批次号)\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9._/\-]*)", re.I)),
-    ("production_date", re.compile(r"(?:MFG|生产日期|制造日期)\s*[:：]?\s*([0-9]{4}[-/.年][0-9]{1,2}[-/.月][0-9]{1,2}日?|[0-9]{8})")),
-    ("expiry_date", re.compile(r"(?:EXP|有效期至|失效日期|有效期)\s*[:：]?\s*([0-9]{4}[-/.年][0-9]{1,2}[-/.月][0-9]{1,2}日?|[0-9]{8})")),
-    ("net_weight", re.compile(r"(?:净重|Net\s*Weight)\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?\s*(?:kg|g|千克|克))", re.I)),
-    ("supplier", re.compile(r"(?:供应商|Supplier)\s*[:：]?\s*(.+)$", re.I)),
-    ("material_name", re.compile(r"(?:品名|物料名称|Material)\s*[:：]?\s*(.+)$", re.I)),
+# 长词在前。品名不能截中「产品名称」，称重不能写成净重，保质期不能写成失效日期。
+ANCHOR_SPECS = [
+    ("material_name", "field", ["产品名称", "物料名称", "产品名", "品名", "Material"]),
+    ("batch_no", "field", ["批次号", "批号", "LOT", "Batch"]),
+    ("production_date", "field", ["生产日期", "制造日期", "MFG"]),
+    ("expiry_date", "field", ["有效期至", "失效日期", "有效期", "EXP"]),
+    ("shelf_life", "observation", ["保质期"]),
+    ("net_weight", "field", ["净重", "Net Weight"]),
+    ("gross_weight", "exclude", ["毛重", "Gross Weight", "Gross"]),
+    ("weighing", "observation", ["散装称重", "称重"]),
+    ("supplier", "field", ["供应商", "Supplier"]),
+    ("manufacturer", "observation", ["生产商", "制造商"]),
+    ("order_no", "exclude", ["订单号", "Order No.", "Order No"]),
 ]
-
-ORDER_NO = re.compile(r"(?:订单号|Order\s*No\.?)\s*[:：]?\s*(\S+)", re.I)
-GROSS = re.compile(r"(?:毛重|Gross)", re.I)
+_PHRASES = sorted(
+    ((phrase, key, kind) for key, kind, phrases in ANCHOR_SPECS for phrase in phrases),
+    key=lambda item: len(item[0]),
+    reverse=True,
+)
+_DURATION = re.compile(r"\d+\s*(?:个\s*月|个月|天|年)")
+_BATCH_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/\-]*")
 AMBIGUOUS_CHARS = set("0O1Il8B")
+_FIELD_SCORE = {"ANCHOR_SAME_LINE": 0.86, "ANCHOR_NEXT_LINE": 0.78, "TITLE_REGION": 0.8}
 
 
 def fold_width(text: str) -> str:
@@ -30,7 +41,7 @@ def norm_batch(value: str) -> str:
 
 def norm_date(value: str) -> str | None:
     text = fold_width(value)
-    match = re.search(r"(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})", text)
+    match = re.search(r"(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})", text)
     if not match:
         match = re.search(r"(20\d{2})(\d{2})(\d{2})", text)
     if not match:
@@ -240,65 +251,222 @@ def _check(check_id: str, result: dict, **extra: Any) -> dict:
 
 
 def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dict]:
-    """在标签范围内按锚词、同行和标题位置生成字段候选。"""
-    ordered = sorted(blocks, key=lambda b: (b.get("line_id", 0), b.get("column_id", 0), b.get("block_id", "")))
+    """按最长锚词和几何同行取字段。订单号、毛重只排除对应片段，不丢同块其他字段。"""
+    lines = _group_lines(blocks)
     candidates = []
     x1, y1, x2, y2 = label_bounds
     height = max(1.0, y2 - y1)
-    for block in ordered:
-        text = (block.get("text") or "").strip()
-        if not text:
-            continue
-        if ORDER_NO.search(text) or GROSS.search(text):
-            continue
-        for key, pattern in ANCHOR_PATTERNS:
-            match = pattern.search(text)
-            if not match:
+    for index, line in enumerate(lines):
+        text, char_map = _join_line(line["blocks"])
+        hits = _find_anchors(text)
+        consumed_until = 0
+        for hit_index, hit in enumerate(hits):
+            value_end = hits[hit_index + 1]["start"] if hit_index + 1 < len(hits) else len(text)
+            raw, value_start = _value_after(text, hit["end"], value_end)
+            basis = "ANCHOR_SAME_LINE"
+            source_blocks = line["blocks"]
+            source_map = char_map
+            if not raw and index + 1 < len(lines) and _near_line(line, lines[index + 1]) and not _find_anchors(_join_line(lines[index + 1]["blocks"])[0]):
+                raw = _join_line(lines[index + 1]["blocks"])[0].strip(" ：:;")
+                value_start = 0
+                basis = "ANCHOR_NEXT_LINE"
+                source_blocks = lines[index + 1]["blocks"]
+                source_map = _join_line(source_blocks)[1]
+            if hit["kind"] == "exclude" or not raw:
                 continue
-            raw = match.group(1).strip(" ：:;")
-            start = match.start(1)
-            end = match.end(1)
-            value = normalize_value(key, raw)
-            if key in {"production_date", "expiry_date", "net_weight"} and value is None:
+            item = _emit(hit, raw, engine, basis, source_blocks, source_map, value_start)
+            if item:
+                candidates.append(item)
+            consumed_until = max(consumed_until, hit["end"])
+        if hits:
+            continue
+        cy = _line_center(line)
+        joined = text.strip()
+        if (cy - y1) / height <= 0.28 and _looks_like_title(joined, blocks):
+            candidates.append(_candidate("material_name", joined, normalize_value("material_name", joined), engine, line["blocks"], "TITLE_REGION", 0, len(joined), line["blocks"]))
+        elif _isolated_word(joined):
+            candidates.append(_candidate("material_name", joined, normalize_value("material_name", joined), engine, line["blocks"], "FIELD_ROLE_UNCONFIRMED", 0, len(joined), line["blocks"]))
+    return [item for item in candidates if item]
+
+
+def _group_lines(blocks: list[dict]) -> list[dict]:
+    prepared = []
+    for block in blocks:
+        if not (block.get("text") or "").strip():
+            continue
+        poly = block.get("polygon_raw") or [[0, 0]]
+        xs = [point[0] for point in poly]
+        ys = [point[1] for point in poly]
+        prepared.append({
+            **block,
+            "_x1": min(xs),
+            "_y1": min(ys),
+            "_x2": max(xs),
+            "_y2": max(ys),
+            "_h": max(1.0, max(ys) - min(ys)),
+        })
+    prepared.sort(key=lambda item: (item["_y1"], item["_x1"], item.get("block_id", "")))
+    lines: list[dict] = []
+    for block in prepared:
+        placed = False
+        for line in lines:
+            if _same_line(block, line["blocks"]):
+                line["blocks"].append(block)
+                placed = True
+                break
+        if not placed:
+            lines.append({"blocks": [block]})
+    for line in lines:
+        line["blocks"].sort(key=lambda item: item["_x1"])
+    return lines
+
+
+def _same_line(block: dict, others: list[dict]) -> bool:
+    y1 = min(item["_y1"] for item in others)
+    y2 = max(item["_y2"] for item in others)
+    overlap = min(block["_y2"], y2) - max(block["_y1"], y1)
+    if overlap <= 0 or overlap / max(block["_h"], y2 - y1, 1.0) < 0.45:
+        return False
+    heights = sorted(item["_h"] for item in others)
+    median = heights[len(heights) // 2]
+    return not (block["_h"] > median * 2.4 or median > block["_h"] * 2.4)
+
+
+def _near_line(current: dict, nxt: dict) -> bool:
+    bottom = max(item["_y2"] for item in current["blocks"])
+    top = min(item["_y1"] for item in nxt["blocks"])
+    height = max(item["_h"] for item in current["blocks"])
+    return 0 <= top - bottom <= height * 1.3
+
+
+def _join_line(blocks: list[dict]) -> tuple[str, list]:
+    text = ""
+    char_map: list = []
+    previous = None
+    for block in blocks:
+        raw = block.get("text") or ""
+        if previous is not None and block["_x1"] - previous["_x2"] > max(previous["_h"], 1) * 0.6:
+            text += " "
+            char_map.append(None)
+        for offset, _char in enumerate(raw):
+            char_map.append((block["block_id"], offset))
+        text += raw
+        previous = block
+    return text, char_map
+
+
+def _find_anchors(text: str) -> list[dict]:
+    occupied = [False] * len(text)
+    found = []
+    folded = text.lower()
+    for phrase, key, kind in _PHRASES:
+        token = phrase.lower()
+        start = 0
+        while True:
+            index = folded.find(token, start)
+            if index < 0:
+                break
+            end = index + len(token)
+            if any(occupied[index:end]) or not _boundary_before(text, index):
+                start = index + 1
                 continue
-            candidates.append(_candidate(key, raw, value, engine, block, "ANCHOR_SAME_LINE", start, end))
-            break
-        else:
-            cy = block_center(block)[1]
-            top_ratio = (cy - y1) / height
-            if top_ratio <= 0.28 and _looks_like_title(text, ordered):
-                value = normalize_value("material_name", text)
-                candidates.append(_candidate("material_name", text, value, engine, block, "TITLE_REGION", 0, len(text)))
-            elif _isolated_word(text):
-                candidates.append(_candidate("material_name", text, normalize_value("material_name", text), engine, block, "FIELD_ROLE_UNCONFIRMED", 0, len(text)))
-    return candidates
+            for cursor in range(index, end):
+                occupied[cursor] = True
+            found.append({"key": key, "kind": kind, "phrase": phrase, "start": index, "end": end})
+            start = end
+    found.sort(key=lambda item: item["start"])
+    return found
+
+
+def _boundary_before(text: str, index: int) -> bool:
+    if index <= 0:
+        return True
+    return text[index - 1] in " \t\r\n;；,，"
+
+
+def _value_after(text: str, start: int, end: int) -> tuple[str, int]:
+    cursor = start
+    while cursor < end and text[cursor] in " \t":
+        cursor += 1
+    if cursor < end and text[cursor] in ":：":
+        cursor += 1
+    while cursor < end and text[cursor] in " \t":
+        cursor += 1
+    raw = text[cursor:end].strip(" ；;，,")
+    return raw, cursor
+
+
+def _emit(hit: dict, raw: str, engine: str, basis: str, blocks: list[dict], char_map: list, value_start: int) -> dict | None:
+    key = hit["key"]
+    kind = hit["kind"]
+    if kind == "observation":
+        return _candidate(key, raw, fold_width(raw), engine, blocks, f"OBSERVATION_{key.upper()}", value_start, value_start + len(raw), blocks, char_map)
+    if key == "expiry_date" and norm_date(raw) is None and _DURATION.search(fold_width(raw)):
+        return _candidate("shelf_life", raw, fold_width(raw), engine, blocks, "OBSERVATION_SHELF_LIFE", value_start, value_start + len(raw), blocks, char_map)
+    if key == "batch_no":
+        token = _BATCH_TOKEN.search(fold_width(raw))
+        raw = token.group(0) if token else ""
+        value_start = value_start
+    value = normalize_value(key, raw) if raw else None
+    if not raw or (key in {"production_date", "expiry_date", "net_weight", "batch_no"} and not value):
+        return None
+    return _candidate(key, raw, value, engine, blocks, basis, value_start, value_start + len(raw), blocks, char_map)
+
+
+def _line_center(line: dict) -> float:
+    return sum((item["_y1"] + item["_y2"]) / 2 for item in line["blocks"]) / len(line["blocks"])
 
 
 def _looks_like_title(text: str, blocks: list[dict]) -> bool:
-    if ORDER_NO.search(text) or any(p.search(text) for _, p in ANCHOR_PATTERNS):
+    if _find_anchors(text):
         return False
-    joined = "\n".join(b.get("text") or "" for b in blocks)
-    has_context = any(token in joined for token in ("净重", "规格", "LOT", "批号", "供应商"))
+    joined = "\n".join(block.get("text") or "" for block in blocks)
+    has_context = any(token in joined for token in ("净重", "规格", "LOT", "批号", "供应商", "生产日期"))
     return has_context and len(text) >= 2
 
 
 def _isolated_word(text: str) -> bool:
-    return len(text) <= 8 and " " not in text and ":" not in text and "：" not in text
+    return len(text) <= 8 and " " not in text and ":" not in text and "：" not in text and not _find_anchors(text)
 
 
-def _candidate(key, raw, value, engine, block, basis, start, end) -> dict:
+def _candidate(key, raw, value, engine, blocks, basis, start, end, _blocks, char_map=None) -> dict:
+    involved = blocks
+    spans = _spans(char_map, start, end) if char_map else [{"block_id": blocks[0]["block_id"], "start": start, "end": end}]
+    if spans:
+        ids = {item["block_id"] for item in spans}
+        chosen = [block for block in blocks if block["block_id"] in ids]
+        if chosen:
+            involved = chosen
+    confidences = [float(block.get("confidence") or 0) for block in involved]
     return {
         "key": key,
         "value_raw": raw,
         "value": value,
         "engine": engine,
-        "engine_score": float(block.get("confidence") or 0),
+        "ocr_score": min(confidences) if confidences else 0,
+        "engine_score": _FIELD_SCORE.get(basis, float(involved[0].get("confidence") or 0)),
         "role_basis": basis,
-        "polygon_raw": block.get("polygon_raw"),
-        "block_ids": [block["block_id"]],
-        "spans": [{"block_id": block["block_id"], "start": start, "end": end}],
-        "line_id": block.get("line_id"),
+        "polygon_raw": involved[0].get("polygon_raw"),
+        "block_ids": [block["block_id"] for block in involved],
+        "spans": spans,
+        "line_id": involved[0].get("line_id"),
     }
+
+
+def _spans(char_map: list | None, start: int, end: int) -> list[dict]:
+    if not char_map:
+        return []
+    grouped = []
+    for index in range(max(0, start), min(end, len(char_map))):
+        mark = char_map[index]
+        if mark is None:
+            continue
+        block_id, offset = mark
+        if grouped and grouped[-1]["block_id"] == block_id and grouped[-1]["end"] == offset:
+            grouped[-1]["end"] = offset + 1
+        else:
+            grouped.append({"block_id": block_id, "start": offset, "end": offset + 1})
+    return grouped
 
 
 def batch_reread_needed(blocks: list[dict], candidates: list[dict]) -> list[dict]:

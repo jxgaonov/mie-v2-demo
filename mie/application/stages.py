@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import time
 from typing import Any
 
@@ -275,8 +276,8 @@ def stage_ocr(task, repo, engines, settings, budget_ms: int) -> dict:
             "label_id": label["label_id"],
             "raw_image_id": label["raw_image_id"],
             "sha256": label["sha256"],
-            "blocks": _filter_blocks(value.get("blocks") or [], label),
-            "excluded_blocks": [],
+            "blocks": _kept_blocks(value.get("blocks") or [], label),
+            "excluded_blocks": _excluded_blocks(value.get("blocks") or [], label),
             "ocr_version": task["profile_snapshot"]["templates"].get("ocr_version"),
             "roi_version": label.get("roi_ref"),
         })
@@ -307,7 +308,7 @@ def stage_extract(task, repo, engines, settings, budget_ms: int) -> dict:
             crop_status=label.get("crop_status"),
             occluded_ratio=occluded_ratio,
             uie_requires_code=bool(business.get("uie_requires_code")),
-            code_ready=None,
+            code_ready=_code_ready(repo, task["task_id"], label),
         )
         decision = decide_route(checks)
         script = engines.catalog.get(label.get("sha256"))
@@ -410,6 +411,7 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
     server_on = task["profile_snapshot"]["server"].get("enable_vlm_fallback_server", True)
     request_on = bool(task["config"].get("enable_vlm_fallback"))
     extracted = {item["label_id"]: item for item in (_payload(repo, task["task_id"], "EXTRACT").get("labels") or [])}
+    documents_ocr = {item["label_id"]: item for item in _payload(repo, task["task_id"], "OCR").get("documents") or []}
     parseq_reads = _payload(repo, task["task_id"], "PARSEQ").get("reads") or []
     labels = [item for item in _labels(repo, task["task_id"]) if item.get("role") == "supplier" and item.get("crop_status") == "READY"]
     if not labels:
@@ -436,15 +438,46 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
         return {"status": "SKIPPED", "reason": "VLM_DISABLED", "warnings": warnings, "payload": {"observations": observations}, "dispatches": []}
     for raw_image_id, label in by_image.items():
         missing = next(item["missing"] for item in observations if item["label_id"] == label["label_id"])
+        visible_text = any((block.get("text") or "").strip() for block in (documents_ocr.get(label["label_id"]) or {}).get("blocks") or [])
+        if not visible_text and not label.get("roi_ref"):
+            warnings.append(warning("VLM_NO_VISIBLE_CLUE", "当前标签没有可见原文或安全区域，未调用字段补读", raw_image_id=raw_image_id, label_id=label["label_id"]))
+            continue
         for item in observations:
             if item["label_id"] == label["label_id"]:
                 item["selected"] = True
 
         def runner(label=label, missing=missing):
+            doc = documents_ocr.get(label["label_id"]) or {}
+            roi = load_bgr(repo.asset_path(label["roi_ref"], ".png")) if label.get("roi_ref") else None
+            image_b64 = ""
+            width = height = 0
+            if roi is not None and roi.size:
+                height, width = roi.shape[:2]
+                ok, encoded = cv2.imencode(".jpg", roi, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+                if ok:
+                    image_b64 = base64.b64encode(encoded.tobytes()).decode("ascii")
             return engines.vlm.complete({
                 "sha256": label["sha256"],
                 "requested_fields": missing,
                 "label_id": label["label_id"],
+                "image_base64": image_b64,
+                "image_width": width,
+                "image_height": height,
+                "roi_status": label.get("crop_status"),
+                "ocr_blocks": [
+                    {
+                        "block_id": block.get("block_id"),
+                        "text": block.get("text") or "",
+                        "confidence": block.get("confidence"),
+                        "polygon_roi": block.get("polygon_roi"),
+                    }
+                    for block in (doc.get("blocks") or [])
+                ],
+                "candidates": [
+                    {"key": item.get("key"), "value_raw": item.get("value_raw"), "role_basis": item.get("role_basis")}
+                    for item in (extracted.get(label["label_id"]) or {}).get("candidates") or []
+                ],
+                "max_inference_ms": min(settings.vlm_hard_limit_ms, budget_ms),
             })
 
         receipt = engines.vlm_sched.submit(
@@ -634,24 +667,52 @@ def _class_names(engines) -> list[str]:
     return list(manifest.get("classes") or ["supplier", "tpx"])
 
 
-def _filter_blocks(blocks: list[dict], label: dict) -> list[dict]:
+def _kept_blocks(blocks: list[dict], label: dict) -> list[dict]:
+    kept = [block for block, _reason in _classify_blocks(blocks, label) if _reason is None]
+    kept.sort(key=lambda item: (item.get("line_id", 0), item.get("column_id", 0), item.get("block_id", "")))
+    return kept
+
+
+def _excluded_blocks(blocks: list[dict], label: dict) -> list[dict]:
+    excluded = []
+    for block, reason in _classify_blocks(blocks, label):
+        if reason:
+            item = dict(block)
+            item["exclude_reason"] = reason
+            excluded.append(item)
+    return excluded
+
+
+def _classify_blocks(blocks: list[dict], label: dict) -> list[tuple[dict, str | None]]:
     visible = label.get("visible_regions") or []
     occluded = _region_outers(label.get("occluded_regions"))
     ambiguous = _region_outers(label.get("ambiguous_regions"))
-    kept = []
+    classified = []
     for block in blocks:
         poly = block.get("polygon_raw") or []
         if not poly:
+            classified.append((block, "MISSING_POLYGON"))
             continue
-        cx = sum(p[0] for p in poly) / len(poly)
-        cy = sum(p[1] for p in poly) / len(poly)
+        cx = sum(point[0] for point in poly) / len(poly)
+        cy = sum(point[1] for point in poly) / len(poly)
         if any(point_in_polygon(cx, cy, region) for region in occluded + ambiguous):
+            classified.append((block, "OCCLUDED_OR_AMBIGUOUS"))
             continue
         if visible and not any(point_in_polygon(cx, cy, region["outer"]) for region in visible):
+            classified.append((block, "OUTSIDE_VISIBLE"))
             continue
-        kept.append(block)
-    kept.sort(key=lambda item: (item.get("line_id", 0), item.get("column_id", 0), item.get("block_id", "")))
-    return kept
+        classified.append((block, None))
+    return classified
+
+
+def _code_ready(repo, task_id: str, label: dict) -> bool:
+    observations = _payload(repo, task_id, "CROP").get("observations") or []
+    return any(
+        code.get("owner_label_id") == label.get("label_id")
+        and code.get("protocol_status") == "VALID"
+        and code.get("payload")
+        for code in observations
+    )
 
 
 def _region_outers(regions: list | None) -> list:

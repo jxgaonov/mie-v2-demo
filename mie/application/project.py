@@ -63,10 +63,19 @@ def project_response(task: dict, repo, *, run_mode: str) -> dict:
                     "warning": warning,
                     "evidence_ids": field.get("evidence_ids") or [],
                 })
+            observations = []
+            for cand in (extracted.get(label["label_id"]) or {}).get("candidates") or []:
+                if str(cand.get("role_basis") or "").startswith("OBSERVATION"):
+                    observations.append({
+                        "key": cand.get("key"),
+                        "text": cand.get("value_raw"),
+                        "role_basis": cand.get("role_basis"),
+                    })
             supplier_labels.append({
                 "raw_image_id": label["raw_image_id"],
                 "label_id": label["label_id"],
                 "label_info": info,
+                "observations": observations,
             })
     tpx = []
     for image in images:

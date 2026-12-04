@@ -695,7 +695,7 @@ def _decode_yolo(output, manifest: dict, score_floor: float) -> list[dict]:
 def _nms(boxes: list[dict], iou_thr: float) -> list[dict]:
     selected = []
     for box in boxes:
-        if all(_iou(box, prev) < iou_thr for prev in selected):
+        if all(box.get("class_id") != prev.get("class_id") or _iou(box, prev) < iou_thr for prev in selected):
             selected.append(box)
     return selected
 
@@ -811,18 +811,16 @@ def _ms(start: float, end: float | None = None) -> int:
 
 
 def _call_ocr_http(settings, roi_bgr: np.ndarray, roi_to_raw: list[float] | None) -> tuple[list[dict], list[dict]]:
-    import httpx
-
     ok, encoded = cv2.imencode(".png", roi_bgr)
     if not ok:
         return [], [warning("OCR_ENGINE_ERROR", "OCR 输入图像编码失败")]
     url = settings.ocr_base_url.rstrip("/") + "/api/ocr"
     timeout = max(1.0, (getattr(settings, "demo_stage_budget_ms", 30_000) or 30_000) / 1000)
     try:
-        response = httpx.post(
+        response = _http_post(
             url,
-            json={"image_base64": base64.b64encode(encoded.tobytes()).decode("ascii")},
-            timeout=timeout,
+            {"image_base64": base64.b64encode(encoded.tobytes()).decode("ascii")},
+            timeout,
         )
         response.raise_for_status()
         body = response.json()
@@ -847,32 +845,117 @@ def _call_ocr_http(settings, roi_bgr: np.ndarray, roi_to_raw: list[float] | None
     return blocks, []
 
 
+def _vlm_payload(settings, spec: dict) -> dict:
+    import json
+
+    image = spec.get("image_base64") or ""
+    prompt = {
+        "requested_fields": spec.get("requested_fields") or [],
+        "image_width": spec.get("image_width"),
+        "image_height": spec.get("image_height"),
+        "ocr_blocks": spec.get("ocr_blocks") or [],
+        "candidates": spec.get("candidates") or [],
+        "instruction": "只根据当前供应商安全区域的图片和 OCR 原文逐字段作答。每个字段给出 value_raw、evidence_quote 和 polygon_roi。evidence_quote 必须是图上原文的连续片段。无法判断时不要输出该字段。不要使用订单期望值。",
+        "response_schema": {"fields": [{"key": "", "value_raw": "", "evidence_quote": "", "polygon_roi": [[0, 0]], "role_basis": ""}]},
+    }
+    content = [{"type": "text", "text": json.dumps(prompt, ensure_ascii=False)}]
+    if image:
+        content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image}"}})
+    return {
+        "model": settings.vlm_model,
+        "temperature": 0,
+        "messages": [{"role": "user", "content": content}],
+    }
+
+
 def _call_vlm_http(settings, spec: dict) -> tuple[list[dict], list[dict]]:
     import json
 
-    import httpx
-
-    prompt = {
-        "requested_fields": spec.get("requested_fields") or [],
-        "ocr_blocks": spec.get("ocr_blocks") or [],
-        "instruction": "只根据当前供应商安全区域逐字段给出原文、位置和角色。无法判断时值与证据为 null。不要使用订单期望值。",
-    }
+    if not spec.get("image_base64"):
+        return [], [warning("VLM_IMAGE_MISSING", "字段补读没有安全区域图片，已取消调用")]
+    timeout = min(2.0, max(0.2, (spec.get("max_inference_ms") or 2000) / 1000))
     try:
-        response = httpx.post(
+        response = _http_post(
             settings.vlm_base_url.rstrip("/") + "/v1/chat/completions",
-            json={
-                "model": settings.vlm_model,
-                "temperature": 0,
-                "messages": [{"role": "user", "content": json.dumps(prompt, ensure_ascii=False)}],
-            },
-            timeout=min(2.0, (spec.get("max_inference_ms") or 2000) / 1000),
+            _vlm_payload(settings, spec),
+            timeout,
         )
         response.raise_for_status()
         content = response.json()["choices"][0]["message"]["content"]
-        parsed = json.loads(content)
+        parsed = json.loads(_strip_json(content))
     except Exception as exc:
         return [], [warning("VLM_INVALID_OUTPUT", f"VLM 输出无法验收: {exc}")]
     fields = parsed.get("fields") if isinstance(parsed, dict) else None
     if not isinstance(fields, list):
         return [], [warning("VLM_INVALID_OUTPUT", "VLM 缺少 fields 数组")]
-    return fields, []
+    accepted, notes = _accept_vlm_fields(fields, spec)
+    return accepted, notes
+
+
+def _strip_json(content: str) -> str:
+    text = (content or "").strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[-1]
+        if text.endswith("```"):
+            text = text[: text.rfind("```")]
+    return text.strip()
+
+
+def _accept_vlm_fields(fields: list, spec: dict) -> tuple[list[dict], list[dict]]:
+    allowed = set(spec.get("requested_fields") or [])
+    corpus = "\n".join(block.get("text") or "" for block in spec.get("ocr_blocks") or [])
+    folded = corpus.lower()
+    width = float(spec.get("image_width") or 0)
+    height = float(spec.get("image_height") or 0)
+    accepted = []
+    notes = []
+    seen = set()
+    for field in fields:
+        if not isinstance(field, dict):
+            notes.append(warning("VLM_FIELD_REJECTED", "字段补读条目不是对象"))
+            continue
+        key = field.get("key")
+        if key not in allowed or key in seen:
+            notes.append(warning("VLM_FIELD_REJECTED", f"字段 {key} 不在本次请求或重复"))
+            continue
+        quote = (field.get("evidence_quote") or "").strip()
+        polygon = field.get("polygon_roi")
+        if not field.get("value_raw") or not quote or quote.lower() not in folded:
+            notes.append(warning("VLM_FIELD_REJECTED", f"字段 {key} 缺少可回指的原文"))
+            continue
+        if not _polygon_inside(polygon, width, height):
+            notes.append(warning("VLM_FIELD_REJECTED", f"字段 {key} 的位置超出安全区域"))
+            continue
+        seen.add(key)
+        accepted.append({
+            "key": key,
+            "value_raw": field.get("value_raw"),
+            "evidence_quote": quote,
+            "polygon_roi": polygon,
+            "role_basis": field.get("role_basis") or "VLM",
+        })
+    return accepted, notes
+
+
+def _polygon_inside(polygon, width: float, height: float) -> bool:
+    if not isinstance(polygon, list) or len(polygon) < 3 or width <= 0 or height <= 0:
+        return False
+    for point in polygon:
+        if not isinstance(point, (list, tuple)) or len(point) < 2:
+            return False
+        x, y = float(point[0]), float(point[1])
+        if x < -2 or y < -2 or x > width + 2 or y > height + 2:
+            return False
+    return True
+
+
+_HTTP = None
+
+
+def _http_post(url: str, payload: dict, timeout: float):
+    global _HTTP
+    import httpx
+
+    if _HTTP is None:
+        _HTTP = httpx.Client()
+    return _HTTP.post(url, json=payload, timeout=timeout)

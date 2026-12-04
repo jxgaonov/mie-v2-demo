@@ -71,7 +71,9 @@ def _passes_floor(item: dict) -> bool:
     engine = item.get("engine") or ""
     floor = ENGINE_FLOOR.get(engine, 0.75)
     if floor is None:
-        return bool(item.get("value")) and bool(item.get("polygon_raw")) and bool(item.get("evidence_quote") or item.get("value_raw"))
+        return bool(item.get("value")) and bool(item.get("polygon_raw")) and bool(item.get("evidence_quote"))
+    if item.get("ocr_score") is not None and float(item.get("ocr_score") or 0) < 0.75:
+        return False
     return float(item.get("engine_score") or 0) >= floor
 
 

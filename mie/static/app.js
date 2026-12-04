@@ -13,6 +13,15 @@ const STAGES = [
   ["FINALIZE", "结果合并"],
 ];
 
+const STAGE_ENGINES = {
+  OCR: ["ocr"],
+  EXTRACT: ["ocr"],
+  PARSEQ: ["ocr"],
+  FIELD_VLM: ["ocr", "vlm"],
+};
+
+const ENGINE_LABEL = { ocr: "OCR", vlm: "VLM" };
+
 const STATUS = {
   READY: ["待执行", ""],
   RUNNING: ["执行中", "warn"],
@@ -105,9 +114,12 @@ function renderRail() {
     const [label, tone] = state.taskId ? statusOf(status) : ["", ""];
     const enabled = Boolean(state.taskId) && !locked && id !== "RECEIVE" && runnable.has(status);
     const action = rerun.has(status) ? "重跑" : "执行";
+    const badges = (STAGE_ENGINES[id] || [])
+      .map((engine) => `<i class="eng ${engine}">${ENGINE_LABEL[engine]}</i>`)
+      .join("");
     return `<li class="row${state.stage === id ? " active" : ""}" data-stage="${id}">
       <span class="idx">${index + 1}</span>
-      <span class="name">${title}</span>
+      <span class="name"><span class="nt">${title}</span>${badges}</span>
       <span class="st ${tone}">${label}</span>
       <span class="ms">${fmtMs(row?.execution_ms)}</span>
       ${enabled ? `<button type="button" class="run" data-run="${id}">${action}</button>` : ""}
@@ -270,6 +282,12 @@ const FIELD_LABEL = {
   supplier: "供应商",
 };
 
+const OBSERVATION_LABEL = {
+  shelf_life: "保质期",
+  weighing: "称重",
+  manufacturer: "生产商",
+};
+
 const esc = (text) =>
   String(text).replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
 
@@ -297,7 +315,20 @@ function fieldBlocks() {
     ? groups.map((entry) => `<div class="fgroup">${esc(entry.label_id || "标签")}</div>${list(entry.label_info)}`).join("")
     : list(groups[0].label_info);
 
-  return `<section class="sec"><h2>标签字段<span class="tally">${read} / ${all.length}</span></h2>${body}</section>`;
+  const notes = groups.flatMap((entry) => entry.observations || []);
+  const observed = notes.length
+    ? `<ul class="fields observe">${notes
+        .map(
+          (item) => `<li class="fld">
+          <span class="fk">${OBSERVATION_LABEL[item.key] || item.key}</span>
+          <span class="fv">${esc(item.text || "")}</span>
+          <span class="fc">观察</span>
+        </li>`,
+        )
+        .join("")}</ul>`
+    : "";
+
+  return `<section class="sec"><h2>标签字段<span class="tally">${read} / ${all.length}</span></h2>${body}${observed ? `<h2 class="sub">可见观察</h2>${observed}` : ""}</section>`;
 }
 
 function summaryBlocks() {

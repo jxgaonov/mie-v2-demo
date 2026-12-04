@@ -196,6 +196,115 @@ def test_review_is_idempotent_and_conflicts(client: TestClient):
     assert conflict.status_code == 409
 
 
+def _box(x, y, w=180, h=28):
+    return [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
+
+
+def test_product_name_keeps_full_value_and_separates_score():
+    blocks = [{
+        "block_id": "B1",
+        "text": "产品名称：佛手",
+        "confidence": 0.99,
+        "polygon_raw": _box(0, 10),
+        "line_id": 1,
+        "column_id": 0,
+    }]
+    found = extract_fields(blocks, engine="rule-kie", label_bounds=(0, 0, 400, 300))
+    names = [item for item in found if item["key"] == "material_name"]
+    assert len(names) == 1
+    assert names[0]["value"] == "佛手"
+    assert names[0]["value_raw"] == "佛手"
+    assert names[0]["engine_score"] != 0.99
+    assert names[0]["ocr_score"] == 0.99
+    assert names[0]["spans"][0]["start"] > 0
+
+
+def test_split_blocks_on_one_line_join_name_and_keep_sibling_field():
+    blocks = [
+        {"block_id": "B1", "text": "产品名称", "confidence": 0.91, "polygon_raw": _box(0, 10, 120), "line_id": 0, "column_id": 0},
+        {"block_id": "B2", "text": "佛手", "confidence": 0.93, "polygon_raw": _box(130, 10, 80), "line_id": 4, "column_id": 0},
+        {"block_id": "B3", "text": "订单号：00123 净重：10千克", "confidence": 0.96, "polygon_raw": _box(0, 80, 280), "line_id": 2, "column_id": 0},
+        {"block_id": "B4", "text": "生产日期：2026 年 09 月 02 日", "confidence": 0.95, "polygon_raw": _box(0, 120, 280), "line_id": 3, "column_id": 0},
+        {"block_id": "B5", "text": "保质期：24 个月", "confidence": 0.94, "polygon_raw": _box(0, 160, 200), "line_id": 5, "column_id": 0},
+        {"block_id": "B6", "text": "散装称重：10 千克", "confidence": 0.94, "polygon_raw": _box(0, 200, 220), "line_id": 6, "column_id": 0},
+        {"block_id": "B7", "text": "生产商：合肥一茶一花农业发展专业合作社", "confidence": 0.92, "polygon_raw": _box(0, 240, 360), "line_id": 7, "column_id": 0},
+    ]
+    found = extract_fields(blocks, engine="rule-kie", label_bounds=(0, 0, 400, 320))
+    by_key = {}
+    for item in found:
+        by_key.setdefault(item["key"], []).append(item)
+    assert by_key["material_name"][0]["value"] == "佛手"
+    assert by_key["net_weight"][0]["value"] == "10kg"
+    assert "batch_no" not in by_key
+    assert by_key["production_date"][0]["value"] == "2026-09-02"
+    assert "expiry_date" not in by_key
+    assert by_key["shelf_life"][0]["role_basis"] == "OBSERVATION_SHELF_LIFE"
+    assert by_key["weighing"][0]["value_raw"].startswith("10")
+    assert "supplier" not in by_key
+    assert "合作社" in by_key["manufacturer"][0]["value_raw"]
+
+
+def test_same_class_nms_keeps_other_class():
+    from mie.adapters import _nms
+
+    boxes = [
+        {"x1": 0, "y1": 0, "x2": 10, "y2": 10, "score": 0.9, "class_id": 0},
+        {"x1": 1, "y1": 1, "x2": 11, "y2": 11, "score": 0.8, "class_id": 1},
+    ]
+    kept = _nms(boxes, 0.5)
+    assert {item["class_id"] for item in kept} == {0, 1}
+
+
+def test_vlm_request_sends_image_and_rejects_unquoted_field(monkeypatch):
+    from mie.adapters import _accept_vlm_fields, _call_vlm_http
+    from mie.config import Settings
+
+    captured = {}
+    model_body = {
+        "fields": [{
+            "key": "material_name",
+            "value_raw": "佛手",
+            "evidence_quote": "产品名称：佛手",
+            "polygon_roi": [[1, 1], [8, 1], [8, 8], [1, 8]],
+        }]
+    }
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"content": json.dumps(model_body, ensure_ascii=False)}}]}
+
+    def fake_post(url, payload, timeout):
+        captured["url"] = url
+        captured["payload"] = payload
+        captured["timeout"] = timeout
+        return Response()
+
+    monkeypatch.setattr("mie.adapters._http_post", fake_post)
+    settings = Settings(vlm_base_url="http://192.168.2.33:11434", vlm_model="qwen2.5vl:7b")
+    fields, notes = _call_vlm_http(settings, {
+        "image_base64": "abc",
+        "image_width": 20,
+        "image_height": 20,
+        "requested_fields": ["material_name"],
+        "ocr_blocks": [{"text": "产品名称：佛手"}],
+        "max_inference_ms": 2000,
+    })
+    content = captured["payload"]["messages"][0]["content"]
+    assert any(part.get("type") == "image_url" and "abc" in part["image_url"]["url"] for part in content)
+    assert "产品名称：佛手" in content[0]["text"]
+    assert fields[0]["value_raw"] == "佛手"
+    assert notes == []
+    rejected, reasons = _accept_vlm_fields(
+        [{"key": "batch_no", "value_raw": "001", "evidence_quote": "不存在", "polygon_roi": [[0, 0], [1, 0], [1, 1]]}],
+        {"requested_fields": ["material_name"], "ocr_blocks": [{"text": "佛手"}], "image_width": 10, "image_height": 10},
+    )
+    assert rejected == []
+    assert reasons
+
+
 def test_order_number_is_not_a_batch():
     blocks = [
         {"block_id": "B1", "text": "订单号：00123", "confidence": 0.95, "polygon_raw": [[0, 0], [10, 0], [10, 10], [0, 10]], "line_id": 0, "column_id": 0},
