@@ -115,7 +115,7 @@ def test_strict_acceptance_keeps_real_batch_and_rejects_lookalikes():
         "bad",
     ], spec)
     assert accepted == []
-    assert {note["code"] for note in notes} >= {"VLM_ROLE_UNCONFIRMED", "VLM_FIELD_REJECTED"}
+    assert {note["code"] for note in notes} >= {"VLM_ROLE_MISMATCH", "VLM_FIELD_REJECTED"}
 
     accepted, notes = _accept_vlm_fields([
         _field("batch_no", "0024", "生产批号：0024", (10, 40, 124, 20)),
@@ -163,7 +163,7 @@ def test_title_without_prefix_uses_existing_layout_clue():
     bare = _spec(requested_fields=["material_name"], ocr_blocks=[_block("B1", "佛手", (20, 16, 80, 24))])
     accepted, notes = _accept_vlm_fields([_field("material_name", "佛手", "佛手", (20, 16, 80, 24))], bare)
     assert accepted == []
-    assert notes[0]["code"] == "VLM_ROLE_UNCONFIRMED"
+    assert notes[0]["code"] == "VLM_PREFIX_UNRECOGNIZED"
 
 
 def test_occluded_polygon_and_illegal_quad_are_rejected():
