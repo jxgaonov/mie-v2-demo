@@ -1045,7 +1045,7 @@ api("/v1/health")
     $("env-body").innerHTML = [
       `标签检测：${detect}`,
       `OCR：${health.ocr_base_url || health.ocr || "-"}`,
-      `字段模型：${health.vlm_model || "-"} · ${health.vlm_base_url || "-"}`,
+      `字段模型：${health.vlm_model || "-"} · ${health.vlm_base_url || "-"} · ${{ missing: "未配置", unreachable: "服务不可达", model_unavailable: "模型不可用", ok: "就绪" }[health.vlm_ready] || health.vlm_ready || "-"}`,
     ].join("<br />");
   })
   .catch(() => {

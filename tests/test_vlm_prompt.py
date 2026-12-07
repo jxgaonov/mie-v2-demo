@@ -250,6 +250,284 @@ def test_region_reread_confirms_denies_and_stops_when_the_budget_is_gone():
     assert denied.calls == 1
 
 
+def test_spaced_prefix_and_value_box_still_bind_the_same_line():
+    blocks = [
+        _block("B1", "品   名：佛手", (10, 10, 140, 20), 0),
+        _block("B2", "批   号：", (10, 40, 70, 20), 1),
+        _block("B3", "2026082601", (90, 40, 110, 20), 1),
+        _block("B4", "净   重：25 kg", (10, 70, 140, 20), 2),
+    ]
+    spec = _spec(ocr_blocks=blocks, requested_fields=["material_name", "batch_no", "net_weight"])
+    accepted, notes = _accept_vlm_fields([
+        _field("material_name", "佛手", "品   名：佛手", (10, 10, 140, 20)),
+        _field("batch_no", "2026082601", "2026082601", (90, 40, 110, 20)),
+        _field("net_weight", "25 kg", "净   重：25 kg", (10, 70, 140, 20)),
+    ], spec)
+    assert notes == []
+    by_key = {item["key"]: item for item in accepted}
+    assert by_key["material_name"]["role_basis"] == "ANCHOR_SAME_LINE"
+    assert by_key["batch_no"]["block_ids"] == ["B2", "B3"]
+    assert by_key["net_weight"]["value_raw"] == "25 kg"
+
+
+def test_weight_token_is_not_cut_out_of_a_longer_mass():
+    spec = _spec(
+        requested_fields=["net_weight"],
+        ocr_blocks=[_block("B1", "净重：12 kg", (10, 40, 120, 20))],
+    )
+    accepted, notes = _accept_vlm_fields(
+        [_field("net_weight", "2 kg", "净重：12 kg", (10, 40, 120, 20))],
+        spec,
+    )
+    assert accepted == []
+    assert notes[0]["code"] == "VLM_QUOTE_MISMATCH"
+
+
+def test_far_prefix_is_not_the_same_line_and_producer_is_not_supplier():
+    wide = _spec(
+        requested_fields=["production_date", "supplier"],
+        image_width=360,
+        ocr_blocks=[
+            _block("B1", "生产日期：", (10, 40, 70, 20), 1),
+            _block("B2", "2026-08-26", (180, 40, 80, 20), 1),
+            _block("B3", "生产者：甲公司", (10, 80, 140, 20), 2),
+        ],
+    )
+    accepted, notes = _accept_vlm_fields([
+        _field("production_date", "2026-08-26", "生产日期：2026-08-26", (180, 40, 80, 20)),
+        _field("supplier", "甲公司", "生产者：甲公司", (10, 80, 140, 20)),
+    ], wide)
+    assert accepted == []
+    assert {note["code"] for note in notes} == {"VLM_LINE_BIND_FAILED", "VLM_ROLE_MISMATCH"}
+    assert notes[0]["detail"]["value_raw"]
+
+
+def test_leading_space_on_the_next_line_keeps_the_date_role():
+    spec = _spec(
+        requested_fields=["production_date"],
+        ocr_blocks=[_block("B1", "品名：佛手\n 生产日期：2026-08-26", (10, 10, 220, 48))],
+    )
+    accepted, notes = _accept_vlm_fields(
+        [_field("production_date", "2026-08-26", "生产日期：2026-08-26", (10, 10, 220, 48))],
+        spec,
+    )
+    assert notes == []
+    assert accepted[0]["role_basis"] == "ANCHOR_SAME_LINE"
+
+
+def test_timeout_falls_back_to_strong_ocr_without_touching_a_good_uie_field():
+    from mie.application.stages import stage_verify
+
+    name = {
+        "block_id": "B1",
+        "text": "品名：佛手",
+        "confidence": 0.96,
+        "polygon_raw": [[10, 10], [150, 10], [150, 30], [10, 30]],
+        "line_id": 0,
+    }
+    date = {
+        "block_id": "B2",
+        "text": "生产日期：2026-08-26",
+        "confidence": 0.95,
+        "polygon_raw": [[10, 40], [220, 40], [220, 60], [10, 60]],
+        "line_id": 1,
+    }
+    weak = {
+        "block_id": "B3",
+        "text": "批号：ABC",
+        "confidence": 0.4,
+        "polygon_raw": [[10, 70], [120, 70], [120, 90], [10, 90]],
+        "line_id": 2,
+    }
+    label = {
+        "label_id": "L1",
+        "raw_image_id": "R1",
+        "role": "supplier",
+        "crop_status": "READY",
+        "polygon_raw": [[0, 0], [400, 0], [400, 300], [0, 300]],
+    }
+    store = {
+        "CROP": {"payload": {"labels": [label]}},
+        "OCR": {"payload": {"documents": [{"label_id": "L1", "blocks": [name, date, weak]}]}},
+        "EXTRACT": {"payload": {"labels": [{"label_id": "L1", "candidates": [{
+            "key": "material_name",
+            "value_raw": "佛手",
+            "value": "佛手",
+            "engine": "uie",
+            "engine_score": 0.91,
+            "ocr_score": 0.96,
+            "role_basis": "UIE_SPAN",
+            "polygon_raw": name["polygon_raw"],
+            "block_ids": ["B1"],
+            "evidence_ids": ["E-UIE"],
+        }]}]}},
+        "FIELD_VLM": {"payload": {"observations": [{
+            "label_id": "L1",
+            "trigger": "UIE_LOW_SCORE",
+            "selected": True,
+            "outcome": "VLM_TIMEOUT",
+            "dispatch_state": "TIMED_OUT",
+            "requested_fields": ["production_date", "batch_no"],
+            "eligible_fields": [],
+            "adopted_fields": [],
+        }]}},
+    }
+
+    class Repo:
+        def __init__(self):
+            self.n = 0
+
+        def latest_stage(self, task_id, stage_id):
+            if stage_id in store:
+                return {"output_ref": stage_id, "stage_revision": 1}
+            return None
+
+        def read_json(self, ref):
+            return store.get(ref) or {}
+
+        def next_counter(self, task_id, kind):
+            self.n += 1
+            return self.n
+
+    task = {
+        "task_id": "T",
+        "config": {},
+        "profile_snapshot": {
+            "server": {"ocr_strong_fallback": True},
+            "business": {"required_supplier_fields": ["material_name", "batch_no"]},
+        },
+    }
+    done = stage_verify(task, Repo(), None, None, 1000)
+    resolved = {item["key"]: item for item in done["payload"]["resolved"]["L1"]}
+    assert resolved["material_name"]["status"] == "RECOGNIZED"
+    assert resolved["material_name"]["source"] == "uie"
+    assert resolved["production_date"]["status"] == "RECOGNIZED"
+    assert resolved["production_date"]["source"] == "PaddleOCR"
+    assert resolved["production_date"]["value"] == "2026-08-26"
+    assert resolved["batch_no"]["status"] != "RECOGNIZED"
+    evidence = next(item for item in done["payload"]["evidence"] if item.get("key") == "production_date" and item.get("acceptance") == "ACCEPTED")
+    assert evidence["ocr_strong"] is True
+    assert evidence["fallback_trigger"] == "VLM_TIMEOUT"
+
+
+def test_queue_timeout_does_not_start_the_model_or_keep_the_quota(tmp_path):
+    from mie.adapters import GpuScheduler, VlmCallError, VlmScheduler
+    from mie.persistence import Database, Repository
+
+    db = Database(tmp_path / "mie.sqlite")
+    db.migrate()
+    repo = Repository(db, tmp_path / "assets", tmp_path / "tasks")
+    settings = Settings(commit_reserve_ms=0, vlm_hard_limit_ms=2000, vlm_queue_max_pending=4, gpu_max_running=1)
+    gpu = GpuScheduler(1)
+    held = gpu.acquire(0, 1)
+    sched = VlmScheduler(repo, gpu, settings)
+    calls = {"n": 0}
+
+    def runner():
+        calls["n"] += 1
+        return ([], [])
+
+    spec = {
+        "task_id": "T",
+        "raw_image_id": "R",
+        "run_attempt": 1,
+        "purpose": "FIELD_EVIDENCE",
+        "stage_id": "FIELD_VLM",
+        "stage_revision": 1,
+        "label_id": "L",
+        "deadline_perf": time.perf_counter() + 0.12,
+    }
+    timed = sched.submit(spec, runner)
+    assert timed["state"] == "TIMED_OUT"
+    assert timed["reason"] == "VLM_QUEUE_TIMEOUT"
+    assert timed["value"] is None
+    assert timed["attempts"] == 0
+    assert timed["total_wait_ms"] >= 50
+    assert calls["n"] == 0
+    gpu.release(held)
+    spec["deadline_perf"] = time.perf_counter() + 1
+    done = sched.submit(spec, runner)
+    assert done["state"] == "DONE"
+    assert calls["n"] == 1
+
+    def fail():
+        raise VlmCallError("VLM_CONNECT_FAILED", "refused", phase="connect")
+
+    spec["raw_image_id"] = "R2"
+    spec["deadline_perf"] = time.perf_counter() + 1
+    failed = sched.submit(spec, fail)
+    assert failed["state"] == "FAILED"
+    assert failed["reason"] == "VLM_CONNECT_FAILED"
+    assert failed["value"] is None
+
+
+def test_late_vlm_result_does_not_replace_the_timeout(tmp_path):
+    from mie.adapters import GpuScheduler, VlmScheduler
+    from mie.persistence import Database, Repository
+
+    db = Database(tmp_path / "mie.sqlite")
+    db.migrate()
+    repo = Repository(db, tmp_path / "assets", tmp_path / "tasks")
+    settings = Settings(commit_reserve_ms=0, vlm_hard_limit_ms=2000, gpu_max_running=1)
+    sched = VlmScheduler(repo, GpuScheduler(1), settings)
+
+    def slow():
+        time.sleep(0.35)
+        return ([{"key": "batch_no", "value_raw": "001"}], [])
+
+    receipt = sched.submit(
+        {
+            "task_id": "T",
+            "raw_image_id": "R",
+            "run_attempt": 1,
+            "purpose": "FIELD_EVIDENCE",
+            "stage_id": "FIELD_VLM",
+            "stage_revision": 1,
+            "deadline_perf": time.perf_counter() + 0.08,
+        },
+        slow,
+    )
+    assert receipt["reason"] == "VLM_TIMEOUT"
+    assert receipt["value"] is None
+    time.sleep(0.45)
+    row = repo.list_dispatches("T")["vlm"][0]
+    assert row["state"] == "TIMED_OUT"
+    assert int(row["model_started"] or 0) == 1
+
+
+def test_http_failures_keep_their_own_reasons(monkeypatch):
+    import httpx
+
+    from mie.adapters import VlmCallError, _call_vlm_http
+
+    def connect(url, payload, timeout):
+        raise httpx.ConnectError("refused")
+
+    monkeypatch.setattr("mie.adapters._http_post", connect)
+    settings = Settings(vlm_base_url="http://127.0.0.1:9", vlm_model="qwen2.5vl:7b")
+    try:
+        _call_vlm_http(settings, {"image_base64": "abc", "max_inference_ms": 200, "requested_fields": ["batch_no"]})
+    except VlmCallError as exc:
+        assert exc.code == "VLM_CONNECT_FAILED"
+    else:
+        raise AssertionError("connection failure should not look like an empty result")
+
+    request = httpx.Request("POST", "http://127.0.0.1/v1/chat/completions")
+    response = httpx.Response(404, request=request)
+
+    def missing(url, payload, timeout):
+        raise httpx.HTTPStatusError("missing", request=request, response=response)
+
+    monkeypatch.setattr("mie.adapters._http_post", missing)
+    try:
+        _call_vlm_http(settings, {"image_base64": "abc", "max_inference_ms": 200, "requested_fields": ["batch_no"]})
+    except VlmCallError as exc:
+        assert exc.code == "VLM_MODEL_MISSING"
+        assert exc.http_status == 404
+    else:
+        raise AssertionError("404 should stay a model failure")
+
+
 def test_comparison_record_marks_held_out_metrics_pending():
     record = comparison_record()
     assert set(record["groups"]) == {"A", "B", "C"}

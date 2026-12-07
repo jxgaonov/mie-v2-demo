@@ -183,6 +183,11 @@ def _role_note(code, key, value, quote, prefix_ids, value_ids, message):
     return warning(code, f"字段 {key} {message}", pending=pending, detail=detail)
 
 
+def _line_text(blocks: list) -> str:
+    parts = [(block.get("text") or "").strip() for block in blocks]
+    return " ".join(part for part in parts if part)
+
+
 def _union_quad(blocks: list):
     points = [point for block in blocks or [] for point in (block.get("polygon_roi") or [])]
     if len(points) < 4:
@@ -241,11 +246,10 @@ def _bind_role(spec: dict, key: str, value: str, value_blocks: list, layout: str
             if block.get("block_id") in value_ids or block["_x2"] <= left + 2 and left - block["_x2"] <= limit:
                 near.append(block)
         near.sort(key=lambda block: block["_x1"])
-        current = "".join(block.get("text") or "" for block in near)
+        current = _line_text(near)
         text = current
         if index and _associated(lines[index - 1], line):
-            previous = "".join(block.get("text") or "" for block in lines[index - 1]["blocks"])
-            text = f"{previous}\n{current}"
+            text = f"{_line_text(lines[index - 1]['blocks'])}\n{current}"
         role = local_role(key, text, value, layout_value=layout)
         matches.append({"role": role, "near": near, "line": line["blocks"], "text": text})
     good = [item for item in matches if item["role"]]
@@ -256,7 +260,7 @@ def _bind_role(spec: dict, key: str, value: str, value_blocks: list, layout: str
     sample = matches[0] if matches else None
     if sample is None:
         return None, "VLM_LINE_BIND_FAILED", None
-    full = "".join(block.get("text") or "" for block in sample["line"])
+    full = _line_text(sample["line"])
     if local_role(key, full, value, layout_value=layout):
         return None, "VLM_LINE_BIND_FAILED", sample
     folded = fold_width(full)

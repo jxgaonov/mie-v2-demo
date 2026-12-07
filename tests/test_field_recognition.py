@@ -70,6 +70,19 @@ def test_non_mass_quantity_does_not_fill_net_weight(text):
         assert resolved["net_weight"]["candidates"][0]["value"] is None
 
 
+def test_spaced_prefix_keeps_the_value_separators():
+    found = extract_fields(
+        [_block("B1", "品   名：佛手", 0, 8), _block("B2", "生产者：甲公司", 0, 48)],
+        engine="PaddleOCR",
+        label_bounds=(0, 0, 400, 300),
+    )
+    by_key = _by_key(found)
+    assert by_key["material_name"][0]["value"] == "佛手"
+    assert by_key["material_name"][0]["role_basis"] == "ANCHOR_SAME_LINE"
+    assert "supplier" not in by_key
+    assert by_key["manufacturer"][0]["role_basis"] == "OBSERVATION_MANUFACTURER"
+
+
 @pytest.mark.parametrize(
     ("text", "value"),
     [
