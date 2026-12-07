@@ -1,4 +1,4 @@
-from mie.application.project import _supplier_fields, present_response, slim_order, text_regions_of
+from mie.application.project import _supplier_fields, present_response, project_response, slim_order, text_regions_of
 from mie.domain.common import STAGE_CATALOG, STAGE_IDS
 from mie.imaging.geometry import reading_quad
 
@@ -117,3 +117,74 @@ def test_old_result_gains_empty_regions_and_unknown_stages_only_on_read():
     assert shown["supplier_label"][0]["label_info"][0]["text_regions"] == []
     assert "text_regions" not in stored["supplier_label"][0]["label_info"][0]
     assert "stages" not in stored["process_info"]
+
+
+def test_final_images_list_each_ready_crop_instead_of_the_source_sheet():
+    """一张原图裁出供应商、STK、PPR 三张时，最终 images 应是这三张裁剪图。"""
+    sheet = {"raw_image_id": "IMG-1", "image_index": 0, "width": 1600, "height": 1200}
+    labels = [
+        _crop("L-001", "supplier", [480, 320]),
+        _crop("L-002", "stk", [240, 240]),
+        _crop("L-003", "ppr", [200, 160]),
+        _crop("L-004", "supplier", [90, 90], crop_status="UNAVAILABLE"),
+    ]
+    body = project_response(_task(), _Repo([sheet], {"CROP": {"labels": labels}}), run_mode="manual")
+    images = body["images"]
+    assert [item["label_id"] for item in images] == ["L-001", "L-002", "L-003"]
+    assert [item["label-type"] for item in images] == ["supplier", "stk", "ppr"]
+    assert [(item["width"], item["height"]) for item in images] == [(480, 320), (240, 240), (200, 160)]
+    assert all(item["raw_image_id"] == "IMG-1" and item["image_index"] == 0 for item in images)
+    assert body["supplier_label"][0]["label_id"] == "L-001"
+    assert [item["source"] for item in body["tpx_label"]] == ["stk", "ppr"]
+
+
+def test_final_images_stay_the_source_sheets_when_nothing_was_cropped():
+    sheet = {"raw_image_id": "IMG-1", "image_index": 0, "width": 1600, "height": 1200}
+    body = project_response(_task(), _Repo([sheet], {"CROP": {"labels": []}}), run_mode="manual")
+    assert body["images"] == [{
+        "image_index": 0,
+        "raw_image_id": "IMG-1",
+        "label-type": None,
+        "processing_status": "COMPLETE",
+        "width": 1600,
+        "height": 1200,
+    }]
+
+
+def _crop(label_id, role, size, crop_status="READY"):
+    return {
+        "raw_image_id": "IMG-1",
+        "label_id": label_id,
+        "role": role,
+        "role_status": "CONFIRMED",
+        "crop_status": crop_status,
+        "roi_size_px": size,
+    }
+
+
+def _task():
+    return {
+        "task_id": "T1",
+        "config": {},
+        "profile_snapshot": {"business": {}},
+    }
+
+
+class _Repo:
+    def __init__(self, images, payloads):
+        self.images = images
+        self.payloads = payloads
+
+    def list_images(self, task_id):
+        return self.images
+
+    def latest_stage(self, task_id, stage_id):
+        if stage_id not in self.payloads:
+            return None
+        return {"output_ref": stage_id}
+
+    def read_json(self, ref):
+        return {"payload": self.payloads.get(ref) or {}}
+
+    def list_stages(self, task_id):
+        return []

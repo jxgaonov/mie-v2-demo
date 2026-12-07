@@ -100,6 +100,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "ocr": engines.ocr.backend,
             "ocr_base_url": settings.ocr_base_url,
             "vlm": bool(settings.vlm_base_url),
+            "vlm_ready": _vlm_ready(app.state.settings),
             "vlm_base_url": settings.vlm_base_url,
             "vlm_model": settings.vlm_model,
             "gpu_max_running": settings.gpu_max_running,
@@ -487,6 +488,15 @@ def _original_bytes(value: str) -> bytes:
 
 def _suffix(mime: str) -> str:
     return ".png" if mime == "image/png" else ".jpg"
+
+
+def _vlm_ready(settings) -> str:
+    from mie.adapters import probe_vlm
+
+    try:
+        return str((probe_vlm(settings) or {}).get("status") or "unreachable")
+    except Exception:
+        return "unreachable"
 
 
 app = create_app()

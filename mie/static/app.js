@@ -182,7 +182,7 @@ function cropOutput() {
 }
 
 function sameImage(item) {
-  const image = state.task?.images?.[state.imageIndex];
+  const image = sourceImages()[state.imageIndex];
   if (!image?.raw_image_id) return true;
   return item.raw_image_id === image.raw_image_id;
 }
@@ -278,7 +278,7 @@ function renderLabels() {
 
 function draw() {
   const canvas = $("view");
-  const image = state.task?.images?.[state.imageIndex];
+  const image = sourceImages()[state.imageIndex];
   $("empty").classList.toggle("hidden", Boolean(image));
   canvas.classList.toggle("hidden", !image);
   if (!image) return;
@@ -453,6 +453,17 @@ const ROUTE_TEXT = {
   VLM_QUEUE_FULL: "补证队列已满",
   VLM_UNVERIFIED: "补证结果尚未核验",
   VLM_ROLE_UNCONFIRMED: "角色无法确认",
+  VLM_PREFIX_UNRECOGNIZED: "前缀未识别",
+  VLM_LINE_BIND_FAILED: "同行绑定失败",
+  VLM_ROLE_MISMATCH: "字段角色不符",
+  VLM_BLOCK_ID_INVALID: "OCR 块编号无效",
+  VLM_QUEUE_TIMEOUT: "排队超时，未发起补证",
+  VLM_CONNECT_FAILED: "补证服务连接失败",
+  VLM_HTTP_ERROR: "补证服务返回错误",
+  VLM_MODEL_MISSING: "补证模型不可用",
+  VLM_TRUNCATED: "补证输出被截断",
+  VLM_CALL_FAILED: "补证调用失败",
+  VLM_IMAGE_QUOTA_USED: "同一原图配额已用",
   VLM_FIELD_AMBIGUOUS: "同一字段多项，已放弃",
   VLM_FIELD_REJECTED: "字段未通过验收",
   VLM_QUOTE_MISMATCH: "引文对不上字段值",
@@ -577,7 +588,7 @@ function fieldBlocks() {
 function summaryBlocks() {
   const stage = state.stages.find((item) => item.stage_id === state.stage);
   const task = state.task || {};
-  const images = task.images || [];
+  const images = sourceImages();
   const taskStatus = state.taskId
     ? statusOf(task.task_status || state.snapshot?.task_status)
     : ["未收图", ""];
@@ -679,9 +690,6 @@ function layoutRows() {
       }
       const plan = plans.find((row) => row.label_id === item.label_id);
       const verified = state.stages.find((row) => row.stage_id === "VERIFY");
-      const adoptedFromEvidence = (verified?.outputs?.evidence || [])
-        .filter((row) => row.label_id === item.label_id && row.acceptance === "ACCEPTED" && (row.vlm_origin || row.source === "Qwen2.5-VL" || row.role_basis === "VLM") && row.key)
-        .map((row) => row.key);
       const gates = (route.gates || [])
         .map(
           (gate) => `<li class="fld">
@@ -699,8 +707,15 @@ function layoutRows() {
         .join("");
       const supplement = (route.vlm_fields || []).map((key) => FIELD_LABEL[key] || key).join("、") || "无";
       const returned = (plan?.returned_fields || []).map((key) => FIELD_LABEL[key] || key).join("、") || "无";
-      const adoptedKeys = verified?.status === "COMPLETED" ? adoptedFromEvidence : plan?.adopted_fields || [];
-      const adopted = adoptedKeys.map((key) => FIELD_LABEL[key] || key).join("、") || "无";
+      const requestedKeys = new Set(plan?.requested_fields || route.vlm_fields || []);
+      const adoptedFromVerify = (verified?.outputs?.evidence || [])
+        .filter((row) => row.label_id === item.label_id && row.acceptance === "ACCEPTED" && row.key && requestedKeys.has(row.key))
+        .map((row) => row.key);
+      const adoptedKeys = verified?.status === "COMPLETED" ? adoptedFromVerify : plan?.eligible_fields || plan?.adopted_fields || [];
+      const adopted = [...new Set(adoptedKeys)].map((key) => FIELD_LABEL[key] || key).join("、") || "无";
+      const diagnostics = (plan?.field_diagnostics || [])
+        .map((row) => `${FIELD_LABEL[row.key] || row.key || "字段"} ${reasonText(row.code)}`)
+        .join("、") || "无";
       const vlmState = plan?.outcome
         || (!vlm || vlm.status === "BLOCKED" || vlm.status === "READY" ? "无执行记录" : reasonText(vlm.reason));
       const trigger = route.entry === "UIE" && !(route.vlm_fields || []).length ? "NONE" : plan?.trigger || route.vlm_reason;
@@ -718,6 +733,7 @@ function layoutRows() {
         ["返回", returned],
         ["采纳", adopted],
         ["拒绝", rejected],
+        ["诊断", diagnostics],
       ])}<ul class="fields">${gates}</ul>${scores ? `<h2 class="sub">UIE 分数</h2><ul class="fields">${scores}</ul>` : ""}`;
     })
     .join("");
@@ -731,11 +747,58 @@ function layoutRows() {
 
 function renderSummary() {
   const task = state.task || {};
-  const stage = state.stages.find((item) => item.stage_id === state.stage);
   $("summary").innerHTML = summaryBlocks();
-  $("json").textContent = JSON.stringify({ task, stage }, null, 2);
+  $("json").textContent = JSON.stringify(task, null, 2);
   const [label] = statusOf(task.task_status || state.snapshot?.task_status);
   $("task-pill").textContent = state.taskId ? `${label} · ${state.taskId.slice(0, 8)}` : "未收图";
+}
+
+function sourceImages() {
+  const quality = state.stages.find((item) => item.stage_id === "QUALITY")?.outputs?.images || [];
+  const receive = state.stages.find((item) => item.stage_id === "RECEIVE")?.outputs?.images || [];
+  const rows = (quality.length ? quality : receive).filter((item) => item?.raw_image_id);
+  const meta = imageMeta();
+  if (rows.length) {
+    return rows
+      .slice()
+      .sort((a, b) => (a.image_index ?? 0) - (b.image_index ?? 0))
+      .map((item) => {
+        const found = meta.get(item.raw_image_id) || {};
+        const size = item.normalized_raw?.size || [item.width, item.height];
+        return {
+          raw_image_id: item.raw_image_id,
+          image_index: item.image_index,
+          width: size[0] || found.width,
+          height: size[1] || found.height,
+          normalized_ref: item.normalized_raw?.ref || item.normalized_ref || found.normalized_ref,
+        };
+      });
+  }
+  const published = state.task?.images || [];
+  if (published.some((item) => item.label_id)) {
+    const sheets = [];
+    for (const item of published) {
+      if (sheets.some((row) => row.raw_image_id === item.raw_image_id)) continue;
+      const found = meta.get(item.raw_image_id) || {};
+      sheets.push({
+        raw_image_id: item.raw_image_id,
+        image_index: item.image_index,
+        width: found.width,
+        height: found.height,
+        normalized_ref: found.normalized_ref,
+      });
+    }
+    return sheets;
+  }
+  return published.map((image) => {
+    const found = meta.get(image.raw_image_id) || {};
+    return {
+      ...image,
+      width: image.width || found.width,
+      height: image.height || found.height,
+      normalized_ref: image.normalized_ref || found.normalized_ref,
+    };
+  });
 }
 
 function imageMeta() {
@@ -803,18 +866,6 @@ async function refresh() {
     STAGES = snapshot.catalog.map((item) => [item.stage_id, item.name]);
   }
   state.task = task;
-  const meta = imageMeta();
-  if (state.task?.images) {
-    state.task.images = state.task.images.map((image) => {
-      const found = meta.get(image.raw_image_id) || {};
-      return {
-        ...image,
-        width: image.width || found.width,
-        height: image.height || found.height,
-        normalized_ref: image.normalized_ref || found.normalized_ref,
-      };
-    });
-  }
   await loadBlobs();
   renderRail();
   renderSummary();
@@ -826,7 +877,7 @@ async function refresh() {
 async function loadBlobs() {
   state.blobs = state.blobs || {};
   const refs = [
-    ...(state.task?.images || []).map((image) => image.normalized_ref),
+    ...sourceImages().map((image) => image.normalized_ref),
     ...cropLabels().map((label) => label.roi_ref),
   ];
   for (const ref of refs) {
@@ -839,7 +890,7 @@ async function loadBlobs() {
 }
 
 function drawThumbs() {
-  const images = state.task?.images || [];
+  const images = sourceImages();
   $("thumbs").innerHTML = images.map((image, index) => {
     const dims = image.width && image.height ? ` · ${image.width}×${image.height}` : "";
     return `<button type="button" class="thumb${index === state.imageIndex ? " on" : ""}" data-image="${index}">图 ${index + 1}${dims}</button>`;

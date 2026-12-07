@@ -227,6 +227,29 @@ _TASK_COLUMNS = (
 )
 
 
+def _ensure_vlm_diagnostics(conn: sqlite3.Connection) -> None:
+    have = {row["name"] for row in conn.execute("PRAGMA table_info(vlm_dispatches)")}
+    for name, decl in (
+        ("total_wait_ms", "INTEGER"),
+        ("http_ms", "INTEGER"),
+        ("encode_ms", "INTEGER"),
+        ("phase", "TEXT"),
+        ("http_status", "INTEGER"),
+    ):
+        if name not in have:
+            conn.execute(f"ALTER TABLE vlm_dispatches ADD COLUMN {name} {decl}")
+    try:
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_vlm_image_quota
+            ON vlm_dispatches(task_id, raw_image_id, run_attempt)
+            WHERE quota_reserved=1
+            """
+        )
+    except sqlite3.IntegrityError:
+        return
+
+
 def _drop_task_digest_unique(conn: sqlite3.Connection) -> None:
     """旧库把 (caller_id, req_digest) 做成唯一约束，相同图片会无法再收一次。"""
     if not _task_digest_is_unique(conn):
@@ -300,6 +323,7 @@ class Database:
                 conn.executescript(SCHEMA)
                 conn.commit()
                 _drop_task_digest_unique(conn)
+                _ensure_vlm_diagnostics(conn)
                 conn.commit()
             finally:
                 conn.close()

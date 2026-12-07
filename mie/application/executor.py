@@ -114,6 +114,7 @@ def run_all(repo, engines, settings, task_id: str, caller_id: str) -> dict:
     if _pipeline_settled(repo, task_id):
         return {"started": False, "run_id": None, "done": True}
     run_id = new_id()
+    run_deadline = time.perf_counter() + settings.demo_run_budget_ms / 1000
     repo.update_meta(
         task_id,
         lambda meta: meta.update({"run_started_epoch": time.time(), "run_started_perf": time.perf_counter(), "run_mode": "all"}),
@@ -146,7 +147,7 @@ def run_all(repo, engines, settings, task_id: str, caller_id: str) -> dict:
                                 stage_id,
                                 caller_id,
                                 run_token=run_id,
-                                budget_ms=settings.demo_run_budget_ms,
+                                budget_ms=_remaining_budget(run_deadline, stage_id),
                             )
                         except ApiError:
                             continue
@@ -208,6 +209,14 @@ def _pipeline_settled(repo, task_id: str) -> bool:
     if not stages:
         return False
     return all(item["status"] in {"COMPLETED", "SKIPPED"} for item in stages)
+
+
+def _remaining_budget(deadline: float, stage_id: str) -> int:
+    """一键执行共用一个截止点。VERIFY 和 FINALIZE 使用剩余时间，前面的节点为其留出余量。"""
+    remaining = int((deadline - time.perf_counter()) * 1000)
+    if stage_id not in {"VERIFY", "FINALIZE"}:
+        remaining -= 800
+    return max(0, remaining)
 
 
 def _wait_stage(repo, task_id: str, stage_id: str, timeout: float) -> None:

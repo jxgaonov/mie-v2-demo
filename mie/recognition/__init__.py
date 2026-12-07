@@ -20,8 +20,8 @@ ANCHOR_SPECS = [
     ("net_weight", "field", ["净含量", "净重", "Net Content", "Net Weight"]),
     ("gross_weight", "exclude", ["毛重", "Gross Weight", "Gross"]),
     ("weighing", "observation", ["散装称重", "称重"]),
-    ("supplier", "field", ["供应商", "Supplier"]),
-    ("manufacturer", "observation", ["生产商", "制造商"]),
+    ("supplier", "field", ["供应商", "供货商", "Supplier"]),
+    ("manufacturer", "observation", ["生产商", "制造商", "生产者"]),
     ("order_no", "exclude", ["订单号", "Order No.", "Order No"]),
     ("phone", "boundary", ["联系电话", "电话", "Tel"]),
     ("address", "boundary", ["公司地址", "地址"]),
@@ -477,25 +477,75 @@ def _join_line(blocks: list[dict]) -> tuple[str, list]:
     return text, char_map
 
 
+def _prefix_gap(char: str) -> bool:
+    """前缀字间只认空格，不把换行、批号、日期或重量里的分隔符吃掉。"""
+    if char in "\n\r":
+        return False
+    folded = unicodedata.normalize("NFKC", char)
+    return folded in " \t\u00a0"
+
+
+def find_gapped_phrase(text: str, phrase: str) -> list[tuple[int, int]]:
+    """在原文坐标里找字段前缀。字与字之间可以有半角、全角或连续空格。"""
+    target = []
+    for char in phrase or "":
+        if _prefix_gap(char):
+            continue
+        target.extend(unicodedata.normalize("NFKC", char).casefold())
+    if not target or not text:
+        return []
+    pieces = []
+    for index, char in enumerate(text):
+        folded = unicodedata.normalize("NFKC", char).casefold()
+        for piece in folded:
+            pieces.append((index, piece, _prefix_gap(char)))
+    spans = []
+    for start in range(len(pieces)):
+        if pieces[start][2] or pieces[start][1] != target[0]:
+            continue
+        end = _consume_phrase(pieces, start, target)
+        if end is None:
+            continue
+        spans.append((pieces[start][0], pieces[end - 1][0] + 1))
+    return spans
+
+
+def _consume_phrase(pieces: list[tuple], start: int, target: list[str]) -> int | None:
+    gaps = 0
+    cursor = start
+    matched = 0
+    while matched < len(target):
+        if cursor >= len(pieces):
+            return None
+        _index, piece, gap = pieces[cursor]
+        if gap:
+            if matched == 0:
+                return None
+            gaps += 1
+            if gaps > 16:
+                return None
+            cursor += 1
+            continue
+        if piece != target[matched]:
+            return None
+        gaps = 0
+        matched += 1
+        cursor += 1
+    return cursor
+
+
 def _find_anchors(text: str) -> list[dict]:
     occupied = [False] * len(text)
     found = []
-    folded = text.lower()
     for phrase, key, kind in _PHRASES:
-        token = phrase.lower()
-        start = 0
-        while True:
-            index = folded.find(token, start)
-            if index < 0:
-                break
-            end = index + len(token)
-            if any(occupied[index:end]) or not _boundary_before(text, index):
-                start = index + 1
+        for start, end in find_gapped_phrase(text, phrase):
+            if start < 0 or end > len(text) or start >= end:
                 continue
-            for cursor in range(index, end):
+            if any(occupied[start:end]) or not _boundary_before(text, start):
+                continue
+            for cursor in range(start, end):
                 occupied[cursor] = True
-            found.append({"key": key, "kind": kind, "phrase": phrase, "start": index, "end": end})
-            start = end
+            found.append({"key": key, "kind": kind, "phrase": phrase, "start": start, "end": end})
     found.sort(key=lambda item: item["start"])
     return found
 

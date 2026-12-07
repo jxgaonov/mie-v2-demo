@@ -5,12 +5,13 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 from mie.application import frozen_profile
 from mie.application.stages import _extract_for_route
 from mie.config import Settings
 from mie.recognition import build_checks, candidates_from_uie, decide_route, serialize_ocr
-from mie.recognition.layout import forward, init_weights, rasterize
+from mie.recognition.layout import forward, init_weights, rasterize, sha256_file
 from mie.tools.dataset import replay_ocr
 from mie.tools.layout_train import fit_release, verify_release
 
@@ -231,3 +232,42 @@ def _record(sample_id: str, image: str, split: str, support: int, structure: int
         "geometry_profile_version": "geometry-demo-1",
         "blocks": [{"text": "批次号", "confidence": 0.9, "polygon_roi": [[4, 4], [30, 4], [30, 16], [4, 16]]}],
     }
+
+
+def test_onnx_export_matches_npz_and_publishes_onnx_manifest(tmp_path: Path):
+    pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+    images = tmp_path / "images"
+    images.mkdir()
+    _write_sheet(images / "pos.png", 255)
+    _write_sheet(images / "neg.png", 0)
+    records = [_record(f"P{index}", "pos.png", "train", 1, 1) for index in range(4)]
+    records.append(_record("P4", "pos.png", "val", 1, 1))
+    records.append(_record("N0", "neg.png", "val", 0, 0))
+    records.append(_record("N1", "neg.png", "train", 0, 0))
+    dataset = tmp_path / "set"
+    dataset.mkdir()
+    (dataset / "records.jsonl").write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    fitted = fit_release(
+        dataset,
+        tmp_path / "release",
+        images,
+        max_false_admit=1.0,
+        min_coverage=0.0,
+        min_samples=2,
+        steps=5,
+        onnx=True,
+    )
+    assert fitted["report"]["onnx_exported"] is True
+    manifest = json.loads((tmp_path / "release" / "layout.manifest.json").read_text(encoding="utf-8"))
+    assert manifest["model_file"] == "layout.onnx"
+    model = tmp_path / "release" / "layout.onnx"
+    assert model.is_file() and (tmp_path / "release" / "layout.npz").is_file()
+    assert sha256_file(model) == manifest["model_sha256"]
+    checked = verify_release(tmp_path / "release")
+    assert checked["ok"] and checked["onnx_compared"] is True
+    session = ort.InferenceSession(str(model), providers=["CPUExecutionProvider"])
+    assert {item.name for item in session.get_inputs()} == {"label_image", "ocr_map"}
+    assert {item.name for item in session.get_outputs()} == {"layout_supported_logit", "structure_complete_logit"}
+
+

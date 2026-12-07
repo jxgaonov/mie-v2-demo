@@ -65,28 +65,18 @@ def project_response(task: dict, repo, *, run_mode: str) -> dict:
     projected_images = []
     for image in images:
         qual = quality.get(image["raw_image_id"]) or {}
-        image_labels = [item for item in labels if item["raw_image_id"] == image["raw_image_id"] and item.get("role_status") == "CONFIRMED"]
-        roles = {item.get("role") for item in image_labels}
-        if "supplier" in roles and roles & {"stk", "ppr"}:
-            label_type = "mixed"
-        elif "supplier" in roles:
-            label_type = "supplier"
-        elif roles & {"stk", "ppr"}:
-            label_type = "tpx"
-        else:
-            label_type = None
-        processing, text = _image_status(image, qual, image_labels, resolved, task)
-        row = {
-            "image_index": image["image_index"],
-            "raw_image_id": image["raw_image_id"],
-            "label-type": label_type,
-            "processing_status": processing,
-            "width": image.get("width"),
-            "height": image.get("height"),
-        }
-        if text:
-            row["warnings"] = text
-        projected_images.append(row)
+        owned = [item for item in labels if item["raw_image_id"] == image["raw_image_id"]]
+        confirmed = [item for item in owned if item.get("role_status") == "CONFIRMED"]
+        crops = [
+            item for item in owned
+            if item.get("role_status") in {"CONFIRMED", "UNCONFIRMED_RETRY"} and item.get("crop_status") == "READY" and _roi_size(item)
+        ]
+        if not crops:
+            projected_images.append(_image_row(image, qual, confirmed, resolved, task, image.get("width"), image.get("height"), _sheet_label_type(confirmed)))
+            continue
+        for label in crops:
+            width, height = _roi_size(label)
+            projected_images.append(_image_row(image, qual, [label], resolved, task, width, height, label.get("role"), label.get("label_id")))
     timing_mode = "run_all_wall_clock" if run_mode == "all" else "manual_stage_sum"
     return {
         "task_id": task["task_id"],
@@ -399,6 +389,44 @@ def live_response(task: dict, repo) -> dict:
         "process_info": None,
         "raw_image_id": images[0]["raw_image_id"] if len(images) == 1 else None,
     }
+
+
+def _roi_size(label: dict) -> tuple[int, int] | None:
+    size = label.get("roi_size_px")
+    if not isinstance(size, (list, tuple)) or len(size) < 2:
+        return None
+    width, height = size[0], size[1]
+    if not isinstance(width, int) or not isinstance(height, int) or width < 1 or height < 1:
+        return None
+    return width, height
+
+
+def _sheet_label_type(labels: list[dict]) -> str | None:
+    roles = {item.get("role") for item in labels}
+    if "supplier" in roles and roles & {"stk", "ppr"}:
+        return "mixed"
+    if "supplier" in roles:
+        return "supplier"
+    if roles & {"stk", "ppr"}:
+        return "tpx"
+    return None
+
+
+def _image_row(image, quality, labels, resolved, task, width, height, label_type, label_id=None) -> dict:
+    processing, text = _image_status(image, quality, labels, resolved, task)
+    row = {
+        "image_index": image["image_index"],
+        "raw_image_id": image["raw_image_id"],
+    }
+    if label_id:
+        row["label_id"] = label_id
+    row["label-type"] = label_type
+    row["processing_status"] = processing
+    row["width"] = width
+    row["height"] = height
+    if text:
+        row["warnings"] = text
+    return row
 
 
 def _image_status(image, quality, labels, resolved, task) -> tuple[str, str]:

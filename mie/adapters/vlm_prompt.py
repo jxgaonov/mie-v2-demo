@@ -23,7 +23,8 @@ CURRENT_INSTRUCTION = (
     "value_raw 只填写值本身，保留印刷原文中的单位。"
     "evidence_quote 引用图上包含该值的连续原文，能看到字段前缀时一并引用。"
     "相邻块或紧邻换行只在语义上属于同一字段时合并引文。"
-    "polygon_roi 用裁剪图像素坐标围住引文所在区域，按左上、右上、右下、左下返回四个点，原点在裁剪图左上角。"
+    "能对应到 ocr_blocks 时，block_ids 填写该值所在块的编号，可同时带上同行前缀块。"
+    "polygon_roi 仍用裁剪图像素坐标围住引文所在区域，按左上、右上、右下、左下返回四个点，原点在裁剪图左上角。"
     "role_basis 填 ANCHOR_SAME_LINE、ANCHOR_NEXT_LINE 或 LAYOUT_CONTEXT 中的一项，"
     "分别表示同行前缀、相邻行前缀或明确的版面证据。\n\n"
     "只返回与 response_schema 一致的 JSON 对象。无法确认任何字段时返回 {\"fields\":[]}。"
@@ -91,6 +92,7 @@ def build_vlm_prompt(spec: dict) -> dict:
                 "key": example_key,
                 "value_raw": "示例值",
                 "evidence_quote": "字段前缀：示例值",
+                "block_ids": ["B1"],
                 "polygon_roi": _example_quad(spec.get("image_width"), spec.get("image_height")),
                 "role_basis": "ANCHOR_SAME_LINE",
             }]

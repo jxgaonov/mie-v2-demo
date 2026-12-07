@@ -784,9 +784,21 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
                     obs["outcome"] = "VLM_NO_VISIBLE_CLUE"
                     obs["dispatch_state"] = "SKIPPED"
             continue
+        remaining_ms = max(0, int((deadline - time.perf_counter()) * 1000))
+        reserve_ms = getattr(settings, "commit_reserve_ms", 70)
+        if remaining_ms < reserve_ms + 50:
+            warnings.append(warning("VLM_BUDGET_EXHAUSTED", "剩余时间不够发起字段补读", raw_image_id=raw_image_id, label_id=label["label_id"]))
+            for obs in observations:
+                if obs["label_id"] == label["label_id"] and obs.get("selected"):
+                    obs["outcome"] = "VLM_BUDGET_EXHAUSTED"
+                    obs["dispatch_state"] = "SKIPPED"
+            continue
+        call_box: dict[str, Any] = {}
+        hard_ms = getattr(settings, "vlm_hard_limit_ms", 2000)
 
-        def runner(label=label, missing=missing):
+        def runner(label=label, missing=missing, call_box=call_box, remaining_ms=remaining_ms):
             doc = documents_ocr.get(label["label_id"]) or {}
+            encode_started = time.perf_counter()
             roi = load_bgr(repo.asset_path(label["roi_ref"], ".png")) if label.get("roi_ref") else None
             image_b64 = ""
             width = height = 0
@@ -795,6 +807,7 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
                 ok, encoded = cv2.imencode(".jpg", roi, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
                 if ok:
                     image_b64 = base64.b64encode(encoded.tobytes()).decode("ascii")
+            call_box["encode_ms"] = int((time.perf_counter() - encode_started) * 1000)
             return engines.vlm.complete({
                 "sha256": label["sha256"],
                 "requested_fields": missing,
@@ -822,7 +835,9 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
                 "roi_to_raw": label.get("roi_to_raw"),
                 "visible_regions": label.get("visible_regions"),
                 "occluded_regions": label.get("occluded_regions"),
-                "max_inference_ms": min(settings.vlm_hard_limit_ms, budget_ms),
+                "max_inference_ms": min(hard_ms, remaining_ms),
+                "call_budget_ms": call_box.get("budget_ms"),
+                "cancel": call_box.get("cancel"),
             })
 
         receipt = engines.vlm_sched.submit(
@@ -835,8 +850,10 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
                 "stage_revision": _revision(repo, task["task_id"], "FIELD_VLM"),
                 "label_id": label["label_id"],
                 "priority": 1,
-                "remaining_ms": budget_ms,
-                "max_inference_ms": min(settings.vlm_hard_limit_ms, budget_ms),
+                "remaining_ms": remaining_ms,
+                "deadline_perf": deadline,
+                "max_inference_ms": min(hard_ms, remaining_ms),
+                "call_box": call_box,
             },
             runner,
         )
@@ -847,13 +864,23 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
         current["prompt_version"] = prompt_version or LEGACY_VERSION
         current["queue_ms"] = receipt.get("queue_ms")
         current["inference_ms"] = receipt.get("inference_ms")
+        current["total_wait_ms"] = receipt.get("total_wait_ms")
+        current["encode_ms"] = call_box.get("encode_ms")
         current["dispatch_state"] = receipt.get("state")
         current["dispatch_reason"] = receipt.get("reason")
-        current["rejections"] = [
-            {"key": (note.get("pending") or note.get("clue") or {}).get("key"), "code": note.get("code")}
-            for note in notes or []
-            if note.get("code") not in {None, "VLM_UNVERIFIED_CLUE", "VLM_ROLE_UNCONFIRMED"}
-        ]
+        current["attempts"] = receipt.get("attempts")
+        current["rejections"] = []
+        current["field_diagnostics"] = []
+        for note in notes or []:
+            detail = dict(note.get("detail") or {})
+            key = detail.get("key") or (note.get("pending") or note.get("clue") or {}).get("key")
+            code = note.get("code")
+            if code and code != "VLM_UNVERIFIED_CLUE":
+                current["rejections"].append({"key": key, "code": code})
+            if detail:
+                current["field_diagnostics"].append(detail)
+            elif key and code:
+                current["field_diagnostics"].append({"key": key, "code": code, "enter_verify": False})
         returned_keys = []
         adopted_keys = []
         clues = []
@@ -874,6 +901,8 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
                 clues.append(clue)
                 if clue.get("key"):
                     returned_keys.append(clue["key"])
+            elif (note.get("detail") or {}).get("key"):
+                returned_keys.append(note["detail"]["key"])
         parseq = getattr(engines, "parseq", None)
         if parseq is not None and getattr(parseq, "backend", "") != "parseq-http":
             parseq = None
@@ -897,12 +926,23 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
         for clue in still_pending:
             observations.append(_pending_observation(label, clue, "UNVERIFIED"))
         if not receipt.get("reason"):
+            role_codes = [
+                note.get("code")
+                for note in notes or []
+                if note.get("code") in {
+                    "VLM_ROLE_UNCONFIRMED",
+                    "VLM_PREFIX_UNRECOGNIZED",
+                    "VLM_LINE_BIND_FAILED",
+                    "VLM_ROLE_MISMATCH",
+                    "VLM_BLOCK_ID_INVALID",
+                }
+            ]
             if adopted_keys or fields:
                 current["outcome"] = "ACCEPTED"
-            elif clues:
+            elif clues and not role_codes:
                 current["outcome"] = "VLM_UNVERIFIED"
-            elif any((note or {}).get("code") == "VLM_ROLE_UNCONFIRMED" for note in notes or []):
-                current["outcome"] = "VLM_ROLE_UNCONFIRMED"
+            elif role_codes:
+                current["outcome"] = role_codes[0] if len(set(role_codes)) == 1 else "VLM_ROLE_UNCONFIRMED"
             else:
                 current["outcome"] = "VLM_EMPTY"
         for field in fields or []:
@@ -926,8 +966,12 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
                 "evidence_ids": [f"E-{repo.next_counter(task['task_id'], 'evidence'):04d}"],
                 "field_candidate_id": f"FC-{repo.next_counter(task['task_id'], 'field')}",
                 "block_ids": field.get("block_ids") or ([field["block_id"]] if field.get("block_id") else []),
+                "prefix_block_ids": field.get("prefix_block_ids") or [],
+                "value_block_ids": field.get("value_block_ids") or [],
+                "enter_verify": True,
             })
         current["returned_fields"] = list(dict.fromkeys(returned_keys))
+        current["eligible_fields"] = list(dict.fromkeys(adopted_keys))
         current["adopted_fields"] = list(dict.fromkeys(adopted_keys))
     selected = [obs for obs in observations if obs.get("selected")]
     outcomes = [obs.get("outcome") for obs in selected]
@@ -1001,10 +1045,11 @@ def stage_verify(task, repo, engines, settings, budget_ms: int) -> dict:
     labels = _labels(repo, task["task_id"])
     extracted = {item["label_id"]: item for item in _payload(repo, task["task_id"], "EXTRACT").get("labels") or []}
     parseq_reads = _payload(repo, task["task_id"], "PARSEQ").get("reads") or []
-    vlm_obs = [
-        item for item in _payload(repo, task["task_id"], "FIELD_VLM").get("observations") or []
-        if item.get("value") and not item.get("provisional")
-    ]
+    vlm_all = _payload(repo, task["task_id"], "FIELD_VLM").get("observations") or []
+    vlm_obs = [item for item in vlm_all if item.get("value") and not item.get("provisional")]
+    vlm_plans = {item.get("label_id"): item for item in vlm_all if item.get("trigger")}
+    documents_ocr = {item["label_id"]: item for item in _payload(repo, task["task_id"], "OCR").get("documents") or []}
+    ocr_fallback_on = ((task.get("profile_snapshot") or {}).get("server") or {}).get("ocr_strong_fallback") is True
     required = task["profile_snapshot"]["business"].get("required_supplier_fields") or ["material_name", "batch_no"]
     resolved_by_label = {}
     evidence = []
@@ -1014,6 +1059,17 @@ def stage_verify(task, repo, engines, settings, budget_ms: int) -> dict:
         candidates = list((extracted.get(label["label_id"]) or {}).get("candidates") or [])
         candidates.extend([item for item in parseq_reads if item.get("label_id") == label["label_id"]])
         candidates.extend([item for item in vlm_obs if item.get("label_id") == label["label_id"]])
+        if ocr_fallback_on:
+            candidates.extend(
+                _strong_ocr_fallback(
+                    task,
+                    repo,
+                    label,
+                    vlm_plans.get(label["label_id"]),
+                    (documents_ocr.get(label["label_id"]) or {}).get("blocks") or [],
+                    candidates,
+                )
+            )
         resolved = resolve_fields(candidates, required_keys=list(dict.fromkeys([*FIELD_KEYS, *required])), occluded_polygons=_region_outers(label.get("occluded_regions")))
         for field in resolved:
             for cand in field.get("candidates") or []:
@@ -1251,13 +1307,13 @@ def reread_vlm_clues(roi, roi_to_raw, clues: list[dict], ocr, sha: str, *, deadl
     """同一安全区域的多条线索合并成一次局部 OCR。预算不够或角色仍无法确认时保持待核。"""
     if not clues:
         return [], [], None
-    if roi is None or not getattr(roi, "size", 0) or ocr is None or time.perf_counter() + 0.4 > deadline:
+    if roi is None or not getattr(roi, "size", 0) or ocr is None or time.perf_counter() >= deadline:
         return [], list(clues), None
     promoted = []
     pending = []
     started = time.perf_counter()
     for group in _cluster_clues(clues):
-        if time.perf_counter() + 0.4 > deadline:
+        if time.perf_counter() >= deadline:
             pending.extend(group)
             continue
         crop = _clue_crop(roi, [item.get("polygon_roi") for item in group])
@@ -1265,6 +1321,12 @@ def reread_vlm_clues(roi, roi_to_raw, clues: list[dict], ocr, sha: str, *, deadl
             pending.extend(group)
             continue
         blocks, _notes = ocr.read(crop, f"{sha}:vlm-clue", None)
+        if time.perf_counter() > deadline:
+            for clue in group:
+                expired = dict(clue)
+                expired["reread_expired"] = True
+                pending.append(expired)
+            continue
         text = "\n".join(block.get("text") or "" for block in blocks)
         if parseq is not None and any(item.get("key") == "batch_no" for item in group) and time.perf_counter() < deadline:
             text = _parseq_text(parseq, crop, text)
@@ -1556,7 +1618,7 @@ def _evidence_from_candidate(task_id: str, label: dict, cand: dict, status: str)
     if acceptance not in {"ACCEPTED", "REJECTED", "CONFLICT"}:
         acceptance = "ACCEPTED" if status == "RECOGNIZED" else "CONFLICT" if status == "CONFLICT" else "REJECTED"
     reason = None if acceptance == "ACCEPTED" else cand.get("reason") or cand.get("role_basis")
-    return {
+    item = {
         "evidence_id": (cand.get("evidence_ids") or [None])[0],
         "task_id": task_id,
         "raw_image_id": label["raw_image_id"],
@@ -1571,6 +1633,98 @@ def _evidence_from_candidate(task_id: str, label: dict, cand: dict, status: str)
         "acceptance": acceptance,
         "reason": reason,
     }
+    if cand.get("ocr_strong"):
+        item["ocr_strong"] = True
+        item["fallback_trigger"] = cand.get("fallback_trigger")
+    return item
+
+
+_VLM_DEGRADE = {
+    "VLM_TIMEOUT",
+    "VLM_QUEUE_TIMEOUT",
+    "VLM_DISABLED",
+    "VLM_QUEUE_FULL",
+    "VLM_BUDGET_EXHAUSTED",
+    "VLM_IMAGE_QUOTA",
+    "VLM_IMAGE_QUOTA_USED",
+    "VLM_EMPTY",
+    "VLM_INVALID_OUTPUT",
+    "VLM_CONNECT_FAILED",
+    "VLM_HTTP_ERROR",
+    "VLM_MODEL_MISSING",
+    "VLM_TRUNCATED",
+    "VLM_CALL_FAILED",
+    "VLM_ROLE_UNCONFIRMED",
+    "VLM_PREFIX_UNRECOGNIZED",
+    "VLM_LINE_BIND_FAILED",
+    "VLM_ROLE_MISMATCH",
+    "VLM_BLOCK_ID_INVALID",
+    "VLM_NO_VISIBLE_CLUE",
+    "VLM_UNVERIFIED",
+}
+
+
+def _strong_ocr_fallback(task, repo, label: dict, plan: dict | None, blocks: list[dict], existing: list[dict]) -> list[dict]:
+    """VLM 降级或只返回一部分时，用同一标签上角色和置信都够的 OCR 锚词补缺。"""
+    from mie.recognition import extract_fields
+
+    if not plan:
+        return []
+    requested = [key for key in (plan.get("requested_fields") or plan.get("missing") or []) if key in FIELD_KEYS]
+    if not requested:
+        return []
+    outcome = plan.get("outcome")
+    if outcome == "VLM_NOT_NEEDED":
+        return []
+    resolved = resolve_fields(
+        existing,
+        required_keys=list(FIELD_KEYS),
+        occluded_polygons=_region_outers(label.get("occluded_regions")),
+    )
+    held = {item["key"] for item in resolved if item.get("status") in {"RECOGNIZED", "CONFLICT"}}
+    if outcome in _VLM_DEGRADE or plan.get("dispatch_state") == "SKIPPED":
+        wanted = requested
+    elif outcome == "ACCEPTED":
+        filled = set(plan.get("eligible_fields") or plan.get("adopted_fields") or [])
+        wanted = [key for key in requested if key not in filled]
+    else:
+        wanted = [key for key in requested if key not in held]
+    wanted = [key for key in wanted if key not in held]
+    if not wanted:
+        return []
+    kept = _kept_blocks(blocks, label)
+    polygon = label.get("polygon_raw") or []
+    if polygon:
+        xs = [point[0] for point in polygon]
+        ys = [point[1] for point in polygon]
+        bounds = (min(xs), min(ys), max(xs), max(ys))
+    else:
+        bounds = (0, 0, 1, 1)
+    by_id = {block.get("block_id"): block for block in kept if block.get("block_id")}
+    grouped: dict[str, list[dict]] = {}
+    for cand in extract_fields(kept, engine="PaddleOCR", label_bounds=bounds):
+        if cand.get("key") not in wanted or cand.get("role_basis") not in {"ANCHOR_SAME_LINE", "ANCHOR_NEXT_LINE"}:
+            continue
+        if not cand.get("value"):
+            continue
+        scores = [float((by_id.get(block_id) or {}).get("confidence") or 0) for block_id in cand.get("block_ids") or []]
+        if not scores or min(scores) < 0.75:
+            continue
+        grouped.setdefault(cand["key"], []).append(cand)
+    found = []
+    for key, items in grouped.items():
+        values = {item.get("value") for item in items}
+        if len(values) != 1:
+            continue
+        item = dict(items[0])
+        item["ocr_score"] = min(float((by_id.get(block_id) or {}).get("confidence") or 0) for block_id in item.get("block_ids") or [])
+        item["engine"] = "PaddleOCR"
+        item["ocr_strong"] = True
+        item["fallback_trigger"] = outcome
+        item["evidence_ids"] = [f"E-{repo.next_counter(task['task_id'], 'evidence'):04d}"]
+        item["field_candidate_id"] = f"FC-{repo.next_counter(task['task_id'], 'field')}"
+        found.append(item)
+    return found
 
 
 def _public_dispatch(item: dict) -> dict:

@@ -132,6 +132,67 @@ def fit_heads(pairs_a: list[tuple[np.ndarray, int]], pairs_c: list[tuple[np.ndar
     return fitted
 
 
+def export_onnx(path: Path, weights: dict, *, opset: int = 17) -> None:
+    """把双头网络导成 ONNX：输入 label_image/ocr_map，输出两个 logit。
+
+    结构必须与 forward 完全同构：3×3 步长 2 卷积（padding 1）+ 4×4 均值池化，
+    否则 NPZ 与 ONNX 的分数会对不上。
+    """
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
+    inits: list = []
+    nodes: list = []
+
+    def init(name: str, array: np.ndarray) -> str:
+        inits.append(numpy_helper.from_array(np.ascontiguousarray(array, np.float32), name))
+        return name
+
+    def conv(node_in: str, node_out: str, weight: str, bias: str) -> None:
+        nodes.append(helper.make_node("Conv", [node_in, weight, bias], [node_out], kernel_shape=[3, 3], strides=[2, 2], pads=[1, 1, 1, 1]))
+
+    flat = {}
+    for source, prefix, input_name in (("image", "img", "label_image"), ("ocr", "ocr", "ocr_map")):
+        pack = weights[source]
+        w1, b1 = init(f"{prefix}_w1", pack["w1"]), init(f"{prefix}_b1", pack["b1"])
+        w2, b2 = init(f"{prefix}_w2", pack["w2"]), init(f"{prefix}_b2", pack["b2"])
+        w3, b3 = init(f"{prefix}_w3", pack["w3"]), init(f"{prefix}_b3", pack["b3"])
+        conv(input_name, f"{prefix}_c1", w1, b1)
+        nodes.append(helper.make_node("Relu", [f"{prefix}_c1"], [f"{prefix}_r1"]))
+        conv(f"{prefix}_r1", f"{prefix}_c2", w2, b2)
+        nodes.append(helper.make_node("Relu", [f"{prefix}_c2"], [f"{prefix}_r2"]))
+        conv(f"{prefix}_r2", f"{prefix}_c3", w3, b3)
+        nodes.append(helper.make_node("Relu", [f"{prefix}_c3"], [f"{prefix}_r3"]))
+        nodes.append(helper.make_node("AveragePool", [f"{prefix}_r3"], [f"{prefix}_p"], kernel_shape=[4, 4], strides=[4, 4]))
+        nodes.append(helper.make_node("Flatten", [f"{prefix}_p"], [f"{prefix}_flat"], axis=1))
+        flat[source] = f"{prefix}_flat"
+
+    nodes.append(helper.make_node("MatMul", [flat["image"], init("head_a", weights["head_a"])], ["a_mul"]))
+    nodes.append(helper.make_node("Add", ["a_mul", init("bias_a", weights["bias_a"])], ["layout_supported_logit"]))
+    nodes.append(helper.make_node("Concat", [flat["image"], flat["ocr"]], ["fused"], axis=1))
+    nodes.append(helper.make_node("MatMul", ["fused", init("head_c", weights["head_c"])], ["c_mul"]))
+    nodes.append(helper.make_node("Add", ["c_mul", init("bias_c", weights["bias_c"])], ["structure_complete_logit"]))
+
+    shape = [1, 1, INPUT_H, INPUT_W]
+    graph = helper.make_graph(
+        nodes,
+        "mie_layout",
+        [
+            helper.make_tensor_value_info("label_image", TensorProto.FLOAT, shape),
+            helper.make_tensor_value_info("ocr_map", TensorProto.FLOAT, shape),
+        ],
+        [
+            helper.make_tensor_value_info("layout_supported_logit", TensorProto.FLOAT, [1, 1]),
+            helper.make_tensor_value_info("structure_complete_logit", TensorProto.FLOAT, [1, 1]),
+        ],
+        initializer=inits,
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)], producer_name="mie-layout")
+    model.ir_version = min(model.ir_version, 10)
+    onnx.checker.check_model(model)
+    Path(path).write_bytes(model.SerializeToString())
+
+
 def sigmoid(value: np.ndarray | float) -> np.ndarray:
     clipped = np.clip(np.asarray(value, np.float32), -20, 20)
     return 1.0 / (1.0 + np.exp(-clipped))

@@ -614,32 +614,98 @@ class Repository:
         return self.db.read(op)
 
     def vlm_insert(self, row: dict) -> None:
-        self.db.write(
-            lambda conn: conn.execute(
+        self.db.write(lambda conn: _vlm_insert(conn, row))
+
+    def vlm_reserve(self, row: dict, max_pending: int) -> dict:
+        """同一事务里占住队列名额和原图配额，避免先查后写。"""
+
+        def op(conn):
+            existing = conn.execute(
                 """
-                INSERT INTO vlm_dispatches (
-                  request_id, task_id, raw_image_id, run_attempt, purpose, stage_id, stage_revision,
-                  state, priority, enqueue_seq, quota_reserved, queued_at, deadline_at, reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                SELECT * FROM vlm_dispatches
+                WHERE task_id=? AND raw_image_id=? AND run_attempt=? AND quota_reserved=1
+                ORDER BY enqueue_seq DESC LIMIT 1
+                """,
+                (row["task_id"], row["raw_image_id"], row["run_attempt"]),
+            ).fetchone()
+            if existing:
+                return {"status": "exists", "row": dict(existing)}
+            pending = conn.execute(
+                "SELECT COUNT(*) AS n FROM vlm_dispatches WHERE state IN ('QUEUED','RUNNING')"
+            ).fetchone()
+            if int(pending["n"]) >= max_pending:
+                return {"status": "full", "row": None}
+            _vlm_insert(conn, row)
+            return {"status": "reserved", "row": None}
+
+        try:
+            return self.db.write(op)
+        except Exception as exc:
+            if "unique" not in str(exc).lower():
+                raise
+            active = self.vlm_active(row["task_id"], row["raw_image_id"], row["run_attempt"])
+            return {"status": "exists", "row": active}
+
+    def vlm_settle(self, request_id: str, **fields) -> bool:
+        """只在排队或运行中落账。超时之后的迟到结果写不进去。"""
+        if not fields:
+            return False
+        keys = []
+        values = []
+        for key, value in fields.items():
+            keys.append(f"{key}=?")
+            values.append(value)
+        values.append(request_id)
+        sql = (
+            f"UPDATE vlm_dispatches SET {', '.join(keys)} "
+            "WHERE request_id=? AND state IN ('QUEUED','RUNNING')"
+        )
+
+        def op(conn):
+            cursor = conn.execute(sql, values)
+            return cursor.rowcount == 1
+
+        return self.db.write(op)
+
+    def vlm_mark_timeout(self, request_id: str, **fields) -> dict | None:
+        """未发出的排队超时释放配额；已经发出的调用保留配额。不覆盖已完成记录。"""
+
+        def op(conn):
+            row = conn.execute("SELECT * FROM vlm_dispatches WHERE request_id=?", (request_id,)).fetchone()
+            if row is None:
+                return None
+            current = dict(row)
+            if current["state"] not in {"QUEUED", "RUNNING"}:
+                return current
+            sent = int(current.get("model_started") or 0) == 1
+            reason = fields.get("reason")
+            if sent and reason in {None, "VLM_QUEUE_TIMEOUT", "VLM_BUDGET_EXHAUSTED"}:
+                reason = "VLM_TIMEOUT"
+            if not reason:
+                reason = "VLM_TIMEOUT" if sent else "VLM_QUEUE_TIMEOUT"
+            state = fields.get("state") or ("TIMED_OUT" if sent or reason != "VLM_BUDGET_EXHAUSTED" else "SKIPPED")
+            conn.execute(
+                """
+                UPDATE vlm_dispatches
+                SET state=?, reason=?, quota_reserved=?, finished_at=?,
+                    queue_ms=?, inference_ms=?, total_wait_ms=?
+                WHERE request_id=? AND state IN ('QUEUED','RUNNING')
                 """,
                 (
-                    row["request_id"],
-                    row["task_id"],
-                    row["raw_image_id"],
-                    row["run_attempt"],
-                    row["purpose"],
-                    row["stage_id"],
-                    row["stage_revision"],
-                    row["state"],
-                    row["priority"],
-                    row["enqueue_seq"],
-                    row["quota_reserved"],
-                    row["queued_at"],
-                    row.get("deadline_at"),
-                    row.get("reason"),
+                    state,
+                    reason,
+                    1 if sent else 0,
+                    fields.get("finished_at"),
+                    fields.get("queue_ms"),
+                    fields.get("inference_ms"),
+                    fields.get("total_wait_ms"),
+                    request_id,
                 ),
             )
-        )
+            updated = conn.execute("SELECT * FROM vlm_dispatches WHERE request_id=?", (request_id,)).fetchone()
+            return dict(updated) if updated else None
+
+        return self.db.write(op)
 
     def vlm_update(self, request_id: str, **fields) -> None:
         keys = []
@@ -657,6 +723,33 @@ class Repository:
             return {"ocr": [dict(r) for r in ocr], "vlm": [dict(r) for r in vlm]}
 
         return self.db.read(op)
+
+
+def _vlm_insert(conn, row: dict) -> None:
+    conn.execute(
+        """
+        INSERT INTO vlm_dispatches (
+          request_id, task_id, raw_image_id, run_attempt, purpose, stage_id, stage_revision,
+          state, priority, enqueue_seq, quota_reserved, queued_at, deadline_at, reason
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            row["request_id"],
+            row["task_id"],
+            row["raw_image_id"],
+            row["run_attempt"],
+            row["purpose"],
+            row["stage_id"],
+            row["stage_revision"],
+            row["state"],
+            row["priority"],
+            row["enqueue_seq"],
+            row["quota_reserved"],
+            row["queued_at"],
+            row.get("deadline_at"),
+            row.get("reason"),
+        ),
+    )
 
 
 def _insert_stage(conn, row: dict) -> None:

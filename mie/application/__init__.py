@@ -75,6 +75,7 @@ def frozen_profile(business_type: str, settings) -> dict:
             "detect_score": settings.detect_score,
             "work_long_side": settings.work_long_side,
             "prompt_version": settings.prompt_version,
+            "ocr_strong_fallback": bool(getattr(settings, "ocr_strong_fallback", True)),
             "ocr_device": settings.ocr_device,
             "ocr_base_url": settings.ocr_base_url,
             "ocr_signature": settings.ocr_signature,

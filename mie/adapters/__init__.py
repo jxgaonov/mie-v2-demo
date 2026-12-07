@@ -439,12 +439,17 @@ class GpuScheduler:
             ticket = {"priority": priority, "seq": self._seq, "event": event, "granted": False, "done": False, "released": False}
             self._waiters.append(ticket)
             self._grant()
-        ok = event.wait(timeout)
+        ok = event.wait(max(0.0, timeout))
         with self._cv:
-            if not ok or not ticket["granted"]:
+            granted = bool(ticket["granted"])
+            if not ok or not granted:
+                if granted and not ticket.get("released"):
+                    ticket["released"] = True
+                    self._running = max(0, self._running - 1)
                 ticket["done"] = True
                 self._waiters = [item for item in self._waiters if not item["done"]]
                 self._grant()
+                self._cv.notify_all()
                 return None
         return ticket
 
@@ -574,6 +579,16 @@ class OcrScheduler:
         }
 
 
+class VlmCallError(Exception):
+    """字段补读在发出请求之后失败。调度按 code 区分超时和故障。"""
+
+    def __init__(self, code: str, message: str, *, http_status: int | None = None, phase: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.http_status = http_status
+        self.phase = phase
+
+
 class VlmScheduler:
     def __init__(self, repo, gpu: GpuScheduler, settings) -> None:
         self.repo = repo
@@ -581,88 +596,181 @@ class VlmScheduler:
         self.settings = settings
 
     def submit(self, spec: dict, runner: Callable[[], Any]) -> dict:
-        active = self.repo.vlm_active(spec["task_id"], spec["raw_image_id"], spec.get("run_attempt") or 0)
-        if active and active.get("model_started"):
-            if active["purpose"] == spec["purpose"] and active["stage_revision"] == spec["stage_revision"] and active["state"] in {"QUEUED", "RUNNING"}:
-                return _vlm_receipt(active, replayed=True)
-            return _vlm_skip(spec, "VLM_IMAGE_QUOTA_USED", request_id=active["request_id"])
-        if self.repo.vlm_pending_count() >= self.settings.vlm_queue_max_pending:
-            return _vlm_skip(spec, "VLM_QUEUE_FULL")
-        remaining = spec.get("remaining_ms", 10_000)
-        if remaining < 400 + self.settings.commit_reserve_ms:
-            return _vlm_skip(spec, "VLM_BUDGET_EXHAUSTED")
+        reserve_s = getattr(self.settings, "commit_reserve_ms", 70) / 1000
+        hard_s = getattr(self.settings, "vlm_hard_limit_ms", 2000) / 1000
+        now = _now()
+        deadline = spec.get("deadline_perf")
+        if not isinstance(deadline, (int, float)):
+            deadline = now + max(0, int(spec.get("remaining_ms", 10_000))) / 1000
+        if deadline - now <= reserve_s + 0.05:
+            return _vlm_skip(spec, "VLM_BUDGET_EXHAUSTED", attempts=0)
         request_id = new_id()
-        self.repo.vlm_insert({
-            "request_id": request_id,
-            "task_id": spec["task_id"],
-            "raw_image_id": spec["raw_image_id"],
-            "run_attempt": spec.get("run_attempt") or 0,
-            "purpose": spec["purpose"],
-            "stage_id": spec["stage_id"],
-            "stage_revision": spec["stage_revision"],
-            "state": "QUEUED",
-            "priority": spec.get("priority", 1),
-            "enqueue_seq": self.repo.db.next_seq(),
-            "quota_reserved": 1,
-            "queued_at": utc_now(),
-            "deadline_at": spec.get("deadline_at"),
-            "reason": None,
-        })
+        reserved = self.repo.vlm_reserve(
+            {
+                "request_id": request_id,
+                "task_id": spec["task_id"],
+                "raw_image_id": spec["raw_image_id"],
+                "run_attempt": spec.get("run_attempt") or 0,
+                "purpose": spec["purpose"],
+                "stage_id": spec["stage_id"],
+                "stage_revision": spec["stage_revision"],
+                "state": "QUEUED",
+                "priority": spec.get("priority", 1),
+                "enqueue_seq": self.repo.db.next_seq(),
+                "quota_reserved": 1,
+                "queued_at": utc_now(),
+                "deadline_at": spec.get("deadline_at"),
+                "reason": None,
+            },
+            int(getattr(self.settings, "vlm_queue_max_pending", 4) or 4),
+        )
+        if reserved["status"] == "full":
+            return _vlm_skip(spec, "VLM_QUEUE_FULL", attempts=0)
+        if reserved["status"] == "exists":
+            active = reserved.get("row") or {}
+            if (
+                active.get("purpose") == spec["purpose"]
+                and active.get("stage_revision") == spec["stage_revision"]
+                and active.get("state") in {"QUEUED", "RUNNING"}
+            ):
+                return _vlm_receipt(active, replayed=True)
+            return _vlm_skip(spec, "VLM_IMAGE_QUOTA_USED", request_id=active.get("request_id"), attempts=0)
         started = _now()
-        self.repo.vlm_update(request_id, state="RUNNING", model_started=1, model_started_at=utc_now())
-        limit_s = min(self.settings.vlm_hard_limit_ms, int(spec.get("max_inference_ms") or self.settings.vlm_hard_limit_ms)) / 1000
         box: dict[str, Any] = {}
         done = threading.Event()
+        cancel = threading.Event()
+        call_box = spec.get("call_box") if isinstance(spec.get("call_box"), dict) else None
 
         def _run() -> None:
-            ticket = self.gpu.acquire(2, limit_s)
+            wait_s = max(0.0, deadline - _now() - reserve_s)
+            ticket = self.gpu.acquire(2, wait_s)
             box["queue_done"] = _now()
             if ticket is None:
-                box["error"] = "slot"
+                box["error"] = "queue"
                 done.set()
                 return
             try:
-                box["value"] = runner()
-            except Exception as exc:
-                box["exc"] = exc
+                call_budget = min(hard_s, deadline - _now() - reserve_s)
+                if call_budget < 0.05:
+                    box["error"] = "budget"
+                    return
+                if not self.repo.vlm_settle(
+                    request_id,
+                    state="RUNNING",
+                    model_started=1,
+                    model_started_at=utc_now(),
+                ):
+                    box["error"] = "closed"
+                    return
+                box["started_call"] = True
+                if call_box is not None:
+                    call_box["budget_ms"] = int(call_budget * 1000)
+                    call_box["cancel"] = cancel
+                try:
+                    box["value"] = runner()
+                except VlmCallError as exc:
+                    box["call_error"] = exc
+                except Exception as exc:
+                    box["call_error"] = VlmCallError("VLM_CALL_FAILED", str(exc), phase="call")
             finally:
                 self.gpu.release(ticket)
-                done.set()
+                try:
+                    self._settle_worker(request_id, box, started)
+                finally:
+                    done.set()
 
         threading.Thread(target=_run, daemon=True).start()
-        finished = done.wait(limit_s)
+        finished = done.wait(max(0.0, deadline - _now()))
+        total_wait_ms = _ms(started)
         queue_ms = _ms(started, box.get("queue_done", _now()))
-        if not finished or box.get("error") == "slot":
-            reason = "VLM_TIMEOUT" if box.get("queue_done") else "VLM_BUDGET_EXHAUSTED"
-            if box.get("error") == "slot":
-                reason = "VLM_BUDGET_EXHAUSTED"
-            self.repo.vlm_update(request_id, state="TIMED_OUT", reason=reason, finished_at=utc_now(), queue_ms=queue_ms)
-            return _vlm_skip(spec, reason, request_id=request_id, queue_ms=queue_ms)
-        if "exc" in box:
-            self.repo.vlm_update(request_id, state="FAILED", reason="VLM_INVALID_OUTPUT", finished_at=utc_now(), queue_ms=queue_ms)
-            return _vlm_skip(spec, "VLM_INVALID_OUTPUT", request_id=request_id, message=str(box["exc"]))
+        if not finished or box.get("error") in {"queue", "budget", "closed"}:
+            cancel.set()
+            if not finished:
+                self.repo.vlm_mark_timeout(
+                    request_id,
+                    finished_at=utc_now(),
+                    queue_ms=queue_ms,
+                    total_wait_ms=total_wait_ms,
+                )
+                reason = "VLM_TIMEOUT" if box.get("started_call") else "VLM_QUEUE_TIMEOUT"
+            else:
+                reason = "VLM_BUDGET_EXHAUSTED" if box.get("error") == "budget" else "VLM_QUEUE_TIMEOUT"
+                self.repo.vlm_mark_timeout(
+                    request_id,
+                    state="SKIPPED" if reason == "VLM_BUDGET_EXHAUSTED" else "TIMED_OUT",
+                    reason=reason,
+                    finished_at=utc_now(),
+                    queue_ms=queue_ms,
+                    total_wait_ms=total_wait_ms,
+                )
+            return _vlm_result(
+                spec,
+                request_id,
+                "TIMED_OUT" if reason != "VLM_BUDGET_EXHAUSTED" else "SKIPPED",
+                reason,
+                queue_ms=queue_ms,
+                total_wait_ms=total_wait_ms,
+                attempts=0 if not box.get("started_call") else 1,
+            )
+        error = box.get("call_error")
+        if isinstance(error, VlmCallError):
+            state = "TIMED_OUT" if error.code == "VLM_TIMEOUT" else "FAILED"
+            return _vlm_result(
+                spec,
+                request_id,
+                state,
+                error.code,
+                queue_ms=queue_ms,
+                inference_ms=_ms(box.get("queue_done", started)),
+                total_wait_ms=total_wait_ms,
+                message=str(error),
+                http_status=error.http_status,
+                phase=error.phase,
+                attempts=1,
+            )
         inference_ms = _ms(box.get("queue_done", started))
-        self.repo.vlm_update(
+        return _vlm_result(
+            spec,
+            request_id,
+            "DONE",
+            None,
+            queue_ms=queue_ms,
+            inference_ms=inference_ms,
+            total_wait_ms=queue_ms + inference_ms,
+            value=box.get("value"),
+            attempts=1,
+        )
+
+    def _settle_worker(self, request_id: str, box: dict, started: float) -> None:
+        if box.get("error") or box.get("settled"):
+            return
+        error = box.get("call_error")
+        queue_ms = _ms(started, box.get("queue_done", started))
+        inference_ms = _ms(box.get("queue_done", started))
+        if isinstance(error, VlmCallError):
+            state = "TIMED_OUT" if error.code == "VLM_TIMEOUT" else "FAILED"
+            box["settled"] = self.repo.vlm_settle(
+                request_id,
+                state=state,
+                reason=error.code,
+                finished_at=utc_now(),
+                queue_ms=queue_ms,
+                inference_ms=inference_ms,
+                total_wait_ms=_ms(started),
+                phase=error.phase,
+                http_status=error.http_status,
+            )
+            return
+        if "value" not in box:
+            return
+        box["settled"] = self.repo.vlm_settle(
             request_id,
             state="DONE",
             finished_at=utc_now(),
             queue_ms=queue_ms,
             inference_ms=inference_ms,
+            total_wait_ms=_ms(started),
         )
-        return {
-            "request_id": request_id,
-            "state": "DONE",
-            "reason": None,
-            "queue_ms": queue_ms,
-            "inference_ms": inference_ms,
-            "total_wait_ms": queue_ms + inference_ms,
-            "device": self.settings.vlm_device,
-            "purpose": spec["purpose"],
-            "raw_image_id": spec["raw_image_id"],
-            "label_id": spec.get("label_id"),
-            "replayed": False,
-            "value": box.get("value"),
-        }
 
 
 class DetectorFault(Exception):
@@ -926,21 +1034,51 @@ def _vlm_receipt(row: dict, replayed: bool) -> dict:
     }
 
 
-def _vlm_skip(spec, reason, request_id=None, queue_ms=0, message=None) -> dict:
+def _vlm_skip(spec, reason, request_id=None, queue_ms=0, message=None, attempts=0) -> dict:
+    return _vlm_result(
+        spec,
+        request_id,
+        "TIMED_OUT" if reason in {"VLM_TIMEOUT", "VLM_QUEUE_TIMEOUT"} else "SKIPPED",
+        reason,
+        queue_ms=queue_ms,
+        total_wait_ms=queue_ms,
+        message=message,
+        attempts=attempts,
+    )
+
+
+def _vlm_result(
+    spec,
+    request_id,
+    state,
+    reason,
+    *,
+    queue_ms=0,
+    inference_ms=None,
+    total_wait_ms=0,
+    value=None,
+    message=None,
+    http_status=None,
+    phase=None,
+    attempts=0,
+) -> dict:
     return {
         "request_id": request_id,
-        "state": "TIMED_OUT" if reason == "VLM_TIMEOUT" else "SKIPPED",
+        "state": state,
         "reason": reason,
         "queue_ms": queue_ms,
-        "inference_ms": None,
-        "total_wait_ms": queue_ms,
+        "inference_ms": inference_ms,
+        "total_wait_ms": total_wait_ms,
         "device": "gpu",
         "purpose": spec.get("purpose"),
         "raw_image_id": spec.get("raw_image_id"),
         "label_id": spec.get("label_id"),
         "replayed": False,
-        "value": None,
+        "value": value,
         "message": message,
+        "http_status": http_status,
+        "phase": phase,
+        "attempts": attempts,
     }
 
 
@@ -1068,25 +1206,116 @@ def _call_vlm_http(settings, spec: dict) -> tuple[list[dict], list[dict]]:
 
     if not spec.get("image_base64"):
         return [], [warning("VLM_IMAGE_MISSING", "字段补读没有安全区域图片，已取消调用")]
-    timeout = min(2.0, max(0.2, (spec.get("max_inference_ms") or 2000) / 1000))
+    hard_ms = int(getattr(settings, "vlm_hard_limit_ms", 2000) or 2000)
+    budget_ms = spec.get("call_budget_ms") or spec.get("max_inference_ms") or hard_ms
     try:
-        response = _http_post(
+        budget_ms = int(budget_ms)
+    except (TypeError, ValueError):
+        budget_ms = hard_ms
+    timeout = max(0.2, min(hard_ms, budget_ms) / 1000)
+    try:
+        response = _post_vlm(
             settings.vlm_base_url.rstrip("/") + "/v1/chat/completions",
             _vlm_payload(settings, spec),
             timeout,
+            spec.get("cancel"),
         )
         response.raise_for_status()
-        content = response.json()["choices"][0]["message"]["content"]
+        choice = response.json()["choices"][0]
+        if choice.get("finish_reason") == "length":
+            raise VlmCallError("VLM_TRUNCATED", "VLM 输出被截断", phase="read")
+        content = choice["message"]["content"]
         parsed = json.loads(_strip_json(content))
+    except VlmCallError:
+        raise
     except Exception as exc:
-        return [], [warning("VLM_INVALID_OUTPUT", f"VLM 输出无法验收: {exc}")]
+        raise _vlm_transport_error(exc) from exc
     fields = parsed.get("fields") if isinstance(parsed, dict) else None
     if not isinstance(fields, list):
-        return [], [warning("VLM_INVALID_OUTPUT", "VLM 缺少 fields 数组")]
+        raise VlmCallError("VLM_INVALID_OUTPUT", "VLM 缺少 fields 数组", phase="parse")
     checked = dict(spec)
     checked.setdefault("prompt_version", getattr(settings, "prompt_version", None))
     accepted, notes = _accept_vlm_fields(fields, checked)
     return accepted, notes
+
+
+def _vlm_transport_error(exc: Exception) -> VlmCallError:
+    import httpx
+
+    if isinstance(exc, VlmCallError):
+        return exc
+    if isinstance(exc, httpx.TimeoutException):
+        return VlmCallError("VLM_TIMEOUT", str(exc), phase="read")
+    if isinstance(exc, httpx.ConnectError):
+        return VlmCallError("VLM_CONNECT_FAILED", str(exc), phase="connect")
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        if status == 404:
+            return VlmCallError("VLM_MODEL_MISSING", str(exc), http_status=status, phase="http")
+        return VlmCallError("VLM_HTTP_ERROR", str(exc), http_status=status, phase="http")
+    return VlmCallError("VLM_INVALID_OUTPUT", str(exc), phase="parse")
+
+
+def _post_vlm(url: str, payload: dict, timeout: float, cancel) -> Any:
+    if cancel is None:
+        return _http_post(url, payload, timeout)
+    import httpx
+
+    client = httpx.Client(timeout=timeout)
+
+    def _watch() -> None:
+        if cancel.wait(timeout + 0.05):
+            client.close()
+
+    threading.Thread(target=_watch, daemon=True).start()
+    try:
+        return client.post(url, json=payload)
+    finally:
+        client.close()
+
+
+_VLM_PROBE = {"at": 0.0, "body": None}
+
+
+def probe_vlm(settings) -> dict:
+    """短超时、带缓存的后端探活。不占用识别用的 GPU 槽。"""
+    if not getattr(settings, "vlm_base_url", ""):
+        return {"status": "missing"}
+    now = _now()
+    cached = _VLM_PROBE.get("body")
+    if cached is not None and now - float(_VLM_PROBE.get("at") or 0) < 30:
+        return cached
+    import httpx
+
+    url = settings.vlm_base_url.rstrip("/") + "/v1/models"
+    body = {"status": "unreachable"}
+    try:
+        response = httpx.get(url, timeout=0.3)
+        if response.status_code >= 500:
+            body = {"status": "unreachable", "http_status": response.status_code}
+        elif response.status_code == 404:
+            body = {"status": "model_unavailable", "http_status": 404}
+        else:
+            response.raise_for_status()
+            payload = response.json()
+            names = []
+            if isinstance(payload, dict):
+                for item in payload.get("data") or payload.get("models") or []:
+                    if isinstance(item, dict):
+                        names.append(str(item.get("id") or item.get("name") or ""))
+                    elif isinstance(item, str):
+                        names.append(item)
+            names = [item for item in names if item]
+            model = getattr(settings, "vlm_model", "") or ""
+            if names and model and model not in names:
+                body = {"status": "model_unavailable", "http_status": response.status_code}
+            else:
+                body = {"status": "ok", "http_status": response.status_code}
+    except Exception:
+        body = {"status": "unreachable"}
+    _VLM_PROBE["at"] = now
+    _VLM_PROBE["body"] = body
+    return body
 
 
 def _strip_json(content: str) -> str:

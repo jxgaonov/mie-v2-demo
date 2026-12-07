@@ -18,6 +18,7 @@ from mie.imaging.geometry import apply_polygon
 from mie.imaging.labels import build_visible_mask, refine_boundary, warp_safe_roi
 from mie.recognition.layout import (
     PREPROCESS_VERSION,
+    export_onnx,
     features,
     fit_heads,
     forward,
@@ -43,6 +44,7 @@ def fit_release(
     steps: int = 40,
     lr: float = 0.4,
     release_id: str | None = None,
+    onnx: bool = False,
 ) -> dict:
     records = _read_jsonl(Path(dataset) / "records.jsonl")
     geometry = json.loads(Path(geometry_path or Settings.from_env().geometry_profile).read_text(encoding="utf-8"))
@@ -109,12 +111,13 @@ def fit_release(
     }
     ref_a, ref_c = forward(*_reference_inputs(), weights)
     report["reference_logits"] = {"a": float(ref_a.reshape(-1)[0]), "c": float(ref_c.reshape(-1)[0])}
+    report["onnx_exported"] = bool(onnx)
     calibration_digest = hashlib.sha256(json.dumps(report, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
     manifest = {
         "schema_version": 1,
         "release_id": release_id or f"layout-{dataset_digest[:12]}",
         "model_sha256": "",
-        "model_file": "layout.npz",
+        "model_file": "layout.onnx" if onnx else "layout.npz",
         "preprocess_version": PREPROCESS_VERSION,
         "inputs": {"label_image": [1, 1, 128, 256], "ocr_map": [1, 1, 128, 256]},
         "outputs": {"layout_supported_logit": [1, 1], "structure_complete_logit": [1, 1]},
@@ -125,7 +128,7 @@ def fit_release(
         "calibration_digest": calibration_digest,
         "seed": seed,
     }
-    _publish(Path(out_dir), weights, manifest, report)
+    _publish(Path(out_dir), weights, manifest, report, onnx=onnx)
     return {"ok": True, "manifest": manifest, "report": report}
 
 
@@ -137,9 +140,29 @@ def verify_release(bundle: Path) -> dict:
     problem = manifest_problem(manifest, model)
     if problem:
         return {"ok": False, "reason": problem, "onnx_compared": False}
-    weights = load_weights(model)
-    logit_a, logit_c = forward(*_reference_inputs(), weights)
     expected = report.get("reference_logits") or {}
+    label, ocr = _reference_inputs()
+    if model.suffix.lower() == ".onnx":
+        try:
+            import onnxruntime as ort
+
+            session = ort.InferenceSession(str(model), providers=["CPUExecutionProvider"])
+            outputs = session.run(None, {"label_image": label, "ocr_map": ocr})
+            onnx_a, onnx_c = float(np.asarray(outputs[0]).reshape(-1)[0]), float(np.asarray(outputs[1]).reshape(-1)[0])
+        except Exception as exc:
+            return {"ok": False, "reason": "ONNX_MISMATCH", "onnx_compared": False, "detail": str(exc)}
+        if abs(onnx_a - float(expected.get("a"))) > 1e-4 or abs(onnx_c - float(expected.get("c"))) > 1e-4:
+            return {"ok": False, "reason": "REFERENCE_MISMATCH", "onnx_compared": True}
+        if not np.isfinite([onnx_a, onnx_c]).all():
+            return {"ok": False, "reason": "LAYOUT_INFERENCE_FAILED", "onnx_compared": True}
+        if not (bundle / "layout.npz").is_file():
+            return {"ok": True, "reason": None, "onnx_compared": False, "enforce_allowed": bool(manifest.get("enforce_allowed"))}
+        npz_a, npz_c = forward(label, ocr, load_weights(bundle / "layout.npz"))
+        if abs(float(npz_a.reshape(-1)[0]) - onnx_a) > 1e-4 or abs(float(npz_c.reshape(-1)[0]) - onnx_c) > 1e-4:
+            return {"ok": False, "reason": "ONNX_MISMATCH", "onnx_compared": True}
+        return {"ok": True, "reason": None, "onnx_compared": True, "enforce_allowed": bool(manifest.get("enforce_allowed"))}
+    weights = load_weights(model)
+    logit_a, logit_c = forward(label, ocr, weights)
     if abs(float(logit_a.reshape(-1)[0]) - float(expected.get("a"))) > 1e-4:
         return {"ok": False, "reason": "REFERENCE_MISMATCH", "onnx_compared": False}
     if abs(float(logit_c.reshape(-1)[0]) - float(expected.get("c"))) > 1e-4:
@@ -153,7 +176,6 @@ def verify_release(bundle: Path) -> dict:
             import onnxruntime as ort
 
             session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-            label, ocr = _reference_inputs()
             outputs = session.run(None, {"label_image": label, "ocr_map": ocr})
             if abs(float(np.asarray(outputs[0]).reshape(-1)[0]) - float(logit_a.reshape(-1)[0])) > 1e-4:
                 return {"ok": False, "reason": "ONNX_MISMATCH", "onnx_compared": True}
@@ -165,16 +187,22 @@ def verify_release(bundle: Path) -> dict:
     return {"ok": True, "reason": None, "onnx_compared": compared, "enforce_allowed": bool(manifest.get("enforce_allowed"))}
 
 
-def _publish(dest: Path, weights: dict, manifest: dict, report: dict) -> None:
+def _publish(dest: Path, weights: dict, manifest: dict, report: dict, *, onnx: bool = False) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.parent / f"{dest.name}.partial"
     if tmp.exists():
         shutil.rmtree(tmp)
     tmp.mkdir(parents=True)
     try:
-        model = tmp / "layout.npz"
-        save_weights(model, weights)
+        npz = tmp / "layout.npz"
+        save_weights(npz, weights)
+        model = npz
+        if onnx:
+            model = tmp / "layout.onnx"
+            export_onnx(model, weights)
+            _assert_onnx_matches(model, weights)
         manifest = dict(manifest)
+        manifest["model_file"] = model.name
         manifest["model_sha256"] = sha256_file(model)
         (tmp / "layout.manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         (tmp / "eval-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -184,6 +212,26 @@ def _publish(dest: Path, weights: dict, manifest: dict, report: dict) -> None:
     if dest.exists():
         shutil.rmtree(dest)
     tmp.rename(dest)
+
+
+def _assert_onnx_matches(model: Path, weights: dict) -> None:
+    """发布前先用同一组输入核对 ONNX 与训练权重的分数，差超 1e-4 直接失败。"""
+    import onnxruntime as ort
+
+    session = ort.InferenceSession(str(model), providers=["CPUExecutionProvider"])
+    names = {item.name for item in session.get_inputs()}
+    if names != {"label_image", "ocr_map"}:
+        raise RuntimeError(f"ONNX_INPUTS_UNEXPECTED {sorted(names)}")
+    samples = [_reference_inputs()]
+    blank = np.zeros((1, 1, 128, 256), np.float32)
+    samples.append((blank, blank))
+    for label, ocr in samples:
+        outputs = session.run(None, {"label_image": label, "ocr_map": ocr})
+        logit_a, logit_c = forward(label, ocr, weights)
+        if abs(float(np.asarray(outputs[0]).reshape(-1)[0]) - float(logit_a.reshape(-1)[0])) > 1e-4:
+            raise RuntimeError("ONNX_MISMATCH head_a")
+        if abs(float(np.asarray(outputs[1]).reshape(-1)[0]) - float(logit_c.reshape(-1)[0])) > 1e-4:
+            raise RuntimeError("ONNX_MISMATCH head_c")
 
 
 def _roi(record: dict, images: Path, geometry: dict):
@@ -297,6 +345,9 @@ def main() -> None:
     fit.add_argument("--min-coverage", type=float)
     fit.add_argument("--min-samples", type=int)
     fit.add_argument("--seed", type=int, default=20261204)
+    fit.add_argument("--steps", type=int, default=40, help="线性头训练步数")
+    fit.add_argument("--lr", type=float, default=0.4, help="线性头学习率")
+    fit.add_argument("--onnx", action="store_true", help="同时导出 layout.onnx，发布清单指向该模型")
     verify = sub.add_parser("verify-release")
     verify.add_argument("--bundle", required=True)
     args = parser.parse_args()
@@ -310,6 +361,9 @@ def main() -> None:
             min_coverage=args.min_coverage,
             min_samples=args.min_samples,
             seed=args.seed,
+            steps=args.steps,
+            lr=args.lr,
+            onnx=args.onnx,
         )
         print(json.dumps({"ok": True, "enforce_allowed": result["manifest"]["enforce_allowed"], "release_id": result["manifest"]["release_id"]}, ensure_ascii=False, indent=2))
         return

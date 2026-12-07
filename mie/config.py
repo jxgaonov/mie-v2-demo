@@ -71,6 +71,7 @@ class Settings:
     detect_score: float = 0.25
     detect_max_candidates: int = 12
     prompt_version: str = "field-vlm-2026-12"
+    ocr_strong_fallback: bool = True
     profile_version: str = "preparation-demo-1"
     resources_dir: Path = field(default_factory=lambda: RESOURCES)
     geometry_profile: Path = field(default_factory=lambda: RESOURCES / "geometry_profile.json")
@@ -128,6 +129,7 @@ class Settings:
             detect_score=float(os.environ.get("MIE_DETECT_SCORE", "0.25")),
             detect_max_candidates=_int("MIE_DETECT_MAX_CANDIDATES", 12),
             prompt_version=os.environ.get("MIE_PROMPT_VERSION", "field-vlm-2026-12"),
+            ocr_strong_fallback=_flag("MIE_OCR_STRONG_FALLBACK", True),
             resources_dir=resources,
             geometry_profile=Path(os.environ.get("MIE_GEOMETRY_PROFILE", resources / "geometry_profile.json")),
             quality_profile=Path(os.environ.get("MIE_QUALITY_PROFILE", resources / "quality_profile.json")),

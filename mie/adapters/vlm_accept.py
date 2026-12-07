@@ -84,48 +84,61 @@ def _judge_one(field: dict, spec: dict, key: str, width: float, height: float):
     if not value:
         return None, warning("VLM_FIELD_REJECTED", f"字段 {key} 没有值")
     quad = _valid_quad(field.get("polygon_roi"), width, height)
-    if quad is None:
+    listed = field.get("block_ids")
+    block_ids = [item for item in listed if isinstance(item, str)] if isinstance(listed, list) else []
+    if quad is None and not block_ids:
         return None, warning("VLM_FIELD_REJECTED", f"字段 {key} 的位置不是裁剪图内的有效四点")
     if not _format_ok(key, value):
         return None, warning("VLM_FIELD_REJECTED", f"字段 {key} 的值不符合字段格式")
     if not _contains_value(key, quote, value):
         return None, warning("VLM_QUOTE_MISMATCH", f"字段 {key} 的引文对不上字段值")
-    located, position_code = _raw_position(quad, spec)
-    if not located:
-        return None, warning(position_code, f"字段 {key} 的位置落在不可见或遮挡区域")
-    support, windows = _ocr_support(spec.get("ocr_blocks") or [], quad, key, value, quote)
+    support, located = _locate_value(spec.get("ocr_blocks") or [], quad, key, value, block_ids)
+    if support == "invalid_ids":
+        return None, _role_note("VLM_BLOCK_ID_INVALID", key, value, quote, [], located or [], "给出的 OCR 块编号无效，或对不上完整值")
+    if quad is not None:
+        visible, position_code = _raw_position(quad, spec)
+        if not visible:
+            return None, warning(position_code, f"字段 {key} 的位置落在不可见或遮挡区域")
     if support == "elsewhere":
         return None, warning("VLM_QUOTE_REGION", f"字段 {key} 的引文位于其他区域，不能为当前位置作证")
-    if support == "match":
-        layout = _layout_value(spec, key, value)
-        chosen = None
-        role = None
-        for blocks in windows:
-            found = local_role(key, _join_blocks(blocks), value, layout_value=layout)
-            if found:
-                chosen, role = blocks, found
-                break
-        if chosen is None:
-            blocks = windows[0]
-            return None, warning(
-                "VLM_ROLE_UNCONFIRMED",
-                f"字段 {key} 的引文能对上，但角色无法确认",
-                pending=_pending(key, value, quote, quad, blocks),
-            )
-        return {
-            "key": key,
-            "value_raw": value,
-            "evidence_quote": quote,
-            "polygon_roi": quad,
-            "role_basis": role,
-            "block_id": chosen[0].get("block_id") if chosen else None,
-            "block_ids": [block.get("block_id") for block in chosen if block.get("block_id")],
-        }, None
-    return None, warning(
-        "VLM_UNVERIFIED_CLUE",
-        f"字段 {key} 的值不在当前位置的 OCR 中，仅保留区域线索",
-        clue={"key": key, "value_raw": value, "evidence_quote": quote, "polygon_roi": quad, "role_basis": ""},
-    )
+    if support != "value":
+        clue_quad = quad or _union_quad(located)
+        return None, warning(
+            "VLM_UNVERIFIED_CLUE",
+            f"字段 {key} 的值不在当前位置的 OCR 中，仅保留区域线索",
+            clue={"key": key, "value_raw": value, "evidence_quote": quote, "polygon_roi": clue_quad, "role_basis": ""},
+        )
+    layout = _layout_value(spec, key, value)
+    role, code, binding = _bind_role(spec, key, value, located, layout)
+    window = (binding or {}).get("near") or located
+    prefix_ids = [
+        block.get("block_id")
+        for block in window
+        if block.get("block_id") and block.get("block_id") not in {item.get("block_id") for item in located}
+    ]
+    value_ids = [block.get("block_id") for block in located if block.get("block_id")]
+    if role is None:
+        return None, _role_note(code or "VLM_ROLE_UNCONFIRMED", key, value, quote, prefix_ids, value_ids, _role_message(code))
+    for block in window:
+        polygon = block.get("polygon_roi")
+        if not polygon:
+            continue
+        visible, position_code = _raw_position(polygon, spec)
+        if not visible:
+            return None, warning(position_code, f"字段 {key} 的前缀或值不在可见区域", detail=_field_detail(key, value, quote, prefix_ids, value_ids, position_code))
+    polygon = quad or _union_quad(located)
+    return {
+        "key": key,
+        "value_raw": value,
+        "evidence_quote": quote,
+        "polygon_roi": polygon,
+        "role_basis": role,
+        "polygon_precision": "model_quad" if quad is not None else "ocr_block",
+        "block_id": value_ids[0] if value_ids else (window[0].get("block_id") if window else None),
+        "block_ids": [block.get("block_id") for block in window if block.get("block_id")],
+        "prefix_block_ids": prefix_ids,
+        "value_block_ids": value_ids,
+    }, None
 
 
 def _pending(key, value, quote, quad, blocks) -> dict:
@@ -136,6 +149,129 @@ def _pending(key, value, quote, quad, blocks) -> dict:
         "polygon_roi": quad,
         "block_ids": [block.get("block_id") for block in blocks if block.get("block_id")],
     }
+
+
+def _field_detail(key, value, quote, prefix_ids, value_ids, code) -> dict:
+    return {
+        "key": key,
+        "value_raw": value,
+        "evidence_quote": quote,
+        "prefix_block_ids": prefix_ids,
+        "value_block_ids": value_ids,
+        "code": code,
+        "enter_verify": False,
+    }
+
+
+def _role_message(code: str | None) -> str:
+    if code == "VLM_PREFIX_UNRECOGNIZED":
+        return "没有识别到该字段的前缀"
+    if code == "VLM_LINE_BIND_FAILED":
+        return "前缀和值不在同一行，或间距超出行高"
+    if code == "VLM_ROLE_MISMATCH":
+        return "同行前缀属于其他字段"
+    if code == "VLM_BLOCK_ID_INVALID":
+        return "给出的 OCR 块编号无效，或对不上完整值"
+    return "引文能对上，但角色无法确认"
+
+
+def _role_note(code, key, value, quote, prefix_ids, value_ids, message):
+    detail = _field_detail(key, value, quote, prefix_ids, value_ids, code)
+    pending = None
+    if code == "VLM_ROLE_UNCONFIRMED":
+        pending = {"key": key, "value_raw": value, "evidence_quote": quote, "block_ids": value_ids}
+    return warning(code, f"字段 {key} {message}", pending=pending, detail=detail)
+
+
+def _union_quad(blocks: list):
+    points = [point for block in blocks or [] for point in (block.get("polygon_roi") or [])]
+    if len(points) < 4:
+        return None
+    try:
+        xs = [float(point[0]) for point in points]
+        ys = [float(point[1]) for point in points]
+    except (TypeError, ValueError, IndexError):
+        return None
+    return [[min(xs), min(ys)], [max(xs), min(ys)], [max(xs), max(ys)], [min(xs), max(ys)]]
+
+
+def _locate_value(blocks: list, quad, key: str, value: str, block_ids: list[str]):
+    by_id = {block.get("block_id"): block for block in blocks if block.get("block_id")}
+    if block_ids:
+        missing = [item for item in block_ids if item not in by_id]
+        chosen = [by_id[item] for item in block_ids if item in by_id]
+        if missing or not chosen or not _contains_value(key, "".join(block.get("text") or "" for block in chosen), value):
+            return "invalid_ids", chosen
+        return "value", chosen
+    if quad is None:
+        return "absent", []
+    overlapping = [block for block in blocks if block.get("polygon_roi") and _boxes_overlap(quad, block.get("polygon_roi"))]
+    holders = [block for block in blocks if _contains_value(key, block.get("text") or "", value)]
+    overlapped_holders = [block for block in holders if block in overlapping]
+    if overlapped_holders:
+        return "value", overlapped_holders
+    if overlapping and _contains_value(key, "".join(block.get("text") or "" for block in overlapping), value):
+        return "value", overlapping
+    if holders:
+        return "elsewhere", holders
+    return "absent", []
+
+
+def _bind_role(spec: dict, key: str, value: str, value_blocks: list, layout: str | None):
+    from mie.recognition import _associated, _group_lines
+
+    prepared = []
+    for block in spec.get("ocr_blocks") or []:
+        item = dict(block)
+        if not item.get("polygon_raw"):
+            item["polygon_raw"] = item.get("polygon_roi") or []
+        prepared.append(item)
+    lines = _group_lines(prepared)
+    value_ids = {block.get("block_id") for block in value_blocks if block.get("block_id")}
+    matches = []
+    for index, line in enumerate(lines):
+        owned = [block for block in line["blocks"] if block.get("block_id") in value_ids]
+        if not owned:
+            continue
+        left = min(block["_x1"] for block in owned)
+        height = max(block["_h"] for block in line["blocks"])
+        limit = max(height * 2.5, 12.0)
+        near = []
+        for block in line["blocks"]:
+            if block.get("block_id") in value_ids or block["_x2"] <= left + 2 and left - block["_x2"] <= limit:
+                near.append(block)
+        near.sort(key=lambda block: block["_x1"])
+        current = "".join(block.get("text") or "" for block in near)
+        text = current
+        if index and _associated(lines[index - 1], line):
+            previous = "".join(block.get("text") or "" for block in lines[index - 1]["blocks"])
+            text = f"{previous}\n{current}"
+        role = local_role(key, text, value, layout_value=layout)
+        matches.append({"role": role, "near": near, "line": line["blocks"], "text": text})
+    good = [item for item in matches if item["role"]]
+    if len(good) > 1:
+        return None, "VLM_ROLE_UNCONFIRMED", good[0]
+    if len(good) == 1:
+        return good[0]["role"], None, good[0]
+    sample = matches[0] if matches else None
+    if sample is None:
+        return None, "VLM_LINE_BIND_FAILED", None
+    full = "".join(block.get("text") or "" for block in sample["line"])
+    if local_role(key, full, value, layout_value=layout):
+        return None, "VLM_LINE_BIND_FAILED", sample
+    folded = fold_width(full)
+    spans = _value_spans(key, folded, value)
+    anchor = None
+    if spans:
+        same, previous = _nearest_anchor(folded, spans[0][0])
+        anchor = same or previous
+    if anchor and anchor[0] != key:
+        return None, "VLM_ROLE_MISMATCH", sample
+    if anchor and anchor[0] == key:
+        return None, "VLM_LINE_BIND_FAILED", sample
+    if key == "material_name" and layout and fold_width(layout) == fold_width(value):
+        return None, "VLM_ROLE_UNCONFIRMED", sample
+    return None, "VLM_PREFIX_UNRECOGNIZED", sample
 
 
 def _format_ok(key: str, value: str) -> bool:
@@ -155,7 +291,12 @@ def _contains_value(key: str, text: str, value: str) -> bool:
     return bool(_value_spans(key, fold_width(text), value))
 
 
+_WEIGHT_TOKEN = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*(?:千克|kg|克|g)(?![A-Za-z\d])", re.I)
+_DATE_TOKEN = re.compile(r"(?<!\d)(?:20\d{2}\s*[-/.年]\s*\d{1,2}\s*[-/.月]\s*\d{1,2}\s*日?|20\d{6})(?!\d)")
+
+
 def _value_spans(key: str, folded: str, value: str) -> list[tuple[int, int]]:
+    """返回值在原文字符串中的跨度。重量、日期和批号按完整记号比对，不用压缩下标。"""
     target = fold_width(value)
     if not target or not folded:
         return []
@@ -167,12 +308,27 @@ def _value_spans(key: str, folded: str, value: str) -> list[tuple[int, int]]:
             if _is_boundary(before) and _is_boundary(after):
                 spans.append((match.start(), match.end()))
         return spans
-    compact_target = re.sub(r"\s+", "", target).casefold()
-    compact = re.sub(r"\s+", "", folded).casefold()
-    at = compact.find(compact_target)
-    if at < 0:
-        return []
-    return [(at, at + len(compact_target))]
+    if key == "net_weight":
+        wanted = norm_weight(target)
+        if not wanted:
+            return []
+        return [
+            (match.start(), match.end())
+            for match in _WEIGHT_TOKEN.finditer(folded)
+            if norm_weight(match.group(0)) == wanted
+        ]
+    if key in {"production_date", "expiry_date"}:
+        wanted = norm_date(target)
+        if not wanted:
+            return []
+        return [
+            (match.start(), match.end())
+            for match in _DATE_TOKEN.finditer(folded)
+            if norm_date(match.group(0)) == wanted
+        ]
+    from mie.recognition import find_gapped_phrase
+
+    return find_gapped_phrase(folded, target)
 
 
 def _is_boundary(char: str) -> bool:
@@ -327,28 +483,30 @@ def _nearest_anchor(folded: str, start: int):
 
 
 def _rightmost(segment: str, offset: int):
+    from mie.recognition import find_gapped_phrase
+
     occupied = [False] * (len(segment) + 1)
     found = []
     for phrase, key, kind in _ANCHORS:
         if not phrase:
             continue
-        start = 0
-        lowered = segment.casefold()
-        needle = phrase.casefold()
-        while True:
-            at = lowered.find(needle, start)
-            if at < 0:
-                break
-            end = at + len(needle)
-            if not any(occupied[at:end]):
-                for index in range(at, end):
-                    occupied[index] = True
-                found.append((at + offset, key, kind))
-            start = at + 1
+        for start, end in find_gapped_phrase(segment, phrase):
+            if any(occupied[start:end]) or not _boundary_before(segment, start):
+                continue
+            for index in range(start, end):
+                occupied[index] = True
+            found.append((start + offset, key, kind))
     if not found:
         return None
     _at, key, kind = max(found, key=lambda item: item[0])
     return key, kind
+
+
+def _boundary_before(text: str, index: int) -> bool:
+    if index <= 0:
+        return True
+    prev = text[index - 1]
+    return prev in " \t\r\n;；,，:：\u3000"
 
 
 def _block_top(block: dict) -> float:
