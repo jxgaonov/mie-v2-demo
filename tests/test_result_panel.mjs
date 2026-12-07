@@ -72,7 +72,7 @@ context.window = context;
 context.globalThis = context;
 vm.createContext(context);
 vm.runInContext(
-  fs.readFileSync(appPath, "utf8") + "\nglobalThis.__state = state;\nglobalThis.__renderSummary = renderSummary;\n",
+  fs.readFileSync(appPath, "utf8") + "\nglobalThis.__state = state;\nglobalThis.__renderSummary = renderSummary;\nglobalThis.__focusStage = focusStage;\n",
   context,
 );
 
@@ -97,8 +97,20 @@ if (raw.stage || raw.task) problems.push(`raw wrapper ${Object.keys(raw).join(",
 if (raw.task_id !== "T-panel") problems.push("raw is not the business result");
 if (JSON.stringify(raw).split("T-panel").length !== 2) problems.push("business result repeated");
 if (JSON.stringify(raw).includes("dispatches")) problems.push("stage dispatch leaked into raw");
+const before = els.get("json").textContent;
+state.stages = [
+  { stage_id: "DETECT", status: "COMPLETED", outputs: { images: [{ candidates: [{ candidate_id: "C-DETECT" }] }] }, dispatches: [{ state: "DONE" }] },
+  { stage_id: "OCR", status: "COMPLETED", outputs: { documents: [{ text: "OCR-ONLY" }] }, dispatches: [{ state: "DONE" }] },
+  stage,
+];
+context.__focusStage("DETECT");
+const detectRaw = els.get("json").textContent;
+context.__focusStage("OCR");
+const ocrRaw = els.get("json").textContent;
+if (detectRaw !== before || ocrRaw !== before) problems.push("selecting a node replaced the business result");
+if (detectRaw.includes("C-DETECT") || ocrRaw.includes("OCR-ONLY") || detectRaw.includes("dispatches")) problems.push("node payload leaked into raw");
 if (problems.length) {
   console.error(problems.join("\n"));
   process.exit(1);
 }
-console.log("six fields visible; raw business result once");
+console.log("six fields visible; raw business result stays one shape");

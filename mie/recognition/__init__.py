@@ -183,7 +183,7 @@ def _gate(gate_id: str, label: str, result: dict) -> dict:
         "status": "PASS" if passed else "FAIL",
         "observed": result.get("observed"),
         "expected": result.get("expected"),
-        "reason": None if passed else (result.get("reason") or "GATE_FAILED"),
+        "reason": result.get("reason") if passed else (result.get("reason") or "GATE_FAILED"),
         "block_ids": result.get("block_ids") or [],
     }
 

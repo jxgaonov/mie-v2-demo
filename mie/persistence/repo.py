@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
-from mie.domain.common import freeze, sha256_bytes, utc_now
+from mie.domain.common import elapsed_ms, freeze, sha256_bytes, utc_now
 from mie.imaging.decode import bgr_to_png
 from mie.persistence.db import dumps, loads
 
@@ -15,24 +16,58 @@ class Repository:
         self.assets_dir = Path(assets_dir)
         self.task_dir = Path(task_dir)
 
-    def store_bytes(self, data: bytes, suffix: str, caller_id: str) -> str:
+    def store_bytes(self, data: bytes, suffix: str, caller_id: str, timings: dict | None = None) -> str:
+        hashed = time.perf_counter()
         digest = sha256_bytes(data)
+        if timings is not None:
+            timings["hash_ms"] = elapsed_ms(hashed)
         path = self.asset_path(digest, suffix)
-        if not path.exists():
+        filed = time.perf_counter()
+        if path.exists():
+            branch = "exists"
+        else:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(path.suffix + ".tmp")
             tmp.write_bytes(data)
             tmp.replace(path)
+            branch = "written"
+        if timings is not None:
+            timings["file_ms"] = elapsed_ms(filed)
+            timings["file_branch"] = branch
+        granted = time.perf_counter()
         self.db.write(
             lambda conn: conn.execute(
                 "INSERT OR IGNORE INTO asset_grants (asset_id, caller_id, suffix) VALUES (?, ?, ?)",
                 (digest, caller_id, suffix),
             )
         )
+        if timings is not None:
+            timings["sqlite_ms"] = elapsed_ms(granted)
         return digest
 
-    def store_image(self, bgr, caller_id: str) -> str:
-        return self.store_bytes(bgr_to_png(bgr), ".png", caller_id)
+    def store_image(self, bgr, caller_id: str, timings: dict | None = None) -> str:
+        encoded = time.perf_counter()
+        data = bgr_to_png(bgr)
+        if timings is not None:
+            timings["encode_ms"] = elapsed_ms(encoded)
+        return self.store_bytes(data, ".png", caller_id, timings)
+
+    def annotate_stage_timing(self, ref: str, updates: dict) -> None:
+        """把阶段墙钟补进已发布的 JSON。/stages 读 payload，/trace 读整份。"""
+        body = self.read_json(ref)
+        if not isinstance(body, dict):
+            return
+        timings = dict(body.get("timings_ms") or {})
+        timings.update(updates)
+        body["timings_ms"] = timings
+        payload = dict(body.get("payload") or {})
+        payload_timings = dict(payload.get("timings_ms") or {})
+        wall = dict(payload_timings.get("wall") or {})
+        wall.update(updates)
+        payload_timings["wall"] = wall
+        payload["timings_ms"] = payload_timings
+        body["payload"] = payload
+        Path(ref).write_text(json.dumps(freeze(body), ensure_ascii=False, indent=2), encoding="utf-8")
 
     def grant_ok(self, asset_id: str, caller_id: str) -> bool:
         def op(conn):

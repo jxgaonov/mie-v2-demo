@@ -271,12 +271,15 @@ def _slim_check(item: dict | None) -> dict | None:
     return body
 
 
-def stage_timings(repo, task_id: str) -> list[dict]:
+def stage_timings(repo, task_id: str, *, reached_only: bool = False) -> list[dict]:
     rows = {item["stage_id"]: item for item in repo.list_stages(task_id)}
     timings = []
+    reached = {"COMPLETED", "SKIPPED", "FAILED"}
     for spec in STAGE_CATALOG:
         row = rows.get(spec["stage_id"]) or {}
         status = row.get("status") or "UNKNOWN"
+        if reached_only and status not in reached:
+            continue
         measured = status in {"COMPLETED", "FAILED"} and row.get("execution_ms") is not None
         if not measured:
             timings.append({
@@ -366,29 +369,32 @@ def present_response(body: dict | None) -> dict | None:
     return shown
 
 
-def live_response(task: dict, repo) -> dict:
-    images = repo.list_images(task["task_id"])
-    processing = "PROCESSING" if task["status"] == "PROCESSING" else "PENDING"
-    return {
-        "task_id": task["task_id"],
-        "task_status": task["status"],
-        "verification_status": None,
-        "order_verification": None,
-        "images": [
-            {
-                "image_index": image["image_index"],
-                "raw_image_id": image["raw_image_id"],
-                "label-type": None,
-                "processing_status": "RETAKE" if image.get("quality_status") == "RETAKE" else processing,
-                "warnings": "需要重拍" if image.get("quality_status") == "RETAKE" else "",
-            }
-            for image in images
-        ],
-        "supplier_label": [],
-        "tpx_label": [],
-        "process_info": None,
-        "raw_image_id": images[0]["raw_image_id"] if len(images) == 1 else None,
-    }
+def progressive_response(task: dict, repo) -> dict:
+    """分步过程沿用最终结果的结构。做完的环节补上自己的耗时，并只改这一步负责的业务字段。"""
+    body = project_response(task, repo, run_mode=task.get("run_mode") or "manual")
+    body["task_status"] = task.get("status")
+    info = dict(body["process_info"])
+    info["stages"] = stage_timings(repo, task["task_id"], reached_only=True)
+    info["total_time_ms"] = None
+    body["process_info"] = info
+    verify = repo.latest_stage(task["task_id"], "VERIFY")
+    if verify and verify.get("status") == "COMPLETED":
+        return body
+    body["verification_status"] = None
+    body["order_verification"] = None
+    body["supplier_label"] = []
+    held = "PROCESSING" if task.get("status") == "PROCESSING" else "PENDING"
+    images = []
+    for item in body["images"]:
+        if item.get("processing_status") == "RETAKE":
+            images.append(item)
+            continue
+        row = dict(item)
+        row["processing_status"] = held
+        row.pop("warnings", None)
+        images.append(row)
+    body["images"] = images
+    return body
 
 
 def _roi_size(label: dict) -> tuple[int, int] | None:
@@ -468,4 +474,4 @@ def current_task_view(task: dict, repo) -> dict:
             body = present_response(saved["response"])
             body["task_status"] = task["status"]
             return body
-    return live_response(task, repo)
+    return progressive_response(task, repo)

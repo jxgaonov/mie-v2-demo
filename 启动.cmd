@@ -30,7 +30,10 @@ if errorlevel 1 (
     exit /b 1
   )
 )
-
+set "MIE_UIE_BASE_URL=http://192.168.2.33:8201"
+set "NO_PROXY=192.168.2.33,%NO_PROXY%"
+set "MIE_LAYOUT_MODE=enforce"
+set "MIE_OCR_SIGNATURE=paddleocr-site-v1"
 start "" cmd /c "timeout /t 3 /nobreak >nul & start http://127.0.0.1:8080"
 "%PY%" -m mie
 if errorlevel 1 (

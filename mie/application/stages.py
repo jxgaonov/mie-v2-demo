@@ -7,7 +7,7 @@ from typing import Any
 import cv2
 
 from mie.application import fallback_fields_of
-from mie.domain.common import FIELD_KEYS, freeze, new_id, warning
+from mie.domain.common import FIELD_KEYS, elapsed_ms, freeze, new_id, warning
 from mie.evidence import resolve_fields
 from mie.imaging.decode import load_bgr
 from mie.imaging.geometry import (
@@ -23,19 +23,19 @@ from mie.imaging.geometry import (
 from mie.adapters import merge_codes
 from mie.imaging.labels import (
     assign_roles,
-    build_visible_mask,
     canonical_class_names,
     FORMAT_MISMATCH_TEXT,
     code_owner,
     code_retry_decision,
     mask_regions,
     occlusion_sets,
+    rasterize_visible_mask,
     protocol_of,
     refine_boundary,
     search_window,
     warp_safe_roi,
 )
-from mie.imaging.quality import inspect_image
+from mie.imaging.quality import inspect_image, tiered_eligibility, tiered_work_first
 from mie.adapters.uie import PROMPTS, UieUnavailable
 from mie.adapters.vlm_prompt import LEGACY_VERSION
 from mie.recognition import (
@@ -79,31 +79,216 @@ def run_stage(stage_id: str, task: dict, repo, engines, settings, budget_ms: int
     result["execution_ms"] = elapsed
     result["event_id"] = new_id()
     result["run_attempt"] = task.get("run_attempt") or 0
+    payload_body = dict(result.get("payload") or {})
+    stage_timings = dict(payload_body.get("timings_ms") or {})
+    wall = {
+        "queue_ms": result.get("queue_ms") or 0,
+        "execution_ms": elapsed,
+        "publish_json_ms": None,
+        "persist_status_ms": None,
+    }
+    stage_timings["wall"] = wall
+    payload_body["timings_ms"] = stage_timings
+    result["payload"] = payload_body
     payload = {
         "scope": {"task_id": task["task_id"], "run_attempt": task.get("run_attempt") or 0},
         "stage": stage_id,
         "status": "SKIPPED" if result["status"] == "SKIPPED" else result["status"],
-        "timings_ms": {"queue_ms": result.get("queue_ms") or 0, "execution_ms": elapsed},
+        "timings_ms": dict(wall),
         "warnings": result.get("warnings") or [],
-        "payload": result.get("payload") or {},
+        "payload": payload_body,
     }
+    publish_started = time.perf_counter()
     ref = repo.write_json(task["task_id"], f"{stage_id}-{result['event_id']}.json", payload)
+    repo.annotate_stage_timing(ref, {"publish_json_ms": elapsed_ms(publish_started)})
     result["output_ref"] = ref
     result["dispatches"] = [_public_dispatch(item) for item in result.get("dispatches") or []]
     return result
+
+
+_QUALITY_PARTS = (
+    "raw_load_ms",
+    "grayscale_ms",
+    "focus_ms",
+    "exposure_ms",
+    "glare_ms",
+    "out_of_frame_ms",
+    "full_grayscale_ms",
+    "full_focus_ms",
+    "full_exposure_ms",
+    "full_glare_ms",
+    "full_out_of_frame_ms",
+    "work_resize_ms",
+    "work_encode_ms",
+    "work_hash_ms",
+    "work_file_ms",
+    "work_sqlite_ms",
+    "quality_update_ms",
+)
+
+_CROP_CANDIDATE_PARTS = (
+    "code_read_ms",
+    "code_retry_ms",
+    "boundary_refine_ms",
+    "mask_build_ms",
+    "crop_warp_ms",
+    "visible_regions_ms",
+    "roi_encode_ms",
+    "roi_hash_ms",
+    "roi_file_ms",
+    "roi_sqlite_ms",
+    "mask_encode_ms",
+    "mask_hash_ms",
+    "mask_file_ms",
+    "mask_sqlite_ms",
+)
+
+
+def _quality_timings() -> dict:
+    timings = {key: None for key in _QUALITY_PARTS}
+    timings["raw_size"] = None
+    timings["work_size"] = None
+    timings["work_file_branch"] = None
+    timings["unclassified_ms"] = None
+    return timings
+
+
+def _detect_skip_timings(reason: str) -> dict:
+    return {
+        "work_read_ms": None,
+        "preprocess_ms": None,
+        "inference_lock_wait_ms": None,
+        "session_run_ms": None,
+        "postprocess_ms": None,
+        "provider": None,
+        "input_size": None,
+        "candidate_count": 0,
+        "skipped_reason": reason,
+    }
+
+
+def _crop_image_timing(raw_image_id: str, **fields) -> dict:
+    row = {
+        "raw_image_id": raw_image_id,
+        "raw_load_ms": None,
+        "code_assign_ms": None,
+        "occlusion_ms": None,
+        "scan_backend": None,
+        "candidate_count": 0,
+        "skip_reason": None,
+        "unclassified_ms": None,
+    }
+    row.update(fields)
+    return row
+
+
+def _copy_asset_timings(target: dict, stored: dict, prefix: str) -> None:
+    target[f"{prefix}_encode_ms"] = stored.get("encode_ms")
+    target[f"{prefix}_hash_ms"] = stored.get("hash_ms")
+    target[f"{prefix}_file_ms"] = stored.get("file_ms")
+    target[f"{prefix}_sqlite_ms"] = stored.get("sqlite_ms")
+    target[f"{prefix}_file_branch"] = stored.get("file_branch")
+
+
+def _blank_asset_timings(target: dict) -> None:
+    for prefix in ("roi", "mask"):
+        target[f"{prefix}_encode_ms"] = None
+        target[f"{prefix}_hash_ms"] = None
+        target[f"{prefix}_file_ms"] = None
+        target[f"{prefix}_sqlite_ms"] = None
+        target[f"{prefix}_file_branch"] = None
+
+
+def _blank_crop_timings(target: dict) -> None:
+    for key in ("boundary_refine_ms", "mask_build_ms", "crop_warp_ms", "visible_regions_ms", "crop_method"):
+        target[key] = None
+    _blank_asset_timings(target)
+
+
+def _sum_ms(values) -> float:
+    total = 0.0
+    for value in values:
+        if isinstance(value, (int, float)):
+            total += float(value)
+    return total
+
+
+def _unclassified(span_ms: float, timings: dict, keys) -> float:
+    return round(max(0.0, float(span_ms) - _sum_ms(timings.get(key) for key in keys)), 3)
+
+
+def _crop_unclassified(span_ms: float, raw_load_ms, code_assign_ms, occlusion_ms, decided: list[dict]) -> float:
+    accounted = _sum_ms((raw_load_ms, code_assign_ms, occlusion_ms))
+    for cand in decided:
+        accounted += _sum_ms((cand.get("timings_ms") or {}).get(key) for key in _CROP_CANDIDATE_PARTS)
+    return round(max(0.0, float(span_ms) - accounted), 3)
+
+
+def _window_size(window) -> list[int] | None:
+    if not window or len(window) != 4 or any(isinstance(value, (list, tuple, dict)) for value in window):
+        return None
+    try:
+        left, top, right, bottom = (int(value) for value in window)
+    except (TypeError, ValueError):
+        return None
+    return [right - left, bottom - top]
+
+
+def _code_backend(engines) -> str | None:
+    reader = getattr(engines, "codes", None)
+    backend = getattr(reader, "backend", None)
+    return backend if isinstance(backend, str) else None
 
 
 def stage_quality(task, repo, engines, settings, budget_ms: int) -> dict:
     profile = task["profile_snapshot"]["quality_profile"]
     images = []
     warnings = []
+    metric_size = int(profile.get("metric_size") or settings.work_long_side)
     for image in repo.list_images(task["task_id"]):
+        span = time.perf_counter()
+        timings = _quality_timings()
+        timings["raw_size"] = [image["width"], image["height"]]
+        loaded = time.perf_counter()
         bgr = load_bgr(repo.asset_path(image["normalized_ref"], ".png"))
-        inspected = inspect_image(bgr, profile)
-        work_w, work_h, matrix = work_size_for(image["width"], image["height"], int(profile.get("metric_size") or settings.work_long_side))
-        work = cv2.resize(bgr, (work_w, work_h), interpolation=cv2.INTER_AREA)
-        work_ref = repo.store_image(work, task["caller_id"])
+        timings["raw_load_ms"] = elapsed_ms(loaded)
+        work_w, work_h, matrix = work_size_for(image["width"], image["height"], metric_size)
+        work = None
+        if tiered_work_first(profile, image["width"], image["height"]):
+            resized = time.perf_counter()
+            work = cv2.resize(bgr, (work_w, work_h), interpolation=cv2.INTER_AREA)
+            timings["work_resize_ms"] = elapsed_ms(resized)
+            timings["work_size"] = [work_w, work_h]
+            inspected = inspect_image(bgr, profile, work_bgr=work, work_to_raw=matrix, timings=timings)
+        else:
+            reason = None
+            if str(profile.get("metric_mode") or "full").strip().lower() == "tiered":
+                _eligible, reason = tiered_eligibility(image["width"], image["height"], profile)
+            inspected = inspect_image(bgr, profile, timings=timings, recompute_reason=reason)
+            if inspected["quality_status"] == "RETAKE":
+                timings["work_resize_ms"] = None
+                timings["work_size"] = None
+            else:
+                resized = time.perf_counter()
+                work = cv2.resize(bgr, (work_w, work_h), interpolation=cv2.INTER_AREA)
+                timings["work_resize_ms"] = elapsed_ms(resized)
+                timings["work_size"] = [work_w, work_h]
+        work_image = None
+        if inspected["quality_status"] == "RETAKE" or work is None:
+            timings["work_encode_ms"] = None
+            timings["work_hash_ms"] = None
+            timings["work_file_ms"] = None
+            timings["work_sqlite_ms"] = None
+            timings["work_file_branch"] = "skipped_retake" if inspected["quality_status"] == "RETAKE" else "skipped"
+        else:
+            stored = {}
+            work_ref = repo.store_image(work, task["caller_id"], stored)
+            _copy_asset_timings(timings, stored, "work")
+            work_image = {"ref": work_ref, "size": [work_w, work_h], "work_to_raw": matrix}
+        updated = time.perf_counter()
         repo.update_image_quality(image["raw_image_id"], inspected["quality_status"])
+        timings["quality_update_ms"] = elapsed_ms(updated)
+        timings["unclassified_ms"] = _unclassified(elapsed_ms(span), timings, _QUALITY_PARTS)
         images.append({
             "raw_image_id": image["raw_image_id"],
             "image_index": image["image_index"],
@@ -113,8 +298,10 @@ def stage_quality(task, repo, engines, settings, budget_ms: int) -> dict:
             "defects": inspected["defects"],
             "retake_hint": inspected["retake_hint"],
             "retake_codes": inspected["retake_codes"],
-            "work_image": {"ref": work_ref, "size": [work_w, work_h], "work_to_raw": matrix},
+            "diagnostics": inspected.get("diagnostics"),
+            "work_image": work_image,
             "normalized_raw": {"ref": image["normalized_ref"], "size": [image["width"], image["height"]]},
+            "timings_ms": timings,
         })
         if inspected["quality_status"] == "RETAKE":
             warnings.append(warning("RETAKE", inspected["retake_hint"] or "需重拍", raw_image_id=image["raw_image_id"]))
@@ -140,18 +327,36 @@ def stage_detect(task, repo, engines, settings, budget_ms: int) -> dict:
     warnings = []
     for item in quality.get("images") or []:
         if item["quality_status"] == "RETAKE":
-            outputs.append({"raw_image_id": item["raw_image_id"], "candidates": [], "skipped": "RETAKE"})
+            outputs.append({
+                "raw_image_id": item["raw_image_id"],
+                "candidates": [],
+                "skipped": "RETAKE",
+                "timings_ms": _detect_skip_timings("RETAKE"),
+            })
             continue
-        work = load_bgr(repo.asset_path(item["work_image"]["ref"], ".png"))
+        work_image = item.get("work_image") or {}
+        if not work_image.get("ref"):
+            warnings.append(warning("NO_WORK_IMAGE", "质量通过但没有工作图", raw_image_id=item["raw_image_id"]))
+            outputs.append({
+                "raw_image_id": item["raw_image_id"],
+                "candidates": [],
+                "skipped": "NO_WORK_IMAGE",
+                "timings_ms": _detect_skip_timings("NO_WORK_IMAGE"),
+            })
+            continue
+        loaded = time.perf_counter()
+        work = load_bgr(repo.asset_path(work_image["ref"], ".png"))
+        work_read_ms = elapsed_ms(loaded)
         raw_w, raw_h = item["normalized_raw"]["size"]
-        found, notes = engines.detector.detect(work, (raw_w, raw_h), item["sha256"])
+        found, notes, detect_timings = engines.detector.detect(work, (raw_w, raw_h), item["sha256"])
+        detect_timings["work_read_ms"] = work_read_ms
         fatal = next((note for note in notes if note.get("code") in _DETECTOR_FATAL), None)
         if fatal:
             return {
                 "status": "FAILED",
                 "reason": fatal["code"],
                 "warnings": notes,
-                "payload": {"images": [], "model": model},
+                "payload": {"images": [], "model": model, "timings_ms": {"images": [{**detect_timings, "raw_image_id": item["raw_image_id"]}]}},
             }
         warnings.extend(notes)
         if len(found) > settings.detect_max_candidates:
@@ -173,7 +378,15 @@ def stage_detect(task, repo, engines, settings, budget_ms: int) -> dict:
                 "stack_order": cand.get("stack_order"),
                 "sha256": item["sha256"],
             })
-        outputs.append({"raw_image_id": item["raw_image_id"], "image_index": item["image_index"], "sha256": item["sha256"], "candidates": candidates, "class_names": class_names})
+        detect_timings["candidate_count"] = len(candidates)
+        outputs.append({
+            "raw_image_id": item["raw_image_id"],
+            "image_index": item["image_index"],
+            "sha256": item["sha256"],
+            "candidates": candidates,
+            "class_names": class_names,
+            "timings_ms": detect_timings,
+        })
     return {"status": "COMPLETED", "warnings": warnings, "reason": None, "payload": {"images": outputs, "model": model}}
 
 
@@ -189,24 +402,34 @@ def stage_crop(task, repo, engines, settings, budget_ms: int) -> dict:
     labels = []
     observations = []
     pending = []
+    image_timings = []
+    scan_backend = _code_backend(engines)
     stage_started = time.perf_counter()
     for image_result in detected.get("images") or []:
-        raw_image = images[image_result["raw_image_id"]]
-        bgr = load_bgr(repo.asset_path(raw_image["normalized_ref"], ".png"))
         candidates = image_result.get("candidates") or []
+        skip_reason = image_result.get("skipped") or (None if candidates else "NO_CANDIDATES")
+        if skip_reason:
+            image_timings.append(_crop_image_timing(image_result["raw_image_id"], skip_reason=skip_reason))
+            continue
+        span = time.perf_counter()
+        raw_image = images[image_result["raw_image_id"]]
+        loaded = time.perf_counter()
+        bgr = load_bgr(repo.asset_path(raw_image["normalized_ref"], ".png"))
+        raw_load_ms = elapsed_ms(loaded)
         sha = image_result.get("sha256") or raw_image["sha256"]
         class_names = canonical_class_names(image_result.get("class_names") or _class_names(engines))
 
         def read_window(cand, enhance, _bgr=bgr, _sha=sha, _image=raw_image):
-            started = time.perf_counter()
             window = search_window(cand["polygon_raw"], _image["width"], _image["height"], geometry)
             if window is None:
-                return [], None, int((time.perf_counter() - started) * 1000)
+                return [], None, None
+            started = time.perf_counter()
             reads = engines.codes.read(_bgr, _sha, window, enhance=enhance)
             for read in reads:
                 read["read_pass"] = "retry" if enhance else "first"
-            return reads, window, int((time.perf_counter() - started) * 1000)
+            return reads, window, elapsed_ms(started)
 
+        resolved = time.perf_counter()
         image_codes, decided = resolve_image_codes(
             candidates,
             read_window,
@@ -219,35 +442,68 @@ def stage_crop(task, repo, engines, settings, budget_ms: int) -> dict:
             sha256=sha,
             remaining_ms=lambda: budget_ms - (time.perf_counter() - stage_started) * 1000,
         )
+        resolve_span = elapsed_ms(resolved)
         observations.extend(image_codes)
+        read_total = _sum_ms(
+            value
+            for cand in decided
+            for value in ((cand.get("timings_ms") or {}).get("code_read_ms"), (cand.get("timings_ms") or {}).get("code_retry_ms"))
+        )
+        code_assign_ms = round(max(0.0, resolve_span - read_total), 3)
+        occluded = time.perf_counter()
         masks = occlusion_sets(decided)
+        occlusion_ms = elapsed_ms(occluded)
         for cand in decided:
+            cand_timings = dict(cand.get("timings_ms") or {})
+            cand_timings["scan_backend"] = scan_backend
+            cand["timings_ms"] = cand_timings
             cand["raw_image_id"] = raw_image["raw_image_id"]
             cand["image_index"] = raw_image["image_index"]
             cand["sha256"] = raw_image["sha256"]
             cand["quality_status"] = quality.get(raw_image["raw_image_id"], {}).get("quality_status")
             if cand["role_status"] not in {"CONFIRMED", "UNCONFIRMED_RETRY"}:
+                _blank_crop_timings(cand_timings)
                 pending.append(cand)
                 continue
-            t0 = time.perf_counter()
+            refined_at = time.perf_counter()
             refined = refine_boundary(bgr, cand["polygon_raw"], geometry)
-            boundary_ms = int((time.perf_counter() - t0) * 1000)
+            boundary_ms = elapsed_ms(refined_at)
             polygon = refined.get("polygon_raw") or cand["polygon_raw"]
             extra = masks.get(cand["candidate_id"]) or {"occluders": [], "ambiguous": []}
+            local = None
+            regions_ms = None
             if refined.get("geometry_reason") == "WINDOW_EMPTY":
-                mask = None
-                mask_ms = 0
+                mask_ms = None
                 warped = {"crop_status": "UNAVAILABLE", "reason": "WINDOW_EMPTY"}
-                warp_ms = 0
+                warp_ms = None
             else:
-                t1 = time.perf_counter()
-                mask = build_visible_mask(raw_image["width"], raw_image["height"], polygon, extra["occluders"], extra["ambiguous"])
-                mask_ms = int((time.perf_counter() - t1) * 1000)
-                t2 = time.perf_counter()
-                warped = warp_safe_roi(bgr, polygon, mask, geometry)
-                warp_ms = int((time.perf_counter() - t2) * 1000)
-            timings = dict(cand.get("timings_ms") or {})
-            timings.update({"boundary_refine_ms": boundary_ms, "mask_build_ms": mask_ms, "crop_warp_ms": warp_ms})
+                built = time.perf_counter()
+                local = rasterize_visible_mask(
+                    raw_image["width"],
+                    raw_image["height"],
+                    polygon,
+                    extra["occluders"],
+                    extra["ambiguous"],
+                )
+                mask_ms = elapsed_ms(built)
+                warped_at = time.perf_counter()
+                if local is None:
+                    warped = {"crop_status": "UNAVAILABLE", "reason": "WINDOW_EMPTY"}
+                else:
+                    warped = warp_safe_roi(bgr, polygon, local["mask"], geometry, mask_origin=local["origin"])
+                warp_ms = elapsed_ms(warped_at)
+            visible = []
+            if local is not None:
+                traced = time.perf_counter()
+                visible = mask_regions(local["mask"], local["origin"])
+                regions_ms = elapsed_ms(traced)
+            cand_timings.update({
+                "boundary_refine_ms": boundary_ms,
+                "mask_build_ms": mask_ms,
+                "crop_warp_ms": warp_ms,
+                "visible_regions_ms": regions_ms,
+                "crop_method": warped.get("geometry_method"),
+            })
             label = {
                 **cand,
                 "polygon_raw": polygon,
@@ -258,18 +514,33 @@ def stage_crop(task, repo, engines, settings, budget_ms: int) -> dict:
                 "crop_status": warped.get("crop_status"),
                 "crop_reason": warped.get("reason"),
                 "mapping_error_px": warped.get("mapping_error_px"),
-                "visible_regions": mask_regions(mask) if mask is not None else [],
+                "visible_regions": visible,
                 "occluded_regions": [{"outer": region, "holes": []} for region in extra["occluders"]],
                 "ambiguous_regions": [{"outer": region, "holes": []} for region in extra["ambiguous"]],
-                "timings_ms": timings,
+                "timings_ms": cand_timings,
             }
             if warped.get("crop_status") == "READY":
-                label["roi_ref"] = repo.store_image(warped["image"], task["caller_id"])
-                label["safe_mask_ref"] = repo.store_image(warped["mask"], task["caller_id"])
+                roi_stored = {}
+                mask_stored = {}
+                label["roi_ref"] = repo.store_image(warped["image"], task["caller_id"], roi_stored)
+                label["safe_mask_ref"] = repo.store_image(warped["mask"], task["caller_id"], mask_stored)
                 label["roi_size_px"] = warped["roi_size_px"]
                 label["raw_to_roi"] = warped["raw_to_roi"]
                 label["roi_to_raw"] = warped["roi_to_raw"]
+                _copy_asset_timings(cand_timings, roi_stored, "roi")
+                _copy_asset_timings(cand_timings, mask_stored, "mask")
+            else:
+                _blank_asset_timings(cand_timings)
             pending.append(label)
+        image_timings.append(_crop_image_timing(
+            raw_image["raw_image_id"],
+            raw_load_ms=raw_load_ms,
+            code_assign_ms=code_assign_ms,
+            occlusion_ms=occlusion_ms,
+            scan_backend=scan_backend,
+            candidate_count=len(candidates),
+            unclassified_ms=_crop_unclassified(elapsed_ms(span), raw_load_ms, code_assign_ms, occlusion_ms, decided),
+        ))
     confirmed = [item for item in pending if item.get("role_status") in {"CONFIRMED", "UNCONFIRMED_RETRY"} and item.get("raw_image_id")]
     confirmed = sorted(confirmed, key=lambda item: (item["image_index"], polygon_bounds(item["polygon_raw"])[1], polygon_bounds(item["polygon_raw"])[0], item["candidate_id"]))
     for item in confirmed:
@@ -284,7 +555,12 @@ def stage_crop(task, repo, engines, settings, budget_ms: int) -> dict:
         "status": "COMPLETED",
         "warnings": warnings,
         "reason": None,
-        "payload": {"labels": labels, "observations": observations, "unassigned": unassigned},
+        "payload": {
+            "labels": labels,
+            "observations": observations,
+            "unassigned": unassigned,
+            "timings_ms": {"images": image_timings},
+        },
     }
 
 
@@ -310,16 +586,21 @@ def resolve_image_codes(
     collected = []
     windows = {}
     read_ms = {}
+    window_size = {}
+    first_count = {}
     decoded_first = {}
     for cand in working:
         reads, window, elapsed = read_window(cand, False)
         cid = cand["candidate_id"]
         windows[cid] = window
         read_ms[cid] = elapsed
+        window_size[cid] = _window_size(window)
+        first_count[cid] = None if window is None else len(reads)
         decoded_first[cid] = bool(reads)
         collected.extend(_stamp_pass(reads, "first"))
     first_obs = _decorate_codes(merge_codes(collected), working, cover_min, protocols, protocol_version, raw_image_id, image_index, sha256)
     retry_ms = {}
+    retry_count = {}
     retry_decoded = {}
     retry_reason = {}
     retry_reads = []
@@ -345,6 +626,7 @@ def resolve_image_codes(
         reads, _, elapsed = read_window(cand, True)
         used += 1
         retry_ms[cid] = elapsed
+        retry_count[cid] = len(reads)
         retry_decoded[cid] = bool(reads)
         retry_reason[cid] = None
         retry_reads.extend(_stamp_pass(reads, "retry"))
@@ -364,18 +646,30 @@ def resolve_image_codes(
             "first": {
                 "executed": windows.get(cid) is not None,
                 "decoded": bool(decoded_first.get(cid)),
-                "elapsed_ms": read_ms.get(cid, 0),
+                "elapsed_ms": read_ms.get(cid) if windows.get(cid) is not None else None,
                 **_attempt_view(first_obs, cid),
             },
             "retry": {
                 "executed": cid in retry_ms,
                 "decoded": bool(retry_decoded.get(cid)),
                 "reason": retry_reason.get(cid),
-                "elapsed_ms": retry_ms.get(cid, 0),
+                "elapsed_ms": retry_ms.get(cid) if cid in retry_ms else None,
                 **(_attempt_view(observations, cid) if cid in retry_ms else {}),
             },
         }
-        cand["timings_ms"] = {"code_read_ms": read_ms.get(cid, 0), "code_retry_ms": retry_ms.get(cid, 0)}
+        cand["timings_ms"] = {
+            "code_read_ms": read_ms.get(cid) if windows.get(cid) is not None else None,
+            "code_retry_ms": retry_ms.get(cid) if cid in retry_ms else None,
+            "window_size": window_size.get(cid),
+            "first_reads": first_count.get(cid) if windows.get(cid) is not None else None,
+            "retry_reads": retry_count.get(cid) if cid in retry_ms else None,
+            "retry_skip_reason": retry_reason.get(cid),
+            "boundary_refine_ms": None,
+            "mask_build_ms": None,
+            "crop_warp_ms": None,
+            "visible_regions_ms": None,
+            "crop_method": None,
+        }
     decided = assign_roles(working, observations, class_names=class_names)
     for code in observations:
         owner_id = code.get("owner_candidate_id")
@@ -794,7 +1088,6 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
                     obs["dispatch_state"] = "SKIPPED"
             continue
         call_box: dict[str, Any] = {}
-        hard_ms = getattr(settings, "vlm_hard_limit_ms", 2000)
 
         def runner(label=label, missing=missing, call_box=call_box, remaining_ms=remaining_ms):
             doc = documents_ocr.get(label["label_id"]) or {}
@@ -835,7 +1128,7 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
                 "roi_to_raw": label.get("roi_to_raw"),
                 "visible_regions": label.get("visible_regions"),
                 "occluded_regions": label.get("occluded_regions"),
-                "max_inference_ms": min(hard_ms, remaining_ms),
+                "max_inference_ms": remaining_ms,
                 "call_budget_ms": call_box.get("budget_ms"),
                 "cancel": call_box.get("cancel"),
             })
@@ -852,7 +1145,7 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
                 "priority": 1,
                 "remaining_ms": remaining_ms,
                 "deadline_perf": deadline,
-                "max_inference_ms": min(hard_ms, remaining_ms),
+                "max_inference_ms": remaining_ms,
                 "call_box": call_box,
             },
             runner,

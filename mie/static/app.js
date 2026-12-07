@@ -63,6 +63,7 @@ const state = {
   labelId: null,
   view: "raw",
   tab: "summary",
+  clientTiming: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -612,6 +613,7 @@ function summaryBlocks() {
     ["状态", stageStatus[0], stageStatus[1]],
     ["耗时", fmtMs(stageElapsed(state.stage, stage)) || "\u2014"],
     ["说明", reasonText(stage?.reason)],
+    ...clientTimingRows(),
   ])}</section>`);
 
   const extra = [];
@@ -627,6 +629,8 @@ function summaryBlocks() {
 
   const detected = detectRows();
   if (detected) blocks.push(detected);
+  const quality = qualityRows();
+  if (quality) blocks.push(quality);
   blocks.push(fieldBlocks());
   const checks = layoutRows();
   if (checks) blocks.push(checks);
@@ -636,6 +640,31 @@ function summaryBlocks() {
   }
 
   return blocks.join("");
+}
+
+function clientTimingRows() {
+  const timing = state.clientTiming;
+  if (!timing || timing.stageId !== state.stage) return [];
+  const text = (value) => (value == null ? "—" : `${Math.round(value)} ms`);
+  return [
+    ["点击到状态", text(timing.statusMs)],
+    ["点击到裁剪图", text(timing.roiMs)],
+  ];
+}
+
+function qualityRows() {
+  if (state.stage !== "QUALITY") return "";
+  const images = (state.stages.find((item) => item.stage_id === "QUALITY")?.outputs?.images || []).filter(sameImage);
+  if (!images.length) return "";
+  const body = images
+    .map((item) => {
+      const hint = item.retake_hint || item.diagnostics?.recompute_reason || item.diagnostics?.source || "—";
+      const work = item.work_image?.ref ? "工作图已保存" : "工作图未保存";
+      const defects = (item.defects || []).map((defect) => defect.code).join("、") || "无缺陷";
+      return `<li class="fld"><span class="fk">${esc(item.quality_status || "—")}</span><span class="fv">${esc(hint)} · ${work}</span><span class="fc">${esc(defects)}</span></li>`;
+    })
+    .join("");
+  return `<section class="sec"><h2>图片质量</h2><ul class="fields">${body}</ul></section>`;
 }
 
 function detectRows() {
@@ -866,7 +895,14 @@ async function refresh() {
     STAGES = snapshot.catalog.map((item) => [item.stage_id, item.name]);
   }
   state.task = task;
+  if (state.clientTiming && state.clientTiming.statusMs == null) {
+    state.clientTiming.statusMs = performance.now() - state.clientTiming.click;
+  }
   await loadBlobs();
+  if (state.clientTiming && state.clientTiming.roiMs == null) {
+    const ready = cropLabels().some((label) => label.roi_ref && state.blobs[label.roi_ref]);
+    if (ready) state.clientTiming.roiMs = performance.now() - state.clientTiming.click;
+  }
   renderRail();
   renderSummary();
   renderLabels();
@@ -926,6 +962,7 @@ async function receive() {
 
 async function runStage(stageId, rerun) {
   const row = state.stages.find((item) => item.stage_id === stageId);
+  state.clientTiming = { stageId, click: performance.now(), statusMs: null, roiMs: null };
   flash(`正在执行：${titleOf(stageId)}`);
   await api(`/v1/tasks/${state.taskId}/stages/${stageId}/execute`, {
     method: "POST",
@@ -948,6 +985,7 @@ $("files").addEventListener("change", async (event) => {
 $("receive").addEventListener("click", () => receive().catch((error) => flash(error.message, true)));
 $("clear-run").addEventListener("click", () => clearLastRun());
 $("run-all").addEventListener("click", () => {
+  state.clientTiming = { stageId: "FINALIZE", click: performance.now(), statusMs: null, roiMs: null };
   flash("正在执行全流程");
   api(`/v1/tasks/${state.taskId}/run-all`, { method: "POST" })
     .then(() => {

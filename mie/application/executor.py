@@ -5,7 +5,7 @@ import time
 
 from mie.application.project import current_task_view, seal_published_timing
 from mie.application.stages import run_stage
-from mie.domain.common import RUN_ORDER, STAGE_PREREQUISITES, SUCCESS_STAGE, ApiError, new_id, warning
+from mie.domain.common import RUN_ORDER, STAGE_PREREQUISITES, SUCCESS_STAGE, ApiError, elapsed_ms, new_id, warning
 
 
 def execute_stage(
@@ -74,7 +74,10 @@ def execute_stage(
         fresh = repo.get_task(task_id, caller_id)
         try:
             result = run_stage(stage_id, fresh, repo, engines, settings, budget)
+            persisted = time.perf_counter()
             repo.finish_stage(task_id, stage_id, stage["stage_revision"], token, result)
+            if result.get("output_ref"):
+                repo.annotate_stage_timing(result["output_ref"], {"persist_status_ms": elapsed_ms(persisted)})
             refresh_ready(repo, task_id)
             if stage_id == "FINALIZE" and result.get("status") == "COMPLETED":
                 seal_published_timing(repo, task_id)

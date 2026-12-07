@@ -1,4 +1,4 @@
-from mie.application.project import _supplier_fields, present_response, project_response, slim_order, text_regions_of
+from mie.application.project import _supplier_fields, current_task_view, present_response, project_response, slim_order, text_regions_of
 from mie.domain.common import STAGE_CATALOG, STAGE_IDS
 from mie.imaging.geometry import reading_quad
 
@@ -138,6 +138,80 @@ def test_final_images_list_each_ready_crop_instead_of_the_source_sheet():
     assert [item["source"] for item in body["tpx_label"]] == ["stk", "ppr"]
 
 
+def test_manual_steps_keep_the_final_shape_and_add_one_timing_node():
+    sheet = {"raw_image_id": "IMG-1", "image_index": 0, "width": 1600, "height": 1200}
+    task = {
+        "task_id": "T1",
+        "status": "PROCESSING",
+        "run_mode": "manual",
+        "config": {},
+        "profile_snapshot": {"business": {"required_supplier_fields": ["material_name"]}},
+    }
+    repo = _StepRepo([sheet])
+    repo.finish("QUALITY", {"images": [{"raw_image_id": "IMG-1", "quality_status": "PASS"}]}, 40)
+    quality = current_task_view(task, repo)
+    assert quality["task_status"] == "PROCESSING"
+    assert quality["verification_status"] is None
+    assert quality["order_verification"] is None
+    assert quality["supplier_label"] == []
+    assert quality["tpx_label"] == []
+    assert "raw_image_id" not in quality
+    assert quality["images"] == [{
+        "image_index": 0,
+        "raw_image_id": "IMG-1",
+        "label-type": None,
+        "processing_status": "PROCESSING",
+        "width": 1600,
+        "height": 1200,
+    }]
+    assert [item["stage_id"] for item in quality["process_info"]["stages"]] == ["QUALITY"]
+    assert quality["process_info"]["stages"][0]["elapsed_ms"] == 40
+    assert quality["process_info"]["total_time_ms"] is None
+    assert quality["process_info"]["timing_mode"] == "manual_stage_sum"
+
+    repo.finish("DETECT", {"images": [{"candidates": [{"candidate_id": "C-DETECT"}]}]}, 15)
+    detected = current_task_view(task, repo)
+    assert [item["stage_id"] for item in detected["process_info"]["stages"]] == ["QUALITY", "DETECT"]
+    assert detected["process_info"]["stages"][0]["elapsed_ms"] == 40
+    assert detected["images"] == quality["images"]
+    assert detected["supplier_label"] == []
+    assert "C-DETECT" not in str(detected)
+
+    repo.finish("CROP", {"labels": [_crop("L-001", "supplier", [480, 320])]}, 8)
+    cropped = current_task_view(task, repo)
+    assert [item["stage_id"] for item in cropped["process_info"]["stages"]] == ["QUALITY", "DETECT", "CROP"]
+    assert cropped["images"][0]["label_id"] == "L-001"
+    assert cropped["images"][0]["label-type"] == "supplier"
+    assert (cropped["images"][0]["width"], cropped["images"][0]["height"]) == (480, 320)
+    assert cropped["images"][0]["processing_status"] == "PROCESSING"
+    assert cropped["supplier_label"] == []
+    assert cropped["process_info"]["stages"][0]["elapsed_ms"] == 40
+
+    repo.finish("VERIFY", {
+        "resolved": {"L-001": [{
+            "key": "material_name",
+            "status": "RECOGNIZED",
+            "value": "佛手",
+            "confidence": 0.9,
+            "source": "UIE",
+            "candidates": [],
+        }]},
+        "verification": {
+            "verification_status": "REVIEW",
+            "order_verification": {"material": {"status": "REVIEW"}, "batch": {"status": "SKIPPED"}},
+        },
+        "codes": [],
+    }, 12)
+    verified = current_task_view(task, repo)
+    assert [item["stage_id"] for item in verified["process_info"]["stages"]] == ["QUALITY", "DETECT", "CROP", "VERIFY"]
+    assert verified["supplier_label"][0]["label_info"][0]["value"] == "佛手"
+    assert verified["verification_status"] == "REVIEW"
+    assert verified["images"][0]["label_id"] == "L-001"
+    assert verified["images"][0]["processing_status"] == "COMPLETE"
+    assert verified["process_info"]["total_time_ms"] is None
+    assert verified["task_status"] == "PROCESSING"
+
+
 def test_final_images_stay_the_source_sheets_when_nothing_was_cropped():
     sheet = {"raw_image_id": "IMG-1", "image_index": 0, "width": 1600, "height": 1200}
     body = project_response(_task(), _Repo([sheet], {"CROP": {"labels": []}}), run_mode="manual")
@@ -168,6 +242,38 @@ def _task():
         "config": {},
         "profile_snapshot": {"business": {}},
     }
+
+
+class _StepRepo:
+    def __init__(self, images):
+        self.images = images
+        self.payloads = {}
+        self.stages = {}
+
+    def list_images(self, task_id):
+        return self.images
+
+    def latest_stage(self, task_id, stage_id):
+        return self.stages.get(stage_id)
+
+    def read_json(self, ref):
+        return {"payload": self.payloads.get(ref) or {}}
+
+    def list_stages(self, task_id):
+        return list(self.stages.values())
+
+    def latest_result(self, task_id):
+        return None
+
+    def finish(self, stage_id, payload, execution_ms, queue_ms=0):
+        self.payloads[stage_id] = payload
+        self.stages[stage_id] = {
+            "stage_id": stage_id,
+            "status": "COMPLETED",
+            "output_ref": stage_id,
+            "execution_ms": execution_ms,
+            "queue_ms": queue_ms,
+        }
 
 
 class _Repo:

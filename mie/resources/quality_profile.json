@@ -1,10 +1,21 @@
 {
   "version": "quality-demo-1",
+  "metric_mode": "full",
   "metric_size": 960,
   "focus_roi": [0.12, 0.12, 0.88, 0.88],
   "blur_floor": 12.0,
   "bright_clip_fraction": 0.45,
   "dark_clip_fraction": 0.45,
   "glare_region_limit": 0.28,
-  "retake_evidence_rules": ["SEVERE_BLUR", "SEVERE_EXPOSURE", "REQUIRED_REGION_OUT_OF_FRAME"]
+  "retake_evidence_rules": ["SEVERE_BLUR", "SEVERE_EXPOSURE", "REQUIRED_REGION_OUT_OF_FRAME"],
+  "tiered": {
+    "calibrated": false,
+    "min_long_side": 960,
+    "min_short_side": 64,
+    "confirm_retake_full": true,
+    "blur_pass": null,
+    "blur_floor": null,
+    "glare_pass": null,
+    "glare_limit": null
+  }
 }

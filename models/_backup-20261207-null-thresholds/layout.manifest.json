@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "release_id": "layout-20f148bc2e88",
+  "model_sha256": "61796067e71ac09406af90657bb8d2d660e76f0b3137ea488aa09f20a6852e65",
+  "model_file": "layout.onnx",
+  "preprocess_version": "layout-raster-v1",
+  "inputs": {
+    "label_image": [
+      1,
+      1,
+      128,
+      256
+    ],
+    "ocr_map": [
+      1,
+      1,
+      128,
+      256
+    ]
+  },
+  "outputs": {
+    "layout_supported_logit": [
+      1,
+      1
+    ],
+    "structure_complete_logit": [
+      1,
+      1
+    ]
+  },
+  "compatibility": {
+    "ocr_signatures": [
+      "paddleocr-site-v1"
+    ],
+    "geometry_profile_versions": [
+      "geometry-demo-1"
+    ]
+  },
+  "thresholds": null,
+  "enforce_allowed": false,
+  "dataset_digest": "20f148bc2e88fa0f6968720086f0844e33b4e88540921f210ec5129730602ac0",
+  "calibration_digest": "017645da0a52a4b31495c3eda0329c44a5c3381e95fa05226314b07848c16ea8",
+  "seed": 20261204
+}

@@ -3,12 +3,13 @@ from __future__ import annotations
 import base64
 import json
 import threading
+import time
 from typing import Any, Callable
 
 import cv2
 import numpy as np
 
-from mie.domain.common import new_id, sha256_bytes, utc_now, warning
+from mie.domain.common import elapsed_ms, new_id, sha256_bytes, utc_now, warning
 from mie.imaging.geometry import apply_polygon, invert_affine, letterbox_params, work_matrix
 from mie.imaging.labels import canonical_class_names, canonical_role
 
@@ -130,22 +131,53 @@ class Detector:
         work_bgr: np.ndarray,
         raw_size: tuple[int, int],
         _sha256: str,
-    ) -> tuple[list[dict], list[dict]]:
+    ) -> tuple[list[dict], list[dict], dict]:
         self.calls += 1
+        timings = _blank_detect_timings()
+        timings["provider"] = self._provider()
+        if self._manifest.get("input_size"):
+            timings["input_size"] = int(self._manifest["input_size"])
         if self.fault:
-            return [], [warning(self.fault["code"], self.fault["message"])]
+            timings["skipped_reason"] = self.fault["code"]
+            return [], [warning(self.fault["code"], self.fault["message"])], timings
         if self._session is None:
-            return [], [warning("DETECTOR_MODEL_MISSING", "未找到 best.onnx，本图没有检测候选")]
+            timings["skipped_reason"] = "DETECTOR_MODEL_MISSING"
+            return [], [warning("DETECTOR_MODEL_MISSING", "未找到 best.onnx，本图没有检测候选")], timings
         try:
-            return self._run_onnx(work_bgr, raw_size), []
+            found = self._run_onnx(work_bgr, raw_size, timings)
         except DetectorFault as exc:
-            return [], [warning(exc.code, exc.message)]
+            timings["skipped_reason"] = exc.code
+            return [], [warning(exc.code, exc.message)], timings
+        timings["candidate_count"] = len(found)
+        timings["provider"] = self._provider()
+        return found, [], timings
 
-    def _run_onnx(self, work_bgr: np.ndarray, raw_size: tuple[int, int]) -> list[dict]:
+    def _provider(self) -> str:
+        session = self._session
+        if session is None:
+            return self.backend
+        try:
+            providers = session.get_providers()
+        except Exception:
+            return self.backend
+        return providers[0] if providers else self.backend
+
+    def _run_onnx(self, work_bgr: np.ndarray, raw_size: tuple[int, int], timings: dict) -> list[dict]:
         size = int(self._manifest["input_size"])
+        timings["input_size"] = size
+        started = time.perf_counter()
         blob, scale, pad_x, pad_y = _letterbox_blob(work_bgr, size)
-        with self._lock:
+        timings["preprocess_ms"] = elapsed_ms(started)
+        waited = time.perf_counter()
+        self._lock.acquire()
+        try:
+            timings["inference_lock_wait_ms"] = elapsed_ms(waited)
+            ran = time.perf_counter()
             outputs = self._session.run(None, {self._session.get_inputs()[0].name: blob})
+            timings["session_run_ms"] = elapsed_ms(ran)
+        finally:
+            self._lock.release()
+        started = time.perf_counter()
         expected = 6 if self._manifest.get("embedded_nms") else 4 + len(self._manifest["classes"])
         rows = _prediction_rows(outputs[0], expected)
         if rows is None:
@@ -175,6 +207,8 @@ class Detector:
                 "class_name": name,
                 "class_id": class_id,
             })
+        timings["postprocess_ms"] = elapsed_ms(started)
+        timings["candidate_count"] = len(candidates)
         return candidates
 
 
@@ -189,6 +223,10 @@ class CodeReader:
             self._zxing = zxingcpp
         except Exception:
             self._zxing = None
+
+    @property
+    def backend(self) -> str:
+        return "zxing" if self._zxing is not None else "opencv-qr"
 
     def read(self, raw_bgr: np.ndarray, sha256: str, window: tuple[int, int, int, int] | None, *, enhance: bool = False) -> list[dict]:
         self.calls += 1
@@ -597,7 +635,6 @@ class VlmScheduler:
 
     def submit(self, spec: dict, runner: Callable[[], Any]) -> dict:
         reserve_s = getattr(self.settings, "commit_reserve_ms", 70) / 1000
-        hard_s = getattr(self.settings, "vlm_hard_limit_ms", 2000) / 1000
         now = _now()
         deadline = spec.get("deadline_perf")
         if not isinstance(deadline, (int, float)):
@@ -650,7 +687,7 @@ class VlmScheduler:
                 done.set()
                 return
             try:
-                call_budget = min(hard_s, deadline - _now() - reserve_s)
+                call_budget = deadline - _now() - reserve_s
                 if call_budget < 0.05:
                     box["error"] = "budget"
                     return
@@ -895,6 +932,20 @@ def _enhance_code_window(crop: np.ndarray) -> np.ndarray:
     tile = max(1, min(8, height, width))
     equalized = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(tile, tile)).apply(gray)
     return cv2.cvtColor(equalized, cv2.COLOR_GRAY2BGR)
+
+
+def _blank_detect_timings() -> dict:
+    return {
+        "work_read_ms": None,
+        "preprocess_ms": None,
+        "inference_lock_wait_ms": None,
+        "session_run_ms": None,
+        "postprocess_ms": None,
+        "provider": None,
+        "input_size": None,
+        "candidate_count": 0,
+        "skipped_reason": None,
+    }
 
 
 def _letterbox_blob(image: np.ndarray, size: int):
@@ -1206,13 +1257,14 @@ def _call_vlm_http(settings, spec: dict) -> tuple[list[dict], list[dict]]:
 
     if not spec.get("image_base64"):
         return [], [warning("VLM_IMAGE_MISSING", "字段补读没有安全区域图片，已取消调用")]
-    hard_ms = int(getattr(settings, "vlm_hard_limit_ms", 2000) or 2000)
-    budget_ms = spec.get("call_budget_ms") or spec.get("max_inference_ms") or hard_ms
+    budget_ms = spec.get("call_budget_ms")
+    if budget_ms is None:
+        budget_ms = spec.get("max_inference_ms")
     try:
-        budget_ms = int(budget_ms)
+        budget_ms = None if budget_ms is None else int(budget_ms)
     except (TypeError, ValueError):
-        budget_ms = hard_ms
-    timeout = max(0.2, min(hard_ms, budget_ms) / 1000)
+        budget_ms = None
+    timeout = None if budget_ms is None else max(0.2, budget_ms / 1000)
     try:
         response = _post_vlm(
             settings.vlm_base_url.rstrip("/") + "/v1/chat/completions",

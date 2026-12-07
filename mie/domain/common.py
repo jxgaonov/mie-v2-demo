@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -138,6 +139,11 @@ def canonical_json(payload: dict) -> str:
 
 def digest_of(payload: dict) -> str:
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def elapsed_ms(started: float) -> float:
+    """perf_counter 间隔，保留毫秒小数。未运行的计时不要写成 0。"""
+    return round((time.perf_counter() - started) * 1000.0, 3)
 
 
 def freeze(obj: Any) -> Any:

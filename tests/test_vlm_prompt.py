@@ -528,6 +528,95 @@ def test_http_failures_keep_their_own_reasons(monkeypatch):
         raise AssertionError("404 should stay a model failure")
 
 
+def test_slow_vlm_inside_the_stage_budget_is_not_a_two_second_timeout(tmp_path, monkeypatch):
+    """阶段预算还够时，超过 2 秒才返回的补读不能显示成「补证超时 · TIMED_OUT」。"""
+    import httpx
+
+    from mie.adapters import FixtureCatalog, GpuScheduler, VlmEngine, VlmScheduler
+    from mie.application.stages import stage_field_vlm
+    from mie.persistence import Database, Repository
+
+    db = Database(tmp_path / "mie.sqlite")
+    db.migrate()
+    store = Repository(db, tmp_path / "assets", tmp_path / "tasks")
+    settings = Settings(
+        commit_reserve_ms=0,
+        vlm_hard_limit_ms=2000,
+        vlm_base_url="http://127.0.0.1:9",
+        vlm_model="qwen2.5vl:7b",
+        gpu_max_running=1,
+    )
+    seen = {}
+
+    def post(url, payload, timeout, cancel=None):
+        seen["timeout"] = timeout
+        if timeout is not None and timeout <= 2.05:
+            raise httpx.TimeoutException("read timed out")
+        request = httpx.Request("POST", url)
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": '{"fields": []}'}}]},
+            request=request,
+        )
+
+    monkeypatch.setattr("mie.adapters._post_vlm", post)
+    monkeypatch.setattr(
+        "mie.application.stages.load_bgr",
+        lambda path: np.zeros((8, 8, 3), dtype=np.uint8),
+    )
+    label = {
+        "label_id": "L1",
+        "raw_image_id": "R1",
+        "role": "supplier",
+        "crop_status": "READY",
+        "quality_status": "PASS",
+        "polygon_raw": [[0, 0], [40, 0], [40, 20], [0, 20]],
+        "sha256": "abc",
+        "roi_ref": "roi",
+    }
+    route = {"entry": "VLM", "vlm_fields": ["batch_no"], "vlm_reason": "GATE_FAILED"}
+
+    class StageRepo:
+        def latest_stage(self, task_id, stage_id):
+            if stage_id in {"EXTRACT", "OCR", "CROP"}:
+                return {"stage_revision": 1, "output_ref": stage_id}
+            return {"stage_revision": 1}
+
+        def read_json(self, ref):
+            if ref == "EXTRACT":
+                return {"payload": {"labels": [{"label_id": "L1", "raw_image_id": "R1", "route": route, "candidates": []}]}}
+            if ref == "OCR":
+                return {"payload": {"documents": [{"label_id": "L1", "blocks": [{"block_id": "B1", "text": "批号", "confidence": 0.9}]}]}}
+            if ref == "CROP":
+                return {"payload": {"labels": [label]}}
+            return {}
+
+        def asset_path(self, ref, suffix):
+            return "roi.png"
+
+        def next_counter(self, task_id, kind):
+            return 1
+
+    engines = type("E", (), {
+        "vlm": VlmEngine(settings, FixtureCatalog()),
+        "vlm_sched": VlmScheduler(store, GpuScheduler(1), settings),
+    })()
+    task = {
+        "task_id": "T",
+        "config": {"enable_vlm_fallback": True},
+        "run_attempt": 1,
+        "profile_snapshot": {
+            "server": {"enable_vlm_fallback_server": True},
+            "business": {"required_supplier_fields": ["batch_no"], "recognition_fallback_fields": ["batch_no"]},
+        },
+    }
+    done = stage_field_vlm(task, StageRepo(), engines, settings, 8000)
+    plan = next(item for item in done["payload"]["observations"] if item.get("selected"))
+    assert seen.get("timeout", 0) > 2.05, seen
+    assert plan["dispatch_state"] == "DONE", plan
+    assert plan["outcome"] != "VLM_TIMEOUT", plan
+
+
 def test_comparison_record_marks_held_out_metrics_pending():
     record = comparison_record()
     assert set(record["groups"]) == {"A", "B", "C"}

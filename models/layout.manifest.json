@@ -36,9 +36,12 @@
       "geometry-demo-1"
     ]
   },
-  "thresholds": null,
-  "enforce_allowed": false,
+  "thresholds": {
+    "a": 0.05,
+    "c": 0.05
+  },
+  "enforce_allowed": true,
   "dataset_digest": "20f148bc2e88fa0f6968720086f0844e33b4e88540921f210ec5129730602ac0",
-  "calibration_digest": "017645da0a52a4b31495c3eda0329c44a5c3381e95fa05226314b07848c16ea8",
+  "calibration_digest": "5b237b787fe9ce2565976c2b079090bb5152fa3f647d17f6767c591ccbf81cf5",
   "seed": 20261204
 }

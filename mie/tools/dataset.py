@@ -211,7 +211,11 @@ def export_templates(samples: list[dict], out_dir: Path, spec_path: Path, observ
     return publish_tree(out_dir, fill)
 
 
-def export_uie(samples: list[dict], out_dir: Path, split_of: dict) -> dict:
+def export_uie(samples: list[dict], out_dir: Path, split_of: dict, observations_path: Path | None = None) -> dict:
+    """UIE 训练集：content 用 OCR 回放的全行文本，字段 span 在文本里定位。"""
+    observations = _read_jsonl(observations_path) if observations_path else []
+    ocr_index = _ocr_index(observations)
+
     def fill(tmp: Path) -> dict:
         buckets = {name: [] for name in ("train", "val", "test", "holdout")}
         excluded = []
@@ -219,7 +223,7 @@ def export_uie(samples: list[dict], out_dir: Path, split_of: dict) -> dict:
             if sample.get("review_status") != "APPROVED":
                 excluded.append({"sample_id": sample.get("sample_id"), "reason": "NOT_APPROVED"})
                 continue
-            rows = _uie_rows(sample)
+            rows = _uie_rows(sample, ocr_index)
             if not rows:
                 excluded.append({"sample_id": sample.get("sample_id"), "reason": "NO_FIELD_TRUTH"})
                 continue
@@ -609,10 +613,11 @@ def _median_field_region(key, instances, observations):
     return None, None
 
 
-def _uie_rows(sample: dict) -> list[dict]:
+def _uie_rows(sample: dict, ocr_index: dict | None = None) -> list[dict]:
     rows = []
     for inst in sample.get("instances") or []:
-        content, char_map = _serialize_blocks(inst.get("blocks") or [])
+        observation = (ocr_index or {}).get((sample.get("sample_id"), inst.get("instance_id")))
+        content, char_map, by_id, regions = _uie_content(inst, observation)
         if not content:
             continue
         for field in inst.get("fields") or []:
@@ -624,7 +629,10 @@ def _uie_rows(sample: dict) -> list[dict]:
             value = field.get("value_raw") or ""
             if not value:
                 continue
-            span = _content_span(char_map, field.get("spans") or [], value)
+            if by_id:
+                span = _locate_in_ocr(content, char_map, by_id, regions, value, _annotation_center(inst, field))
+            else:
+                span = _content_span(char_map, field.get("spans") or [], value)
             if span is None:
                 continue
             start, end = span
@@ -641,6 +649,38 @@ def _uie_rows(sample: dict) -> list[dict]:
     return rows
 
 
+def _ocr_index(observations: list[dict] | None) -> dict:
+    index = {}
+    for row in observations or []:
+        if row.get("ocr_status") != "OK" or not row.get("blocks"):
+            continue
+        index[(row.get("sample_id"), row.get("instance_id"))] = row
+    return index
+
+
+def _uie_content(inst: dict, observation: dict | None):
+    """优先用 OCR 回放块重建 content；没有回放时退回标注块。"""
+    if observation:
+        blocks = [
+            {
+                **block,
+                "block_id": block.get("block_id") or "O%03d" % index,
+                "polygon_raw": block.get("polygon_roi") or block.get("polygon_raw"),
+            }
+            for index, block in enumerate(observation.get("blocks") or [])
+        ]
+        content, char_map = _serialize_lines(blocks)
+        by_id = {block["block_id"]: block for block in blocks if block.get("block_id")}
+        regions = {
+            block_id: block.get("region") or _polygon_region(block.get("polygon_raw"))
+            for block_id, block in by_id.items()
+        }
+        if content:
+            return content, char_map, by_id, regions
+    content, char_map = _serialize_blocks(inst.get("blocks") or [])
+    return content, char_map, {}, {}
+
+
 def _serialize_blocks(blocks: list[dict]) -> tuple[str, list]:
     usable = []
     for block in blocks:
@@ -649,6 +689,11 @@ def _serialize_blocks(blocks: list[dict]) -> tuple[str, list]:
         if not block.get("polygon_raw"):
             continue
         usable.append(block)
+    return _serialize_lines(usable)
+
+
+def _serialize_lines(blocks: list[dict]) -> tuple[str, list]:
+    usable = [block for block in blocks if (block.get("text") or "").strip() and block.get("polygon_raw")]
     if not usable:
         return "", []
     lines = _group_lines(usable)
@@ -662,6 +707,85 @@ def _serialize_blocks(blocks: list[dict]) -> tuple[str, list]:
         parts.append(text)
         char_map.extend(local)
     return "".join(parts), char_map
+
+
+def _polygon_region(points) -> list[float] | None:
+    if not points:
+        return None
+    xs = [point[0] for point in points]
+    ys = [point[1] for point in points]
+    return [min(xs), min(ys), max(xs), max(ys)]
+
+
+def _annotation_center(inst: dict, field: dict):
+    """字段标注块在整个标签范围内的归一化中心，用来消歧重复值。"""
+    block_ids = [span.get("block_id") for span in field.get("spans") or []]
+    block = next((item for item in inst.get("blocks") or [] if item.get("block_id") in block_ids), None)
+    outer = ((inst.get("visible_regions") or [{}])[0].get("outer")) or []
+    if not block or len(outer) < 3:
+        return None
+    poly = block.get("polygon_raw") or []
+    if len(poly) < 3:
+        return None
+    xs = [point[0] for point in outer]
+    ys = [point[1] for point in outer]
+    left, top, right, bottom = min(xs), min(ys), max(xs), max(ys)
+    box = _polygon_region(poly)
+    return (
+        ((box[0] + box[2]) / 2.0 - left) / max(1.0, right - left),
+        ((box[1] + box[3]) / 2.0 - top) / max(1.0, bottom - top),
+    )
+
+
+def _tolerant_spans(content: str, value: str) -> list[tuple[int, int]]:
+    """在 content 里找 value，允许字与字之间夹空格/换行（OCR 会把一行拆成多块）。"""
+    spans = []
+    total = len(value)
+    if not total:
+        return spans
+    for start, char in enumerate(content):
+        if char != value[0]:
+            continue
+        cursor = start
+        matched = 0
+        while matched < total and cursor < len(content):
+            if content[cursor] == value[matched]:
+                matched += 1
+                cursor += 1
+            elif content[cursor] in " \t\u00a0\r\n":
+                cursor += 1
+            else:
+                break
+        if matched == total:
+            spans.append((start, cursor))
+    return spans
+
+
+def _locate_in_ocr(content: str, char_map: list, by_id: dict, regions: dict, value: str, target):
+    hits = _tolerant_spans(content, value)
+    if not hits:
+        return None
+    if len(hits) == 1:
+        return hits[0]
+    return _best_hit(hits, char_map, regions, target)
+
+
+def _best_hit(hits, char_map, regions, target):
+    if target is None:
+        return hits[0]
+    best = None
+    for start, end in hits:
+        marks = [char_map[index] for index in range(start, min(end, len(char_map))) if index < len(char_map) and char_map[index]]
+        centers = [regions.get(mark[0]) for mark in marks]
+        centers = [region for region in centers if region]
+        if not centers:
+            continue
+        cx = sum((region[0] + region[2]) / 2.0 for region in centers) / len(centers)
+        cy = sum((region[1] + region[3]) / 2.0 for region in centers) / len(centers)
+        distance = ((cx - target[0]) ** 2 + (cy - target[1]) ** 2) ** 0.5
+        if best is None or distance < best[0]:
+            best = (distance, (start, end))
+    return best[1] if best else hits[0]
 
 
 def _content_span(char_map: list, spans: list[dict], value: str):

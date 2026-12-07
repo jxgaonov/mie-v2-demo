@@ -12,6 +12,7 @@ from mie.imaging.geometry import (
     clip_box,
     identity,
     invert_homography,
+    multiply,
     point_in_polygon,
     polygon_area,
     polygon_bounds,
@@ -20,6 +21,9 @@ from mie.imaging.geometry import (
     scale_matrix,
     translate_matrix,
 )
+
+# 插值需要邻域像素。局部窗口比标签外接框多留这一圈，窗口外仍用中性背景。
+CROP_SAMPLE_MARGIN = 2
 
 # 训练名和角色名。清单可以写标注时的类名，角色判定只看右侧的规范名。
 _ROLE_BY_CLASS = {
@@ -249,14 +253,70 @@ def build_visible_mask(
     return mask
 
 
-def _fill(mask: np.ndarray, polygon: Sequence[Sequence[float]], value: int) -> None:
+def label_sample_window(
+    polygon: Sequence[Sequence[float]],
+    width: int,
+    height: int,
+    margin: int,
+) -> tuple[int, int, int, int] | None:
+    """覆盖取整后的顶点和浮点外接框，避免局部掩码少画或多画一行。"""
+    if len(polygon) < 1 or width <= 0 or height <= 0:
+        return None
+    x1, y1, x2, y2 = polygon_bounds(polygon)
+    tight = clip_box(x1 - margin, y1 - margin, x2 + margin, y2 + margin, width, height)
+    xs = [int(round(float(point[0]))) for point in polygon]
+    ys = [int(round(float(point[1]))) for point in polygon]
+    left = max(0, min(xs) - margin)
+    top = max(0, min(ys) - margin)
+    right = min(width, max(xs) + 1 + margin)
+    bottom = min(height, max(ys) + 1 + margin)
+    if tight is not None:
+        left = min(left, tight[0])
+        top = min(top, tight[1])
+        right = max(right, tight[2])
+        bottom = max(bottom, tight[3])
+    if right <= left or bottom <= top:
+        return None
+    return left, top, right, bottom
+
+
+def rasterize_visible_mask(
+    width: int,
+    height: int,
+    polygon: Sequence[Sequence[float]],
+    occluders: list[Sequence[Sequence[float]]] | None = None,
+    ambiguous: list[Sequence[Sequence[float]]] | None = None,
+    *,
+    margin: int = CROP_SAMPLE_MARGIN,
+) -> dict | None:
+    """在标签附近栅格化可见掩码。顶点先按整图规则取整，再减去窗口原点。"""
+    window = label_sample_window(polygon, width, height, margin)
+    if window is None:
+        return None
+    left, top, right, bottom = window
+    mask = np.zeros((bottom - top, right - left), np.uint8)
+    _fill(mask, polygon, 255, left, top)
+    for other in occluders or []:
+        _fill(mask, other, 0, left, top)
+    for other in ambiguous or []:
+        _fill(mask, other, 0, left, top)
+    return {"mask": mask, "origin": (left, top), "window": window}
+
+
+def _fill(mask: np.ndarray, polygon: Sequence[Sequence[float]], value: int, origin_x: int = 0, origin_y: int = 0) -> None:
     if len(polygon) < 3:
         return
-    pts = np.array([[int(round(p[0])), int(round(p[1]))] for p in polygon], dtype=np.int32)
+    pts = np.array(
+        [[int(round(p[0])) - origin_x, int(round(p[1])) - origin_y] for p in polygon],
+        dtype=np.int32,
+    )
     cv2.fillPoly(mask, [pts], int(value))
 
 
-def mask_regions(mask: np.ndarray) -> list[dict]:
+def mask_regions(mask: np.ndarray, origin: Sequence[int] = (0, 0)) -> list[dict]:
+    if mask.size == 0:
+        return []
+    ox, oy = int(origin[0]), int(origin[1])
     contours, hierarchy = cv2.findContours((mask > 0).astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
     if hierarchy is None:
         return []
@@ -265,13 +325,13 @@ def mask_regions(mask: np.ndarray) -> list[dict]:
     for idx, contour in enumerate(contours):
         if hierarchy[idx][3] != -1:
             continue
-        outer = [[float(p[0][0]), float(p[0][1])] for p in contour]
+        outer = [[float(p[0][0] + ox), float(p[0][1] + oy)] for p in contour]
         if len(outer) < 3:
             continue
         holes = []
         child = hierarchy[idx][2]
         while child != -1:
-            hole = [[float(p[0][0]), float(p[0][1])] for p in contours[child]]
+            hole = [[float(p[0][0] + ox), float(p[0][1] + oy)] for p in contours[child]]
             if len(hole) >= 3:
                 holes.append(hole)
             child = hierarchy[child][0]
@@ -284,8 +344,14 @@ def warp_safe_roi(
     polygon: Sequence[Sequence[float]],
     visible_mask: np.ndarray,
     profile: dict,
+    *,
+    mask_origin: Sequence[int] = (0, 0),
 ) -> dict:
-    """输出安全三通道 ROI、二值掩码和 raw/roi 互逆矩阵。"""
+    """输出安全三通道 ROI、二值掩码和 raw/roi 互逆矩阵。
+
+    几何和返回的 raw_to_roi 与整图路径相同。采样只读取标签窗口，
+    窗口到 ROI 的矩阵是 H_raw_to_roi @ T(left, top)。
+    """
     h, w = raw_bgr.shape[:2]
     x1, y1, x2, y2 = polygon_bounds(polygon)
     box = clip_box(x1, y1, x2, y2, w, h)
@@ -313,25 +379,41 @@ def warp_safe_roi(
         matrix_raw_to_roi = scale_matrix(scale, scale, -left * scale, -top * scale)
         roi_to_raw = scale_matrix(1 / scale, 1 / scale, left, top) if scale != 1 else translate_matrix(left, top)
         method = "SLICE"
-    # 插值前先把非安全像素填成中性背景，避免邻贴文字混入边缘。
-    source = _neutralize_full(raw_bgr, visible_mask, neutral)
-    safe = cv2.warpPerspective(
-        source,
-        np.array(matrix_raw_to_roi, dtype=np.float64).reshape(3, 3),
-        (out_w, out_h),
-        flags=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=neutral,
-    )
-    mask_u8 = cv2.warpPerspective(
-        visible_mask,
-        np.array(matrix_raw_to_roi, dtype=np.float64).reshape(3, 3),
-        (out_w, out_h),
-        flags=cv2.INTER_NEAREST,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=0,
-    )
-    safe[mask_u8 == 0] = neutral
+    direct = method == "SLICE" and abs(scale - 1.0) < 1e-9 and out_w == roi_w and out_h == roi_h
+    sampled = _sample_local(raw_bgr, visible_mask, polygon, mask_origin, 0 if direct else CROP_SAMPLE_MARGIN)
+    if sampled is None:
+        return {"crop_status": "UNAVAILABLE", "reason": "WINDOW_EMPTY"}
+    local_bgr, local_mask, sx1, sy1 = sampled
+    safe = None
+    mask_u8 = None
+    if direct:
+        ix1, iy1 = left - sx1, top - sy1
+        if ix1 >= 0 and iy1 >= 0 and iy1 + roi_h <= local_bgr.shape[0] and ix1 + roi_w <= local_bgr.shape[1]:
+            safe = local_bgr[iy1 : iy1 + roi_h, ix1 : ix1 + roi_w].copy()
+            mask_u8 = local_mask[iy1 : iy1 + roi_h, ix1 : ix1 + roi_w].copy()
+            safe[mask_u8 == 0] = neutral
+    if safe is None or mask_u8 is None:
+        neutralized = local_bgr.copy()
+        neutralized[local_mask == 0] = neutral
+        window_to_roi = multiply(matrix_raw_to_roi, translate_matrix(float(sx1), float(sy1)))
+        matrix = np.array(window_to_roi, dtype=np.float64).reshape(3, 3)
+        safe = cv2.warpPerspective(
+            neutralized,
+            matrix,
+            (out_w, out_h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=neutral,
+        )
+        mask_u8 = cv2.warpPerspective(
+            local_mask,
+            matrix,
+            (out_w, out_h),
+            flags=cv2.INTER_NEAREST,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        safe[mask_u8 == 0] = neutral
     safe_pixels = int((mask_u8 > 0).sum())
     if safe_pixels < int(profile.get("min_safe_pixels", 64)):
         return {
@@ -362,10 +444,33 @@ def warp_safe_roi(
     }
 
 
-def _neutralize_full(raw_bgr: np.ndarray, mask: np.ndarray, neutral: tuple) -> np.ndarray:
-    image = raw_bgr.copy()
-    image[mask == 0] = neutral
-    return image
+def _sample_local(raw_bgr, visible_mask, polygon, mask_origin, margin: int):
+    height, width = raw_bgr.shape[:2]
+    sample = label_sample_window(polygon, width, height, margin)
+    if sample is None:
+        return None
+    sx1, sy1, sx2, sy2 = sample
+    ox, oy = int(mask_origin[0]), int(mask_origin[1])
+    mask_h, mask_w = visible_mask.shape[:2]
+    mx1, my1 = sx1 - ox, sy1 - oy
+    mx2, my2 = sx2 - ox, sy2 - oy
+    if not (mx1 >= 0 and my1 >= 0 and mx2 <= mask_w and my2 <= mask_h):
+        if ox == 0 and oy == 0 and mask_h == height and mask_w == width:
+            mx1, my1, mx2, my2 = sx1, sy1, sx2, sy2
+        else:
+            mx1 = max(0, mx1)
+            my1 = max(0, my1)
+            mx2 = min(mask_w, mx2)
+            my2 = min(mask_h, my2)
+            sx1, sy1 = ox + mx1, oy + my1
+            sx2, sy2 = ox + mx2, oy + my2
+    if mx2 <= mx1 or my2 <= my1:
+        return None
+    local_mask = visible_mask[my1:my2, mx1:mx2]
+    local_bgr = raw_bgr[sy1:sy2, sx1:sx2]
+    if local_bgr.shape[0] != local_mask.shape[0] or local_bgr.shape[1] != local_mask.shape[1]:
+        return None
+    return local_bgr, local_mask, sx1, sy1
 
 
 def _tilt_degrees(polygon: Sequence[Sequence[float]]) -> float:

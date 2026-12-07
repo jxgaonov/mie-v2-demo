@@ -155,7 +155,7 @@ def export_samples(
     elif target == "eval":
         result = export_eval(samples, out_dir, split_of)
     elif target == "uie":
-        result = export_uie(samples, out_dir, split_of)
+        result = export_uie(samples, out_dir, split_of, ocr_observations)
     else:
         raise SystemExit(f"未知导出目标 {target}")
     excluded = result.get("excluded") or []

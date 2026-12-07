@@ -210,9 +210,32 @@ def test_retake_does_not_call_detector(client: TestClient):
     images = stages["QUALITY"]["outputs"]["images"]
     assert images[0]["quality_status"] == "RETAKE"
     assert images[1]["quality_status"] in {"PASS", "PASS_WITH_WARNING"}
+    assert images[0]["work_image"] is None
+    assert images[0]["normalized_raw"]["ref"]
+    assert images[0]["retake_hint"]
+    assert images[0]["timings_ms"]["raw_load_ms"] is not None
+    assert images[0]["timings_ms"]["work_encode_ms"] is None
+    assert images[0]["timings_ms"]["work_file_branch"] == "skipped_retake"
+    assert images[0]["diagnostics"]["source"] == "full"
+    assert images[0]["diagnostics"]["metric_mode"] == "full"
+    assert images[0]["metrics"]["width"] == 160
+    assert images[1]["work_image"]["ref"]
+    assert images[1]["timings_ms"]["work_file_branch"] == "written"
+    wall = stages["QUALITY"]["outputs"]["timings_ms"]["wall"]
+    assert wall["execution_ms"] == stages["QUALITY"]["execution_ms"]
+    assert wall["publish_json_ms"] is not None
+    assert wall["persist_status_ms"] is not None
     before = client.app.state.engines.detector.calls
     client.post(f"/v1/tasks/{task_id}/stages/DETECT/execute", json={})
     assert client.app.state.engines.detector.calls == before + 1
+    detected = {item["stage_id"]: item for item in client.get(f"/v1/tasks/{task_id}/stages").json()["stages"]}
+    detect_images = detected["DETECT"]["outputs"]["images"]
+    assert detect_images[0]["skipped"] == "RETAKE"
+    assert detect_images[0]["timings_ms"]["work_read_ms"] is None
+    assert detect_images[0]["timings_ms"]["session_run_ms"] is None
+    assert detect_images[1]["timings_ms"]["work_read_ms"] is not None
+    assert detect_images[1]["timings_ms"]["skipped_reason"] == "DETECTOR_MODEL_MISSING"
+    assert detect_images[1]["timings_ms"]["candidate_count"] == 0
 
 
 def test_missing_dependency(client: TestClient):
