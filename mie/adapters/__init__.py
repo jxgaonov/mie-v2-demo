@@ -297,17 +297,34 @@ class OcrEngine:
 
 
 class ParseqEngine:
-    def __init__(self, catalog: FixtureCatalog) -> None:
+    def __init__(self, catalog: FixtureCatalog, settings=None) -> None:
         self.catalog = catalog
+        self.settings = settings
+        self.ocr = None
         self.calls = 0
+        self.base_url = (getattr(settings, "parseq_base_url", "") or "").strip()
+        self.backend = "parseq-http" if self.base_url else "unavailable"
+
+    def bind_ocr(self, ocr) -> None:
+        self.ocr = ocr
 
     def read_lines(self, sha256: str, lines: list[dict]) -> tuple[list[dict], list[dict]]:
         self.calls += 1
         script = self.catalog.get(sha256) or {}
-        override = (script.get("parseq") or {}) if script else {}
+        if script.get("parseq"):
+            return self._from_fixture(script, lines)
+        if self.backend == "parseq-http":
+            return _call_parseq_http(self.settings, lines)
+        ocr_backend = getattr(self.ocr, "backend", "missing")
+        if self.ocr is not None and ocr_backend not in {"", "missing"}:
+            return self._from_ocr(lines)
+        return [], [warning("PARSEQ_ENGINE_UNAVAILABLE", "未接入独立 PARSeq，本行无法重读")]
+
+    def _from_fixture(self, script: dict, lines: list[dict]) -> tuple[list[dict], list[dict]]:
+        override = script.get("parseq") or {}
         outputs = []
         for line in lines:
-            text = override.get("batch_no") if line.get("key") == "batch_no" and override else None
+            text = override.get("batch_no") if line.get("key") == "batch_no" else None
             if text is None:
                 continue
             outputs.append({
@@ -318,11 +335,40 @@ class ParseqEngine:
                 "polygon_raw": line.get("polygon_raw"),
                 "source_block_ids": line.get("block_ids") or [],
                 "key": "batch_no",
+                "backend": "fixture",
             })
-        warnings = [warning("FIXTURE_PARSEQ", "PARSeq 结果来自夹具脚本")] if script.get("parseq") else [warning("PARSEQ_ENGINE_UNAVAILABLE", "未接入独立 PARSeq，本行无法重读")]
-        if not script.get("parseq"):
-            return [], warnings
-        return outputs, warnings
+        return outputs, [warning("FIXTURE_PARSEQ", "PARSeq 结果来自夹具脚本")]
+
+    def _from_ocr(self, lines: list[dict]) -> tuple[list[dict], list[dict]]:
+        outputs = []
+        notes = []
+        used = False
+        for line in lines:
+            image = line.get("image")
+            if image is None or getattr(image, "size", 0) == 0:
+                notes.append(warning("REGION_UNRESOLVED", "无法确定批次重读区域", label_id=line.get("label_id")))
+                continue
+            used = True
+            blocks, block_notes = self.ocr.read(image, "", None)
+            notes.extend(block_notes or [])
+            text = "".join((block.get("text") or "").strip() for block in blocks)
+            score = min((float(block.get("confidence") or 0) for block in blocks), default=0.0)
+            outputs.append({
+                "line_id": line.get("line_id"),
+                "label_id": line.get("label_id"),
+                "text": text,
+                "engine_score": score,
+                "polygon_raw": line.get("polygon_raw"),
+                "source_block_ids": line.get("block_ids") or [],
+                "key": "batch_no",
+                "backend": self.ocr.backend,
+                "reason": None if text else "PARSEQ_EMPTY",
+            })
+        if used:
+            notes.append(warning("OCR_REGION_REREAD", "PARSeq 未部署，本行使用局部 OCR 重读"))
+        elif not notes:
+            notes.append(warning("PARSEQ_ENGINE_UNAVAILABLE", "未接入独立 PARSeq，也没有可重读的局部图像"))
+        return outputs, notes
 
 
 class VlmEngine:
@@ -359,7 +405,8 @@ class EngineBundle:
         self.detector = Detector(settings, self.catalog)
         self.codes = CodeReader(self.catalog)
         self.ocr = OcrEngine(self.catalog, settings)
-        self.parseq = ParseqEngine(self.catalog)
+        self.parseq = ParseqEngine(self.catalog, settings)
+        self.parseq.bind_ocr(self.ocr)
         self.vlm = VlmEngine(settings, self.catalog)
         from mie.adapters.layout import LayoutEngine
         from mie.adapters.uie import UieEngine
@@ -909,6 +956,59 @@ def _ms(start: float, end: float | None = None) -> int:
     return int(((end if end is not None else time.perf_counter()) - start) * 1000)
 
 
+def _call_parseq_http(settings, lines: list[dict]) -> tuple[list[dict], list[dict]]:
+    regions = []
+    for line in lines:
+        image = line.get("image")
+        if image is None or getattr(image, "size", 0) == 0:
+            continue
+        ok, encoded = cv2.imencode(".png", image)
+        if not ok:
+            continue
+        regions.append({
+            "line_id": line.get("line_id"),
+            "label_id": line.get("label_id"),
+            "image_base64": base64.b64encode(encoded.tobytes()).decode("ascii"),
+        })
+    if not regions:
+        return [], [warning("REGION_UNRESOLVED", "没有可送重读的安全区域")]
+    timeout = 2.0
+    try:
+        response = _http_post(settings.parseq_base_url.rstrip("/") + "/recognize", {"regions": regions}, timeout)
+        response.raise_for_status()
+        body = response.json()
+    except Exception as exc:
+        return [], [warning("PARSEQ_TIMEOUT", f"PARSeq 调用失败: {exc}")]
+    results = body.get("results") if isinstance(body, dict) else None
+    if not isinstance(results, list):
+        return [], [warning("PARSEQ_EMPTY", "PARSeq 没有返回结果")]
+    by_line = {line.get("line_id"): line for line in lines}
+    outputs = []
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        line = by_line.get(item.get("line_id")) or {}
+        text = item.get("text") or ""
+        try:
+            score = float(item.get("score") or 0)
+        except (TypeError, ValueError):
+            score = 0.0
+        outputs.append({
+            "line_id": item.get("line_id"),
+            "label_id": line.get("label_id"),
+            "text": text,
+            "engine_score": score,
+            "polygon_raw": line.get("polygon_raw"),
+            "source_block_ids": line.get("block_ids") or [],
+            "key": "batch_no",
+            "backend": "parseq-http",
+            "reason": None if text else "PARSEQ_EMPTY",
+        })
+    if not outputs:
+        return [], [warning("PARSEQ_EMPTY", "PARSeq 没有返回文字")]
+    return outputs, []
+
+
 def _call_ocr_http(settings, roi_bgr: np.ndarray, roi_to_raw: list[float] | None) -> tuple[list[dict], list[dict]]:
     ok, encoded = cv2.imencode(".png", roi_bgr)
     if not ok:
@@ -947,16 +1047,12 @@ def _call_ocr_http(settings, roi_bgr: np.ndarray, roi_to_raw: list[float] | None
 def _vlm_payload(settings, spec: dict) -> dict:
     import json
 
+    from mie.adapters.vlm_prompt import build_vlm_prompt, prompt_version_of
+
     image = spec.get("image_base64") or ""
-    prompt = {
-        "requested_fields": spec.get("requested_fields") or [],
-        "image_width": spec.get("image_width"),
-        "image_height": spec.get("image_height"),
-        "ocr_blocks": spec.get("ocr_blocks") or [],
-        "candidates": spec.get("candidates") or [],
-        "instruction": "只根据当前供应商安全区域的图片和 OCR 原文逐字段作答。每个字段给出 value_raw、evidence_quote 和 polygon_roi。evidence_quote 必须是图上原文的连续片段。无法判断时不要输出该字段。不要使用订单期望值。",
-        "response_schema": {"fields": [{"key": "", "value_raw": "", "evidence_quote": "", "polygon_roi": [[0, 0]], "role_basis": ""}]},
-    }
+    body = dict(spec)
+    body["prompt_version"] = prompt_version_of(spec, settings)
+    prompt = build_vlm_prompt(body)
     content = [{"type": "text", "text": json.dumps(prompt, ensure_ascii=False)}]
     if image:
         content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image}"}})
@@ -987,7 +1083,9 @@ def _call_vlm_http(settings, spec: dict) -> tuple[list[dict], list[dict]]:
     fields = parsed.get("fields") if isinstance(parsed, dict) else None
     if not isinstance(fields, list):
         return [], [warning("VLM_INVALID_OUTPUT", "VLM 缺少 fields 数组")]
-    accepted, notes = _accept_vlm_fields(fields, spec)
+    checked = dict(spec)
+    checked.setdefault("prompt_version", getattr(settings, "prompt_version", None))
+    accepted, notes = _accept_vlm_fields(fields, checked)
     return accepted, notes
 
 
@@ -1001,51 +1099,9 @@ def _strip_json(content: str) -> str:
 
 
 def _accept_vlm_fields(fields: list, spec: dict) -> tuple[list[dict], list[dict]]:
-    allowed = set(spec.get("requested_fields") or [])
-    corpus = "\n".join(block.get("text") or "" for block in spec.get("ocr_blocks") or [])
-    folded = corpus.lower()
-    width = float(spec.get("image_width") or 0)
-    height = float(spec.get("image_height") or 0)
-    accepted = []
-    notes = []
-    seen = set()
-    for field in fields:
-        if not isinstance(field, dict):
-            notes.append(warning("VLM_FIELD_REJECTED", "字段补读条目不是对象"))
-            continue
-        key = field.get("key")
-        if key not in allowed or key in seen:
-            notes.append(warning("VLM_FIELD_REJECTED", f"字段 {key} 不在本次请求或重复"))
-            continue
-        quote = (field.get("evidence_quote") or "").strip()
-        polygon = field.get("polygon_roi")
-        if not field.get("value_raw") or not quote or quote.lower() not in folded:
-            notes.append(warning("VLM_FIELD_REJECTED", f"字段 {key} 缺少可回指的原文"))
-            continue
-        if not _polygon_inside(polygon, width, height):
-            notes.append(warning("VLM_FIELD_REJECTED", f"字段 {key} 的位置超出安全区域"))
-            continue
-        seen.add(key)
-        accepted.append({
-            "key": key,
-            "value_raw": field.get("value_raw"),
-            "evidence_quote": quote,
-            "polygon_roi": polygon,
-            "role_basis": field.get("role_basis") or "VLM",
-        })
-    return accepted, notes
+    from mie.adapters.vlm_accept import accept_vlm_fields
 
-
-def _polygon_inside(polygon, width: float, height: float) -> bool:
-    if not isinstance(polygon, list) or len(polygon) < 3 or width <= 0 or height <= 0:
-        return False
-    for point in polygon:
-        if not isinstance(point, (list, tuple)) or len(point) < 2:
-            return False
-        x, y = float(point[0]), float(point[1])
-        if x < -2 or y < -2 or x > width + 2 or y > height + 2:
-            return False
-    return True
+    return accept_vlm_fields(fields, spec)
 
 
 _HTTP = None

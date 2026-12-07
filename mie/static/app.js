@@ -1,4 +1,4 @@
-const STAGES = [
+let STAGES = [
   ["RECEIVE", "收图"],
   ["QUALITY", "图片质量"],
   ["DETECT", "标签检测"],
@@ -15,9 +15,7 @@ const STAGES = [
 
 const STAGE_ENGINES = {
   OCR: ["ocr"],
-  EXTRACT: ["ocr"],
-  PARSEQ: ["ocr"],
-  FIELD_VLM: ["ocr", "vlm"],
+  FIELD_VLM: ["vlm"],
 };
 
 const ENGINE_LABEL = { ocr: "OCR", vlm: "VLM" };
@@ -105,6 +103,29 @@ function flash(message, isError = false) {
   el.classList.toggle("err", Boolean(isError));
 }
 
+function engineBadges(id) {
+  const stage = state.stages.find((item) => item.stage_id === id);
+  if (id === "EXTRACT") {
+    const labels = stage?.outputs?.labels || [];
+    const entries = [...new Set(labels.map((item) => item.route?.entry).filter(Boolean))];
+    if (entries.length) {
+      return entries.map((entry) => `<i class="eng ${entry === "VLM" ? "vlm" : "ocr"}">${entry}</i>`).join("");
+    }
+    if (stage?.reason === "QR_ONLY") return `<i class="eng idle">跳过</i>`;
+    return "";
+  }
+  if (id === "PARSEQ") {
+    if (stage?.reason === "PARSEQ_NOT_IN_ROUTE") return `<i class="eng idle">不适用</i>`;
+    if (stage?.status === "COMPLETED") return `<i class="eng ocr">重读</i>`;
+    return "";
+  }
+  if (id === "FIELD_VLM") {
+    if (stage?.reason === "VLM_NOT_NEEDED") return `<i class="eng idle">无需补证</i>`;
+    if (!stage || stage.status === "BLOCKED" || stage.status === "READY") return "";
+  }
+  return (STAGE_ENGINES[id] || []).map((engine) => `<i class="eng ${engine}">${ENGINE_LABEL[engine]}</i>`).join("");
+}
+
 function renderRail() {
   const locked = Boolean(state.snapshot?.active_run);
   const runnable = new Set(["READY", "STALE", "FAILED", "COMPLETED", "SKIPPED"]);
@@ -116,14 +137,12 @@ function renderRail() {
     const [label, tone] = state.taskId ? statusOf(status) : ["", ""];
     const enabled = Boolean(state.taskId) && !locked && id !== "RECEIVE" && runnable.has(status);
     const action = rerun.has(status) ? "重跑" : "执行";
-    const badges = (STAGE_ENGINES[id] || [])
-      .map((engine) => `<i class="eng ${engine}">${ENGINE_LABEL[engine]}</i>`)
-      .join("");
+    const badges = engineBadges(id);
     return `<li class="row${state.stage === id ? " active" : ""}" data-stage="${id}">
       <span class="idx">${index + 1}</span>
       <span class="name"><span class="nt">${title}</span>${badges}</span>
       <span class="st ${tone}">${label}</span>
-      <span class="ms">${fmtMs(row?.execution_ms)}</span>
+      <span class="ms">${fmtMs(stageElapsed(id, row))}</span>
       ${enabled ? `<button type="button" class="run" data-run="${id}">${action}</button>` : ""}
     </li>`;
   }).join("");
@@ -137,11 +156,18 @@ function renderRail() {
 }
 
 // 只有全流程执行才有墙钟总耗时；分步手动执行后端给的是各步求和，不展示
+function stageElapsed(stageId, row) {
+  const published = (state.task?.process_info?.stages || []).find((item) => item.stage_id === stageId);
+  if (published) return published.elapsed_ms;
+  if (!row || ["SKIPPED", "BLOCKED", "READY", "STALE"].includes(row.status)) return null;
+  return row.execution_ms ?? null;
+}
+
 function renderTotal() {
   const info = state.task?.process_info;
-  const ms = info?.timing_mode === "run_all_wall_clock" ? Number(info.total_time_ms) || 0 : 0;
-  $("rail-total").classList.toggle("hidden", !ms);
-  $("rail-total-value").textContent = ms ? fmtMs(ms) : "";
+  const ms = info?.timing_mode === "run_all_wall_clock" ? info.total_time_ms : null;
+  $("rail-total").classList.toggle("hidden", ms == null);
+  $("rail-total-value").textContent = ms == null ? "" : fmtMs(ms);
 }
 
 const ROLE = {
@@ -286,8 +312,11 @@ function draw() {
   const h = bitmap.height * scale;
   ctx.fillStyle = "#eef0f2";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.drawImage(bitmap, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
-  paintPolys(ctx, payload, image, scale);
+  const originX = (canvas.width - w) / 2;
+  const originY = (canvas.height - h) / 2;
+  ctx.drawImage(bitmap, originX, originY, w, h);
+  paintPolys(ctx, payload, image, scale, originX, originY);
+  paintFields(ctx, image, scale, originX, originY);
 }
 
 function drawCrop(ctx, canvas) {
@@ -315,7 +344,7 @@ function drawCrop(ctx, canvas) {
   ctx.strokeRect((canvas.width - w) / 2 + 0.5, (canvas.height - h) / 2 + 0.5, w - 1, h - 1);
 }
 
-function paintPolys(ctx, payload, image, scale = 1) {
+function paintPolys(ctx, payload, image, scale = 1, originX = 0, originY = 0) {
   const polys = [];
   const push = (poly, color, text) => poly && polys.push({ poly, color, text });
   (payload.images || []).forEach((item) => {
@@ -336,8 +365,8 @@ function paintPolys(ctx, payload, image, scale = 1) {
     ctx.strokeStyle = color;
     ctx.beginPath();
     poly.forEach((point, index) => {
-      const x = point[0] * scale;
-      const y = point[1] * scale;
+      const x = originX + point[0] * scale;
+      const y = originY + point[1] * scale;
       if (index === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     });
@@ -345,8 +374,33 @@ function paintPolys(ctx, payload, image, scale = 1) {
     ctx.stroke();
     if (text) {
       ctx.fillStyle = color;
-      ctx.fillText(text, poly[0][0] * scale, Math.max(12, poly[0][1] * scale - 4));
+      ctx.fillText(text, originX + poly[0][0] * scale, Math.max(12, originY + poly[0][1] * scale - 4));
     }
+  });
+}
+
+function paintFields(ctx, image, scale, originX, originY) {
+  const labels = (state.task?.supplier_label || []).filter((item) => item.raw_image_id === image?.raw_image_id);
+  ctx.lineWidth = 2;
+  ctx.font = "12px Segoe UI";
+  labels.forEach((label) => {
+    (label.label_info || []).forEach((field) => {
+      (field.text_regions || []).forEach((quad) => {
+        if (!quad || quad.length < 4) return;
+        ctx.strokeStyle = "#0b6b4f";
+        ctx.beginPath();
+        quad.forEach((point, index) => {
+          const x = originX + point[0] * scale;
+          const y = originY + point[1] * scale;
+          if (index === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.closePath();
+        ctx.stroke();
+        ctx.fillStyle = "#0b6b4f";
+        ctx.fillText(FIELD_LABEL[field.key] || field.key, originX + quad[0][0] * scale, Math.max(12, originY + quad[0][1] * scale - 4));
+      });
+    });
   });
 }
 
@@ -364,15 +418,92 @@ const OBSERVATION_LABEL = {
   weighing: "称重",
   manufacturer: "生产商",
   origin: "产地",
+  gross_weight: "毛重",
+  order_no: "订单号",
+};
+
+const FIELD_REASON = {
+  VALUE_MISSING: "有锚词但没有值",
+  FORMAT_INVALID: "值格式不能采纳",
+  FIELD_ROLE_UNCONFIRMED: "角色未确认",
+  FIELD_OCCLUDED: "字段被遮挡",
+  BELOW_THRESHOLD: "置信度不足",
+  NOT_FOUND: "未找到",
+  NO_VALUE: "没有值",
+  FIELD_PREFIX_REJECTED: "前缀已拒绝",
+  TITLE_CLUE: "仅有标题线索",
+  FIELD_CONFLICT: "读数冲突",
+  BATCH_EVIDENCE_CONFLICT: "批次读数冲突",
+  DIAGNOSTIC_BACKGROUND: "背景行",
+  VLM_UNVERIFIED: "补读尚未验证",
 };
 
 const DECISION_LABEL = { ACCEPTED: "采纳", REJECTED: "拒绝", CONFLICT: "冲突" };
 
+const ROUTE_TEXT = {
+  PARSEQ_NOT_IN_ROUTE: "不适用",
+  PARSEQ_DISABLED: "批次重读已关闭",
+  VLM_NOT_NEEDED: "无需补证",
+  VLM_DISABLED: "字段补证开关未启用",
+  VLM_TIMEOUT: "补证超时",
+  VLM_EMPTY: "补证没有返回可采纳字段",
+  VLM_NO_VISIBLE_CLUE: "没有可见证据，未调用补证",
+  VLM_IMAGE_QUOTA: "同一原图只补读一个标签",
+  VLM_BUDGET_EXHAUSTED: "补证预算不足",
+  VLM_QUEUE_FULL: "补证队列已满",
+  VLM_UNVERIFIED: "补证结果尚未核验",
+  VLM_ROLE_UNCONFIRMED: "角色无法确认",
+  VLM_FIELD_AMBIGUOUS: "同一字段多项，已放弃",
+  VLM_FIELD_REJECTED: "字段未通过验收",
+  VLM_QUOTE_MISMATCH: "引文对不上字段值",
+  VLM_QUOTE_REGION: "引文不在该位置",
+  VLM_OCCLUDED: "位置落在遮挡区",
+  VLM_OUTSIDE_VISIBLE: "位置不在可见区",
+  QR_ONLY: "纯扫码，已跳过文字识别",
+  NO_SUPPLIER_ROI: "没有供应商标签",
+  GATE_FAILED: "OCR 准入未通过，直接识别",
+  UIE_LOW_SCORE: "UIE 字段分数低，补证",
+  UIE_FIELD_MISSING: "UIE 字段缺失，补证",
+  UIE_SCORE_MISSING: "UIE 没有有效分数，补证",
+  UIE_OFFSET_INVALID: "UIE 位置无效，补证",
+  UIE_ENGINE_UNAVAILABLE: "UIE 未配置，补证",
+  UIE_TIMEOUT: "UIE 超时，补证",
+  UIE_RESPONSE_INVALID: "UIE 响应异常，补证",
+  UIE_GAP: "UIE 缺证，补证",
+  UIE_EMPTY: "UIE 没有结果，补证",
+  LAYOUT_MODE_OFF: "版式模型未启用",
+  LAYOUT_UNSUPPORTED_OR_UNCERTAIN: "版式不支持",
+  LAYOUT_STRUCTURE_LOW: "版式结构不足",
+  LOW_CONFIDENCE: "OCR 置信度不足",
+  EMPTY_OCR: "没有可用 OCR 文本",
+  LARGE_OCCLUSION: "遮挡过大",
+  ROI_UNAVAILABLE: "没有安全取证区域",
+  IMAGE_RETAKE: "需要重拍",
+  ACCEPTED: "已返回可核对字段",
+  NONE: "无需补证",
+};
+
+const ENTRY_LABEL = { UIE: "进入 UIE", VLM: "直接进入 VLM" };
+
+function reasonText(code) {
+  if (!code) return "\u2014";
+  return ROUTE_TEXT[code] || FIELD_REASON[code] || code;
+}
+
 const esc = (text) =>
   String(text).replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
 
-function decisionLines(field) {
-  const decisions = field.decisions || [];
+function fieldDecisions(labelId, field) {
+  if (field.decisions) return field.decisions;
+  const resolved = state.stages.find((item) => item.stage_id === "VERIFY")?.outputs?.resolved || {};
+  const match = (resolved[labelId] || []).find((item) => item.key === field.key);
+  return (match?.candidates || [])
+    .filter((item) => item.acceptance)
+    .map((item) => ({ value_raw: item.value_raw, acceptance: item.acceptance, reason: item.reason }));
+}
+
+function decisionLines(labelId, field) {
+  const decisions = fieldDecisions(labelId, field);
   const notable = decisions.some((item) => item.acceptance && item.acceptance !== "ACCEPTED");
   if (!notable) return "";
   return decisions
@@ -384,31 +515,50 @@ function decisionLines(field) {
     .join("");
 }
 
+function displayFields(entry) {
+  const known = new Map((entry.label_info || []).map((field) => [field.key, field]));
+  const missing = new Set(entry.missing_fields || []);
+  return Object.keys(FIELD_LABEL).map((key) => {
+    if (known.has(key)) return known.get(key);
+    if (missing.has(key)) return { key, value: null, warning: "NOT_FOUND" };
+    return { key, value: null };
+  });
+}
+
 function fieldBlocks() {
-  const groups = (state.task?.supplier_label || []).filter((entry) => (entry.label_info || []).length);
+  const groups = (state.task?.supplier_label || []).filter((entry) => entry.label_id);
   if (!groups.length) return "";
-  const all = groups.flatMap((entry) => entry.label_info);
+  const shown = groups.map((entry) => ({ entry, fields: displayFields(entry) }));
+  const all = shown.flatMap((item) => item.fields);
   const read = all.filter((item) => item.value != null && item.value !== "").length;
   const multi = groups.length > 1;
 
-  const list = (items) =>
+  const list = (entry, items) =>
     `<ul class="fields">${items
       .map((field) => {
         const has = field.value != null && field.value !== "";
         const conf = field.confidence != null ? `${Math.round(field.confidence * 100)}%` : "";
+        const source = has ? field.source || "" : "";
+        const emptyText = field.warning === "NOT_FOUND" ? "未找到" : "未识别";
+        const reason = field.warning && field.warning !== "NOT_FOUND" ? FIELD_REASON[field.warning] || field.warning : "";
         return `<li class="fld${has ? "" : " miss"}">
           <span class="fk">${FIELD_LABEL[field.key] || field.key}</span>
-          <span class="fv">${has ? esc(field.value) : "未识别"}</span>
-          <span class="fc">${conf}</span>
-        </li>${field.warning ? `<li class="fwarn">${esc(field.warning)}</li>` : ""}${decisionLines(field)}`;
+          <span class="fv">${has ? esc(field.value) : emptyText}</span>
+          <span class="fc">${esc([source, conf].filter(Boolean).join(" "))}</span>
+        </li>${reason ? `<li class="fwarn">${esc(reason)}</li>` : ""}${decisionLines(entry.label_id, field)}`;
       })
       .join("")}</ul>`;
 
   const body = multi
-    ? groups.map((entry) => `<div class="fgroup">${esc(entry.label_id || "标签")}</div>${list(entry.label_info)}`).join("")
-    : list(groups[0].label_info);
+    ? shown.map((item) => `<div class="fgroup">${esc(item.entry.label_id || "标签")}</div>${list(item.entry, item.fields)}`).join("")
+    : list(shown[0].entry, shown[0].fields);
 
-  const notes = groups.flatMap((entry) => entry.observations || []);
+  const extracted = state.stages.find((item) => item.stage_id === "EXTRACT")?.outputs?.labels || [];
+  const notes = extracted.flatMap((entry) =>
+    (entry.candidates || [])
+      .filter((cand) => String(cand.role_basis || "").startsWith("OBSERVATION"))
+      .map((cand) => ({ key: cand.key, text: cand.value_raw })),
+  );
   const observed = notes.length
     ? `<ul class="fields observe">${notes
         .map(
@@ -421,7 +571,7 @@ function fieldBlocks() {
         .join("")}</ul>`
     : "";
 
-  return `<section class="sec"><h2>标签字段<span class="tally">${read} / ${all.length}</span></h2>${body}${observed ? `<h2 class="sub">可见观察</h2>${observed}` : ""}</section>`;
+  return `<section class="sec"><h2>已识别字段<span class="tally">${read} / ${all.length}</span></h2>${body}${observed ? `<h2 class="sub">可见观察</h2>${observed}` : ""}</section>`;
 }
 
 function summaryBlocks() {
@@ -449,8 +599,8 @@ function summaryBlocks() {
   blocks.push(`<section class="sec"><h2>当前环节</h2>${rows([
     ["环节", titleOf(state.stage)],
     ["状态", stageStatus[0], stageStatus[1]],
-    ["耗时", stage?.execution_ms != null ? `${stage.execution_ms} ms` : "\u2014"],
-    ["说明", stage?.reason || "\u2014"],
+    ["耗时", fmtMs(stageElapsed(state.stage, stage)) || "\u2014"],
+    ["说明", reasonText(stage?.reason)],
   ])}</section>`);
 
   const extra = [];
@@ -499,11 +649,21 @@ function detectRows() {
 }
 
 function layoutRows() {
-  if (state.stage !== "EXTRACT") return "";
-  const stage = state.stages.find((item) => item.stage_id === "EXTRACT");
-  const labels = stage?.outputs?.labels || [];
-  if (!labels.length) return "";
-  const names = { A: "版式支持", B: "识别置信", C: "结构覆盖", D: "可见性", E: "读码要求" };
+  if (!state.taskId) return "";
+  const extract = state.stages.find((item) => item.stage_id === "EXTRACT");
+  const vlm = state.stages.find((item) => item.stage_id === "FIELD_VLM");
+  const parseq = state.stages.find((item) => item.stage_id === "PARSEQ");
+  if (!extract || extract.status === "BLOCKED" || extract.status === "READY") {
+    return `<section class="sec"><h2>文字分流</h2><div class="note">无执行记录</div></section>`;
+  }
+  if (extract.reason === "QR_ONLY") {
+    return `<section class="sec"><h2>文字分流</h2><div class="note">纯扫码，已跳过文字识别</div></section>`;
+  }
+  const labels = extract.outputs?.labels || [];
+  if (!labels.length) {
+    return `<section class="sec"><h2>文字分流</h2><div class="note">${esc(reasonText(extract.reason))}</div></section>`;
+  }
+  const plans = (vlm?.outputs?.observations || []).filter((item) => item.trigger);
   const plain = (value) => {
     if (value == null || value === "") return "—";
     if (typeof value === "number") return Number.isInteger(value) ? String(value) : value.toFixed(3);
@@ -514,27 +674,59 @@ function layoutRows() {
   const body = labels
     .map((item) => {
       const route = item.route || {};
-      const timings = route.timings_ms || {};
-      const engine = (item.candidates || []).find((cand) => cand.engine)?.engine || route.executed_channel || "—";
-      const checks = (route.checks || [])
+      if (!route.gates) {
+        return `<h2 class="sub">${esc(item.label_id || "")}</h2><div class="note">无执行记录</div>`;
+      }
+      const plan = plans.find((row) => row.label_id === item.label_id);
+      const verified = state.stages.find((row) => row.stage_id === "VERIFY");
+      const adoptedFromEvidence = (verified?.outputs?.evidence || [])
+        .filter((row) => row.label_id === item.label_id && row.acceptance === "ACCEPTED" && (row.vlm_origin || row.source === "Qwen2.5-VL" || row.role_basis === "VLM") && row.key)
+        .map((row) => row.key);
+      const gates = (route.gates || [])
         .map(
-          (check) => `<li class="fld">
-          <span class="fk">${check.check_id} ${names[check.check_id] || ""}</span>
-          <span class="fv">${check.status} · 观测 ${esc(plain(check.observed))} · 门槛 ${esc(plain(check.expected))}</span>
-          <span class="fc">${esc(check.reason || "")}</span>
+          (gate) => `<li class="fld">
+          <span class="fk">${esc(gate.label || gate.gate_id)}</span>
+          <span class="fv">${gate.status} · 观测 ${esc(plain(gate.observed))} · 门槛 ${esc(plain(gate.expected))}</span>
+          <span class="fc">${esc(reasonText(gate.reason))}</span>
         </li>`,
         )
         .join("");
-      return `<h2 class="sub">${esc(item.label_id || "")}</h2>${rows([
-        ["请求通道", route.requested_channel || "—"],
-        ["实际通道", route.executed_channel || route.base_channel || "—"],
-        ["引擎", engine],
-        ["版式版本", route.layout_release_id || "—"],
-        ["耗时", `排队 ${timings.layout_queue || 0} / 预处理 ${timings.layout_preprocess || 0} / 推理 ${timings.layout_inference || 0} / UIE ${timings.uie || 0} ms`],
-      ])}<ul class="fields">${checks}</ul>`;
+      const scores = (route.uie_scores || [])
+        .map((score) => {
+          const probability = score.probability == null ? "—" : Number(score.probability).toFixed(2);
+          return `<li class="fld"><span class="fk">${FIELD_LABEL[score.key] || score.key}</span><span class="fv">${esc(probability)} · ${esc(score.status || "")}</span><span class="fc">${esc(reasonText(score.reason))}</span></li>`;
+        })
+        .join("");
+      const supplement = (route.vlm_fields || []).map((key) => FIELD_LABEL[key] || key).join("、") || "无";
+      const returned = (plan?.returned_fields || []).map((key) => FIELD_LABEL[key] || key).join("、") || "无";
+      const adoptedKeys = verified?.status === "COMPLETED" ? adoptedFromEvidence : plan?.adopted_fields || [];
+      const adopted = adoptedKeys.map((key) => FIELD_LABEL[key] || key).join("、") || "无";
+      const vlmState = plan?.outcome
+        || (!vlm || vlm.status === "BLOCKED" || vlm.status === "READY" ? "无执行记录" : reasonText(vlm.reason));
+      const trigger = route.entry === "UIE" && !(route.vlm_fields || []).length ? "NONE" : plan?.trigger || route.vlm_reason;
+      const rejected = (plan?.rejections || [])
+        .map((item) => `${FIELD_LABEL[item.key] || item.key || "字段"} ${reasonText(item.code)}`)
+        .join("、") || "无";
+      const localOcr = plan?.local_ocr_ms == null ? "—" : `${plan.local_ocr_ms} ms`;
+      return `<h2 class="sub">${esc(item.raw_image_id || "")} · ${esc(item.label_id || "")}</h2>${rows([
+        ["路径", ENTRY_LABEL[route.entry] || route.entry || "—"],
+        ["提示词", esc(plan?.prompt_version || "—")],
+        ["触发", reasonText(trigger)],
+        ["请求字段", supplement],
+        ["调度", `${reasonText(vlmState)} · ${plan?.dispatch_state || "—"}`],
+        ["耗时", `排队 ${plan?.queue_ms ?? "—"} / 推理 ${plan?.inference_ms ?? "—"} / 复读 ${localOcr}`],
+        ["返回", returned],
+        ["采纳", adopted],
+        ["拒绝", rejected],
+      ])}<ul class="fields">${gates}</ul>${scores ? `<h2 class="sub">UIE 分数</h2><ul class="fields">${scores}</ul>` : ""}`;
     })
     .join("");
-  return `<section class="sec"><h2>版式检查</h2>${body}</section>`;
+  const parseqText = !parseq || parseq.status === "BLOCKED" || parseq.status === "READY"
+    ? "无执行记录"
+    : parseq.reason === "PARSEQ_NOT_IN_ROUTE"
+      ? "不适用"
+      : `${reasonText(parseq.reason)} · 重读 ${(parseq.outputs?.reads || []).length} 条 · 调度 ${(parseq.dispatches || []).map((item) => item.state || item.reason || "—").join("、") || "无"}`;
+  return `<section class="sec"><h2>文字分流</h2>${body}<h2 class="sub">批次重读</h2><div class="note">${esc(parseqText)}</div></section>`;
 }
 
 function renderSummary() {
@@ -607,6 +799,9 @@ async function refresh() {
   if (epoch !== viewEpoch || state.taskId !== taskId) return;
   state.snapshot = snapshot;
   state.stages = snapshot.stages || [];
+  if (Array.isArray(snapshot.catalog) && snapshot.catalog.length) {
+    STAGES = snapshot.catalog.map((item) => [item.stage_id, item.name]);
+  }
   state.task = task;
   const meta = imageMeta();
   if (state.task?.images) {
@@ -790,6 +985,10 @@ function readBase64(file) {
 
 api("/v1/health")
   .then((health) => {
+    if (Array.isArray(health.stages) && health.stages.length) {
+      STAGES = health.stages.map((item) => [item.stage_id, item.name]);
+      renderRail();
+    }
     $("service-text").textContent = "服务正常";
     const detect = health.detector === "missing" ? "模型未就位" : health.detector === "fault" ? (health.detector_error || "模型清单不匹配") : "已就绪";
     $("env-body").innerHTML = [

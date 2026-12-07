@@ -97,26 +97,28 @@ def test_uie_uses_returned_span_and_falls_back_when_unavailable():
     )
     assert found[0]["block_ids"] == ["B1"]
     assert found[0]["engine"] == "uie"
-    decision = {"requested_channel": "UIE", "reason_codes": [], "timings_ms": {}}
-
-    class Missing:
-        def extract(self, content, prompts, timeout_s=2.0):
-            raise RuntimeError("down")
 
     class Ready:
         def extract(self, content, prompts, timeout_s=2.0):
             return [{"key": "batch_no", "text": "00123", "start": start, "end": start + 5, "probability": 0.91}]
 
+    from mie.adapters.uie import UieUnavailable
+
+    class Down:
+        def extract(self, content, prompts, timeout_s=2.0):
+            raise UieUnavailable("UIE_ENGINE_UNAVAILABLE")
+
     fresh = {"requested_channel": "UIE", "reason_codes": [], "timings_ms": {}}
-    ruled = _extract_for_route(fresh, blocks, (0, 0, 10, 30), type("E", (), {"uie": Missing()})(), 1000)
-    assert fresh["executed_channel"] == "RULE"
-    assert fresh["base_channel"] == "RULE"
-    assert "UIE_ENGINE_UNAVAILABLE" in fresh["reason_codes"]
-    assert ruled and ruled[0]["engine"] == "rule-kie"
+    ruled = _extract_for_route(fresh, blocks, (0, 0, 10, 30), type("E", (), {"uie": Down()})(), 1000)
+    assert fresh["executed_channel"] == "UIE_FAILED"
+    assert fresh["base_channel"] == "UIE"
+    assert fresh["vlm_reason"] == "UIE_ENGINE_UNAVAILABLE"
+    assert ruled == []
     accepted = {"requested_channel": "UIE", "reason_codes": [], "timings_ms": {}}
     fields = _extract_for_route(accepted, blocks, (0, 0, 10, 30), type("E", (), {"uie": Ready()})(), 1000)
-    assert accepted["executed_channel"] == "UIE"
+    assert accepted["executed_channel"] == "UIE+VLM"
     assert fields[0]["block_ids"] == ["B1"]
+    assert "batch_no" not in accepted["vlm_fields"]
 
 
 def test_mode_off_snapshot_does_not_require_model(tmp_path: Path, monkeypatch):

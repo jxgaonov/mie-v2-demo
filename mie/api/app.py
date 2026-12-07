@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from mie.application import business_profile, frozen_profile
 from mie.application.executor import current_task_view, execute_stage, process_outbox, run_all
 from mie.config import Settings
-from mie.domain.common import STAGE_IDS, STAGE_PREREQUISITES, ApiError, digest_of, new_id, utc_now
+from mie.domain.common import STAGE_CATALOG, STAGE_IDS, STAGE_PREREQUISITES, ApiError, digest_of, new_id, utc_now
 from mie.imaging.decode import decode_image
 from mie.persistence import Database, Repository
 
@@ -39,6 +39,7 @@ class TaskConfigIn(BaseModel):
     business_type: str
     enable_vlm_fallback: bool = False
     qr_only: bool = False
+    vlm_acceptance: str | None = None
 
 
 class TaskCreate(BaseModel):
@@ -104,6 +105,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "gpu_max_running": settings.gpu_max_running,
             "enable_vlm_crop": settings.enable_vlm_crop,
             "enable_parseq": settings.enable_parseq,
+            "parseq": engines.parseq.backend,
+            "parseq_base_url": settings.parseq_base_url,
+            "stages": STAGE_CATALOG,
         }
 
     @app.post("/v1/tasks")
@@ -151,7 +155,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "reason": row.get("reason"),
                 "dispatches": row.get("dispatches") or [],
             })
-        return {"task_id": task_id, "task_status": task["status"], "active_run": task.get("active_run"), "stages": stages}
+        return {
+            "task_id": task_id,
+            "task_status": task["status"],
+            "active_run": task.get("active_run"),
+            "catalog": STAGE_CATALOG,
+            "stages": stages,
+        }
 
     @app.get("/v1/tasks/{task_id}/trace")
     def get_trace(task_id: str, request: Request):
@@ -281,6 +291,8 @@ def _accept(app: FastAPI, caller: str, payload: TaskCreate):
     settings: Settings = app.state.settings
     if payload.config.business_type not in {"receiving_verification", "material_preparation_verification"}:
         raise ApiError(400, "INVALID_REQUEST", "business_type 无法识别")
+    if payload.config.vlm_acceptance not in {None, "legacy", "strict"}:
+        raise ApiError(400, "INVALID_REQUEST", "vlm_acceptance 只能是 legacy 或 strict")
     if len(payload.image_base64) > settings.max_images:
         raise ApiError(413, "IMAGE_LIMIT_EXCEEDED", "图片张数超过上限", details={"max_images": settings.max_images})
     encoded_size = sum(len(item) for item in payload.image_base64)
@@ -308,6 +320,7 @@ def _accept(app: FastAPI, caller: str, payload: TaskCreate):
         "business_type": payload.config.business_type,
         "enable_vlm_fallback": payload.config.enable_vlm_fallback,
         "qr_only": payload.config.qr_only,
+        "vlm_acceptance": payload.config.vlm_acceptance,
         "schema": "mie-demo-4.1",
     }
     digest = digest_of(digest_body)
@@ -319,6 +332,7 @@ def _accept(app: FastAPI, caller: str, payload: TaskCreate):
         "business_type": payload.config.business_type,
         "enable_vlm_fallback": bool(payload.config.enable_vlm_fallback) and settings.enable_vlm_fallback_server,
         "qr_only": payload.config.qr_only,
+        "vlm_acceptance": payload.config.vlm_acceptance if payload.config.vlm_acceptance in {"legacy", "strict"} else None,
         "order_requested": payload.order_context is not None,
     }
     now = utc_now()

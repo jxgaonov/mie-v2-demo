@@ -15,8 +15,23 @@ _INELIGIBLE_ROLE = {
     "TITLE_CLUE": "TITLE_CLUE",
     "TITLE_REGION": "TITLE_CLUE",
     "FIELD_PREFIX_REJECTED": "FIELD_PREFIX_REJECTED",
+    "VALUE_MISSING": "VALUE_MISSING",
+    "FORMAT_INVALID": "FORMAT_INVALID",
+    "DIAGNOSTIC_BACKGROUND": "DIAGNOSTIC_BACKGROUND",
+    "VLM_UNVERIFIED": "VLM_UNVERIFIED",
 }
-_THRESHOLD_REJECT = {"FIELD_OCCLUDED", "BELOW_THRESHOLD", "NO_VALUE"}
+_REASON_PRIORITY = (
+    "VALUE_MISSING",
+    "FORMAT_INVALID",
+    "FIELD_OCCLUDED",
+    "BELOW_THRESHOLD",
+    "FIELD_ROLE_UNCONFIRMED",
+    "TITLE_CLUE",
+    "FIELD_PREFIX_REJECTED",
+    "VLM_UNVERIFIED",
+    "NO_VALUE",
+    "DIAGNOSTIC_BACKGROUND",
+)
 
 
 def resolve_fields(candidates: list[dict], *, required_keys: list[str], occluded_polygons: list | None = None) -> list[dict]:
@@ -89,11 +104,13 @@ def _classify(cand: dict, occluded_polygons: list) -> dict:
 
 
 def _missing_reason(rejected: list[dict]) -> str:
-    failed = [item for item in rejected if item.get("_reject") in _THRESHOLD_REJECT]
-    chosen = (failed or rejected or [None])[0]
-    if not chosen:
+    reasons = [item.get("_reject") for item in rejected if item.get("_reject")]
+    for code in _REASON_PRIORITY:
+        if code in reasons:
+            return code
+    if not reasons:
         return "NOT_FOUND"
-    return chosen["_reject"]
+    return reasons[0]
 
 
 def _publish(item: dict, acceptance: str) -> dict:

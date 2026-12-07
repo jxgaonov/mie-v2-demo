@@ -5,6 +5,7 @@ from pathlib import Path
 
 from mie.adapters.layout import layout_snapshot
 from mie.config import Settings
+from mie.domain.common import FIELD_KEYS
 
 
 def _read_json(path: Path) -> dict:
@@ -17,8 +18,36 @@ def business_profile(business_type: str, settings=None) -> dict:
     return _read_json(path)
 
 
+def validate_fallback_fields(raw) -> list[str]:
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("recognition_fallback_fields 不能为空")
+    seen = []
+    for key in raw:
+        if key not in FIELD_KEYS:
+            raise ValueError(f"未知补读字段 {key}")
+        if key not in seen:
+            seen.append(key)
+    return seen
+
+
+def fallback_fields_of(business: dict) -> list[str]:
+    """旧快照没有补读清单时，沿用当时的订单必核字段。"""
+    raw = business.get("recognition_fallback_fields")
+    if raw is None:
+        raw = business.get("required_supplier_fields") or ["material_name", "batch_no"]
+    seen = []
+    for key in raw or []:
+        if key in FIELD_KEYS and key not in seen:
+            seen.append(key)
+    return seen or ["material_name", "batch_no"]
+
+
 def frozen_profile(business_type: str, settings) -> dict:
-    business = business_profile(business_type, settings)
+    business = dict(business_profile(business_type, settings))
+    raw = business.get("recognition_fallback_fields")
+    if raw is None:
+        raw = business.get("required_supplier_fields") or ["material_name", "batch_no"]
+    business["recognition_fallback_fields"] = validate_fallback_fields(list(raw))
     quality = _read_json(settings.quality_profile)
     geometry = _read_json(settings.geometry_profile)
     layout = layout_snapshot(settings)
@@ -53,5 +82,6 @@ def frozen_profile(business_type: str, settings) -> dict:
             "vlm_model": settings.vlm_model,
             "layout_mode": settings.layout_mode,
             "uie_base_url": settings.uie_base_url,
+            "parseq_base_url": settings.parseq_base_url,
         },
     }

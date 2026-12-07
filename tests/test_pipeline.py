@@ -14,6 +14,7 @@ from PIL import Image
 
 from mie.api.app import create_app
 from mie.config import Settings
+from mie.domain.common import STAGE_CATALOG
 from mie.evidence import resolve_fields
 from mie.imaging.geometry import apply_point, model_point_to_raw, translate_matrix
 from mie.recognition import extract_fields
@@ -146,15 +147,30 @@ def test_appendix_run_all_without_model_does_not_invent_boxes(client: TestClient
     assert body["supplier_label"] == []
     assert body["tpx_label"] == []
     assert body["order_verification"]["material"]["status"] == "REVIEW"
-    assert body["order_verification"]["material"]["reason"] == "NO_BINDING_SIGNAL"
     assert body["order_verification"]["batch"]["status"] == "SKIPPED"
+    assert body["order_verification"]["reason"] == "NO_BINDING_SIGNAL"
+    assert "reason" not in body["order_verification"]["material"]
+    assert "reason" not in body["order_verification"]["batch"]
     assert [item["label-type"] for item in body["images"]] == [None, None]
-    assert body["process_info"]["kie_channel"] == "SKIPPED"
+    assert "kie_channel" not in body["process_info"]
+    assert "channel_details" not in body["process_info"]
+    assert "raw_image_id" not in body
+    assert all(item.get("width") and item.get("height") for item in body["images"])
     stages = {item["stage_id"]: item for item in client.get(f"/v1/tasks/{task_id}/stages").json()["stages"]}
     assert stages["DETECT"]["status"] == "COMPLETED"
     assert [item["code"] for item in stages["DETECT"]["warnings"]] == ["DETECTOR_MODEL_MISSING", "DETECTOR_MODEL_MISSING"]
     assert stages["OCR"]["status"] == "SKIPPED"
     assert stages["OCR"]["reason"] == "NO_SUPPLIER_ROI"
+    published = {item["stage_id"]: item for item in body["process_info"]["stages"]}
+    assert list(published) == [item["stage_id"] for item in STAGE_CATALOG]
+    assert published["OCR"]["elapsed_ms"] is None
+    assert published["FINALIZE"]["status"] == "COMPLETED"
+    assert published["FINALIZE"]["elapsed_ms"] is not None
+    assert body["process_info"]["timing_mode"] == "run_all_wall_clock"
+    saved = stages["FINALIZE"]["outputs"]["response"]["process_info"]
+    assert body["process_info"]["total_time_ms"] == saved["total_time_ms"]
+    again = client.get(f"/v1/tasks/{task_id}").json()
+    assert again["process_info"]["total_time_ms"] == body["process_info"]["total_time_ms"]
 
 
 def test_ocr_rerun_without_labels_does_not_call_engine(client: TestClient):
@@ -212,7 +228,7 @@ def test_qr_only_skips_text(client: TestClient):
     payload["config"]["qr_only"] = True
     task_id = client.post("/v1/tasks", json=payload).json()["task_id"]
     body = client.post(f"/v1/tasks/{task_id}/run-all").json()
-    assert body["process_info"]["kie_channel"] == "SKIPPED"
+    assert "kie_channel" not in body["process_info"]
     assert body["supplier_label"] == []
     assert body["tpx_label"] == []
     assert body["verification_status"] == "REVIEW"
@@ -334,13 +350,27 @@ def test_vlm_request_sends_image_and_rejects_unquoted_field(monkeypatch):
         "image_width": 20,
         "image_height": 20,
         "requested_fields": ["material_name"],
-        "ocr_blocks": [{"text": "产品名称：佛手"}],
+        "expected": {"material_code": "M-1008"},
+        "ocr_blocks": [{
+            "block_id": "B1",
+            "line_id": 0,
+            "text": "产品名称：佛手",
+            "polygon_roi": [[1, 1], [18, 1], [18, 8], [1, 8]],
+        }],
         "max_inference_ms": 2000,
     })
     content = captured["payload"]["messages"][0]["content"]
+    assert captured["payload"]["temperature"] == 0
     assert any(part.get("type") == "image_url" and "abc" in part["image_url"]["url"] for part in content)
-    assert "产品名称：佛手" in content[0]["text"]
+    body = json.loads(content[0]["text"])
+    assert body["prompt_version"] == "field-vlm-2026-12"
+    assert list(body["field_definitions"]) == ["material_name"]
+    assert body["ocr_blocks"][0]["line_id"] == 0
+    assert len(body["response_schema"]["fields"][0]["polygon_roi"]) == 4
+    assert "expected" not in body
+    assert "M-1008" not in content[0]["text"]
     assert fields[0]["value_raw"] == "佛手"
+    assert fields[0]["role_basis"] == "ANCHOR_SAME_LINE"
     assert notes == []
     rejected, reasons = _accept_vlm_fields(
         [{"key": "batch_no", "value_raw": "001", "evidence_quote": "不存在", "polygon_roi": [[0, 0], [1, 0], [1, 1]]}],

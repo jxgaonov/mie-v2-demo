@@ -70,7 +70,7 @@ class Settings:
     detect_input: int = 640
     detect_score: float = 0.25
     detect_max_candidates: int = 12
-    prompt_version: str = "field-vlm-demo-1"
+    prompt_version: str = "field-vlm-2026-12"
     profile_version: str = "preparation-demo-1"
     resources_dir: Path = field(default_factory=lambda: RESOURCES)
     geometry_profile: Path = field(default_factory=lambda: RESOURCES / "geometry_profile.json")
@@ -83,6 +83,7 @@ class Settings:
     layout_max_ms: int = 50
     ocr_signature: str = ""
     uie_base_url: str = ""
+    parseq_base_url: str = ""
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -126,6 +127,7 @@ class Settings:
             detect_input=_int("MIE_DETECT_INPUT", 640),
             detect_score=float(os.environ.get("MIE_DETECT_SCORE", "0.25")),
             detect_max_candidates=_int("MIE_DETECT_MAX_CANDIDATES", 12),
+            prompt_version=os.environ.get("MIE_PROMPT_VERSION", "field-vlm-2026-12"),
             resources_dir=resources,
             geometry_profile=Path(os.environ.get("MIE_GEOMETRY_PROFILE", resources / "geometry_profile.json")),
             quality_profile=Path(os.environ.get("MIE_QUALITY_PROFILE", resources / "quality_profile.json")),
@@ -137,6 +139,7 @@ class Settings:
             layout_max_ms=_int("MIE_LAYOUT_MAX_MS", 50),
             ocr_signature=os.environ.get("MIE_OCR_SIGNATURE", ""),
             uie_base_url=os.environ.get("MIE_UIE_BASE_URL", ""),
+            parseq_base_url=os.environ.get("MIE_PARSEQ_BASE_URL", ""),
         )
 
     def detector_pair(self) -> tuple[Path, Path]:

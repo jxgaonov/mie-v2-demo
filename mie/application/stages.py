@@ -6,6 +6,7 @@ from typing import Any
 
 import cv2
 
+from mie.application import fallback_fields_of
 from mie.domain.common import FIELD_KEYS, freeze, new_id, warning
 from mie.evidence import resolve_fields
 from mie.imaging.decode import load_bgr
@@ -35,14 +36,18 @@ from mie.imaging.labels import (
     warp_safe_roi,
 )
 from mie.imaging.quality import inspect_image
-from mie.adapters.uie import PROMPTS
+from mie.adapters.uie import PROMPTS, UieUnavailable
+from mie.adapters.vlm_prompt import LEGACY_VERSION
 from mie.recognition import (
+    _find_anchors,
+    accept_batch_text,
+    batch_region_in_roi,
     batch_reread_needed,
-    build_checks,
     candidates_from_uie,
-    decide_route,
-    extract_fields,
+    decide_admission,
+    fold_width,
     normalize_value,
+    plan_uie_followup,
     serialize_ocr,
 )
 from mie.verification import bind_packages, verify
@@ -569,19 +574,17 @@ def stage_extract(task, repo, engines, settings, budget_ms: int) -> dict:
         layout_result = _layout_for_label(
             label, blocks, doc, repo, engines, layout_info, legacy, mode, geometry_version, budget_ms
         )
-        checks = build_checks(
+        decision = decide_admission(
             blocks,
+            layout_result=layout_result,
+            thresholds=(layout_info or {}).get("thresholds"),
             quality_status=label.get("quality_status"),
             crop_status=label.get("crop_status"),
             occluded_ratio=occluded_ratio,
-            uie_requires_code=bool(business.get("uie_requires_code")),
-            code_ready=_code_ready(repo, task["task_id"], label),
-            layout_result=layout_result,
-            thresholds=(layout_info or {}).get("thresholds"),
         )
-        decision = decide_route(checks, mode=mode)
         decision["layout_release_id"] = (layout_info or {}).get("release_id")
         decision["timings_ms"] = dict(layout_result.get("timings_ms") or _blank_timings())
+        decision["targets"] = fallback_fields_of(business)
         candidates = _extract_for_route(decision, blocks, bounds, engines, budget_ms)
         for cand in candidates:
             cand["field_candidate_id"] = f"FC-{repo.next_counter(task['task_id'], 'field')}"
@@ -597,8 +600,12 @@ def stage_extract(task, repo, engines, settings, budget_ms: int) -> dict:
 
 
 def stage_parseq(task, repo, engines, settings, budget_ms: int) -> dict:
+    if task["config"].get("qr_only"):
+        return {"status": "SKIPPED", "reason": "QR_ONLY", "warnings": [], "payload": {"reads": [], "applicable": False}, "dispatches": []}
     if not task["profile_snapshot"]["server"].get("enable_parseq", True):
-        return {"status": "SKIPPED", "reason": "PARSEQ_DISABLED", "warnings": [], "payload": {"reads": []}, "dispatches": []}
+        return {"status": "SKIPPED", "reason": "PARSEQ_DISABLED", "warnings": [], "payload": {"reads": [], "applicable": False}, "dispatches": []}
+    if not task["config"].get("parseq_diagnostic"):
+        return {"status": "SKIPPED", "reason": "PARSEQ_NOT_IN_ROUTE", "warnings": [], "payload": {"reads": [], "applicable": False}, "dispatches": []}
     extracted = _payload(repo, task["task_id"], "EXTRACT")
     labels = {item["label_id"]: item for item in _labels(repo, task["task_id"])}
     documents = {item["label_id"]: item for item in _payload(repo, task["task_id"], "OCR").get("documents") or []}
@@ -620,9 +627,11 @@ def stage_parseq(task, repo, engines, settings, budget_ms: int) -> dict:
     warnings = []
     for raw_image_id, lines in grouped.items():
         sha = lines[0].get("sha256")
+        label = labels.get(lines[0].get("label_id"))
+        prepared = _attach_reread_crops(repo, label, lines, (documents.get(lines[0].get("label_id")) or {}).get("blocks") or [])
 
-        def runner(sha=sha, lines=lines):
-            return engines.parseq.read_lines(sha, lines)
+        def runner(sha=sha, prepared=prepared):
+            return engines.parseq.read_lines(sha, prepared)
 
         receipt = engines.ocr_sched.submit(
             {
@@ -646,20 +655,31 @@ def stage_parseq(task, repo, engines, settings, budget_ms: int) -> dict:
             warnings.append(warning(receipt["reason"], "批次重读未执行", raw_image_id=raw_image_id))
             continue
         for line in value or []:
-            raw = line["text"]
+            raw = line.get("text") or ""
+            backend = line.get("backend") or "unavailable"
+            if not raw:
+                warnings.append(warning(line.get("reason") or "PARSEQ_EMPTY", "批次重读没有返回文字", raw_image_id=raw_image_id, label_id=line.get("label_id")))
+                continue
+            if not accept_batch_text(raw):
+                warnings.append(warning("FORMAT_INVALID", "批次重读结果不符合批次格式", raw_image_id=raw_image_id, label_id=line.get("label_id")))
+                continue
+            engine_name = "PARSeq" if backend in {"fixture", "parseq-http"} else "PaddleOCR"
+            score = line.get("engine_score")
             reads.append({
                 "label_id": line["label_id"],
                 "raw_image_id": raw_image_id,
                 "line_id": line.get("line_id"),
                 "text": raw,
-                "engine_score": line.get("engine_score"),
+                "engine_score": score,
+                "ocr_score": score,
                 "polygon_raw": line.get("polygon_raw"),
                 "source_block_ids": line.get("source_block_ids") or [],
                 "key": "batch_no",
                 "value_raw": raw,
                 "value": normalize_value("batch_no", raw),
-                "engine": "PARSeq",
-                "role_basis": "PARSEQ_REREAD",
+                "engine": engine_name,
+                "backend": backend,
+                "role_basis": "PARSEQ_REREAD" if engine_name == "PARSeq" else "OCR_REGION_REREAD",
                 "field_candidate_id": f"FC-{repo.next_counter(task['task_id'], 'field')}",
                 "evidence_ids": [f"E-{repo.next_counter(task['task_id'], 'evidence'):04d}"],
                 "block_ids": line.get("source_block_ids") or [],
@@ -668,43 +688,102 @@ def stage_parseq(task, repo, engines, settings, budget_ms: int) -> dict:
 
 
 def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
+    started = time.perf_counter()
+    deadline = started + max(0, budget_ms) / 1000
+    server = (task.get("profile_snapshot") or {}).get("server") or {}
+    prompt_version = server["prompt_version"] if "prompt_version" in server else None
+    if task["config"].get("qr_only"):
+        return {"status": "SKIPPED", "reason": "QR_ONLY", "warnings": [], "payload": {"observations": []}, "dispatches": []}
     server_on = task["profile_snapshot"]["server"].get("enable_vlm_fallback_server", True)
     request_on = bool(task["config"].get("enable_vlm_fallback"))
     extracted = {item["label_id"]: item for item in (_payload(repo, task["task_id"], "EXTRACT").get("labels") or [])}
     documents_ocr = {item["label_id"]: item for item in _payload(repo, task["task_id"], "OCR").get("documents") or []}
-    parseq_reads = _payload(repo, task["task_id"], "PARSEQ").get("reads") or []
     labels = [item for item in _labels(repo, task["task_id"]) if item.get("role") == "supplier" and item.get("crop_status") == "READY"]
     if not labels:
         return {"status": "SKIPPED", "reason": "NO_SUPPLIER_ROI", "warnings": [], "payload": {"observations": []}, "dispatches": []}
-    required = task["profile_snapshot"]["business"].get("required_supplier_fields") or ["material_name", "batch_no"]
+    business = task["profile_snapshot"]["business"]
+    required = business.get("required_supplier_fields") or ["material_name", "batch_no"]
+    fallback = fallback_fields_of(business)
     observations = []
     dispatches = []
     warnings = []
-    by_image: dict[str, dict] = {}
-    for label in sorted(labels, key=lambda item: item["label_id"]):
-        candidates = list((extracted.get(label["label_id"]) or {}).get("candidates") or [])
-        candidates.extend([item for item in parseq_reads if item["label_id"] == label["label_id"]])
-        resolved = resolve_fields(candidates, required_keys=required, occluded_polygons=_region_outers(label.get("occluded_regions")))
-        missing = [item["key"] for item in resolved if item["key"] in required and item["status"] != "RECOGNIZED"]
-        if not missing:
+    rows = []
+    for label in labels:
+        route = (extracted.get(label["label_id"]) or {}).get("route") or {}
+        resolved = resolve_fields(
+            list((extracted.get(label["label_id"]) or {}).get("candidates") or []),
+            required_keys=list(dict.fromkeys([*FIELD_KEYS, *required, *fallback])),
+            occluded_polygons=_region_outers(label.get("occluded_regions")),
+        )
+        plan = _vlm_plan(route, resolved, required, fallback)
+        if plan is None:
+            observations.append({
+                "label_id": label["label_id"],
+                "raw_image_id": label["raw_image_id"],
+                "trigger": "NONE",
+                "missing": [],
+                "requested_fields": [],
+                "selected": False,
+                "outcome": "VLM_NOT_NEEDED",
+                "dispatch_state": "SKIPPED",
+                "returned_fields": [],
+                "adopted_fields": [],
+            })
             continue
-        by_image.setdefault(label["raw_image_id"], label)
-        by_image[label["raw_image_id"]] = label if label["label_id"] <= by_image[label["raw_image_id"]]["label_id"] else by_image[label["raw_image_id"]]
-        observations.append({"label_id": label["label_id"], "missing": missing, "selected": False})
-    if not by_image:
-        return {"status": "SKIPPED", "reason": "VLM_NOT_NEEDED", "warnings": [], "payload": {"observations": []}, "dispatches": []}
+        blocks = (documents_ocr.get(label["label_id"]) or {}).get("blocks") or []
+        scores = [float(block.get("confidence") or 0) for block in blocks if (block.get("text") or "").strip()]
+        rows.append({
+            "label": label,
+            "label_id": label["label_id"],
+            "raw_image_id": label["raw_image_id"],
+            "targets": plan["targets"],
+            "trigger": plan["trigger"],
+            "missing_required": sum(1 for key in required if key in plan["targets"]),
+            "readable": (sum(scores) / len(scores)) if scores else 0.0,
+        })
+    if not rows:
+        return {"status": "SKIPPED", "reason": "VLM_NOT_NEEDED", "warnings": [], "payload": {"observations": observations}, "dispatches": []}
+    planned = choose_vlm_labels(rows)
+    for item in planned:
+        observations.append({
+            "label_id": item["label_id"],
+            "raw_image_id": item["raw_image_id"],
+            "trigger": item.get("trigger"),
+            "missing": item["targets"],
+            "requested_fields": item["targets"] if item["selected"] else [],
+            "selected": item["selected"],
+            "quota_reason": item.get("quota_reason"),
+            "outcome": None,
+            "dispatch_state": None,
+            "returned_fields": [],
+            "adopted_fields": [],
+        })
     if not (server_on and request_on):
         warnings.append(warning("VLM_DISABLED", "字段 VLM 开关未启用"))
+        for item in observations:
+            if item["selected"]:
+                item["outcome"] = "VLM_DISABLED"
+                item["dispatch_state"] = "SKIPPED"
         return {"status": "SKIPPED", "reason": "VLM_DISABLED", "warnings": warnings, "payload": {"observations": observations}, "dispatches": []}
-    for raw_image_id, label in by_image.items():
-        missing = next(item["missing"] for item in observations if item["label_id"] == label["label_id"])
+    for item in planned:
+        if not item["selected"]:
+            warnings.append(warning("VLM_IMAGE_QUOTA", "同一原图只补读一个供应商标签", raw_image_id=item["raw_image_id"], label_id=item["label_id"]))
+            for obs in observations:
+                if obs["label_id"] == item["label_id"] and obs.get("trigger"):
+                    obs["outcome"] = "VLM_IMAGE_QUOTA"
+                    obs["dispatch_state"] = "SKIPPED"
+            continue
+        label = item["label"]
+        missing = item["targets"]
+        raw_image_id = label["raw_image_id"]
         visible_text = any((block.get("text") or "").strip() for block in (documents_ocr.get(label["label_id"]) or {}).get("blocks") or [])
         if not visible_text and not label.get("roi_ref"):
             warnings.append(warning("VLM_NO_VISIBLE_CLUE", "当前标签没有可见原文或安全区域，未调用字段补读", raw_image_id=raw_image_id, label_id=label["label_id"]))
+            for obs in observations:
+                if obs["label_id"] == label["label_id"] and obs.get("trigger"):
+                    obs["outcome"] = "VLM_NO_VISIBLE_CLUE"
+                    obs["dispatch_state"] = "SKIPPED"
             continue
-        for item in observations:
-            if item["label_id"] == label["label_id"]:
-                item["selected"] = True
 
         def runner(label=label, missing=missing):
             doc = documents_ocr.get(label["label_id"]) or {}
@@ -730,6 +809,7 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
                         "text": block.get("text") or "",
                         "confidence": block.get("confidence"),
                         "polygon_roi": block.get("polygon_roi"),
+                        **({"line_id": block.get("line_id")} if block.get("line_id") is not None else {}),
                     }
                     for block in (doc.get("blocks") or [])
                 ],
@@ -737,6 +817,11 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
                     {"key": item.get("key"), "value_raw": item.get("value_raw"), "role_basis": item.get("role_basis")}
                     for item in (extracted.get(label["label_id"]) or {}).get("candidates") or []
                 ],
+                "prompt_version": prompt_version,
+                **({"acceptance": task["config"].get("vlm_acceptance")} if task["config"].get("vlm_acceptance") in {"legacy", "strict"} else {}),
+                "roi_to_raw": label.get("roi_to_raw"),
+                "visible_regions": label.get("visible_regions"),
+                "occluded_regions": label.get("occluded_regions"),
                 "max_inference_ms": min(settings.vlm_hard_limit_ms, budget_ms),
             })
 
@@ -758,12 +843,75 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
         dispatches.append(receipt)
         fields, notes = receipt.get("value") or ([], [])
         warnings.extend(notes or [])
+        current = next(obs for obs in observations if obs["label_id"] == label["label_id"] and obs.get("selected"))
+        current["prompt_version"] = prompt_version or LEGACY_VERSION
+        current["queue_ms"] = receipt.get("queue_ms")
+        current["inference_ms"] = receipt.get("inference_ms")
+        current["dispatch_state"] = receipt.get("state")
+        current["dispatch_reason"] = receipt.get("reason")
+        current["rejections"] = [
+            {"key": (note.get("pending") or note.get("clue") or {}).get("key"), "code": note.get("code")}
+            for note in notes or []
+            if note.get("code") not in {None, "VLM_UNVERIFIED_CLUE", "VLM_ROLE_UNCONFIRMED"}
+        ]
+        returned_keys = []
+        adopted_keys = []
+        clues = []
         if receipt.get("reason"):
+            current["outcome"] = receipt["reason"]
             warnings.append(warning(receipt["reason"], "字段补证未完成", raw_image_id=raw_image_id, label_id=label["label_id"]))
+        for note in notes or []:
+            code = (note or {}).get("code")
+            if code == "VLM_ROLE_UNCONFIRMED":
+                pending = dict(note.get("pending") or {})
+                pending["label_id"] = label["label_id"]
+                observations.append(_pending_observation(label, pending, "ROLE_UNCONFIRMED"))
+                if pending.get("key"):
+                    returned_keys.append(pending["key"])
+            elif code == "VLM_UNVERIFIED_CLUE":
+                clue = dict(note.get("clue") or {})
+                clue["label_id"] = label["label_id"]
+                clues.append(clue)
+                if clue.get("key"):
+                    returned_keys.append(clue["key"])
+        parseq = getattr(engines, "parseq", None)
+        if parseq is not None and getattr(parseq, "backend", "") != "parseq-http":
+            parseq = None
+        promoted, still_pending, local_ms = reread_vlm_clues(
+            load_bgr(repo.asset_path(label["roi_ref"], ".png")) if label.get("roi_ref") else None,
+            label.get("roi_to_raw"),
+            clues,
+            getattr(engines, "ocr", None),
+            label.get("sha256") or "",
+            deadline=deadline,
+            parseq=parseq,
+        )
+        current["local_ocr_ms"] = local_ms
+        for item in promoted:
+            item["vlm_origin"] = True
+            item["evidence_ids"] = [f"E-{repo.next_counter(task['task_id'], 'evidence'):04d}"]
+            item["field_candidate_id"] = f"FC-{repo.next_counter(task['task_id'], 'field')}"
+            observations.append(item)
+            if item.get("key"):
+                adopted_keys.append(item["key"])
+        for clue in still_pending:
+            observations.append(_pending_observation(label, clue, "UNVERIFIED"))
+        if not receipt.get("reason"):
+            if adopted_keys or fields:
+                current["outcome"] = "ACCEPTED"
+            elif clues:
+                current["outcome"] = "VLM_UNVERIFIED"
+            elif any((note or {}).get("code") == "VLM_ROLE_UNCONFIRMED" for note in notes or []):
+                current["outcome"] = "VLM_ROLE_UNCONFIRMED"
+            else:
+                current["outcome"] = "VLM_EMPTY"
         for field in fields or []:
             if not field.get("value_raw") or not field.get("polygon_roi"):
                 continue
             raw_value = field["value_raw"]
+            if field.get("key"):
+                returned_keys.append(field["key"])
+                adopted_keys.append(field["key"])
             observations.append({
                 "label_id": label["label_id"],
                 "key": field["key"],
@@ -772,12 +920,29 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
                 "engine": "Qwen2.5-VL",
                 "engine_score": None,
                 "role_basis": field.get("role_basis") or "VLM",
+                "vlm_origin": True,
                 "polygon_raw": apply_polygon(label["roi_to_raw"], field["polygon_roi"]) if field.get("polygon_roi") else None,
                 "evidence_quote": field.get("evidence_quote"),
                 "evidence_ids": [f"E-{repo.next_counter(task['task_id'], 'evidence'):04d}"],
                 "field_candidate_id": f"FC-{repo.next_counter(task['task_id'], 'field')}",
+                "block_ids": field.get("block_ids") or ([field["block_id"]] if field.get("block_id") else []),
             })
-    return {"status": "COMPLETED", "warnings": warnings, "reason": None, "payload": {"observations": observations}, "dispatches": dispatches, "queue_ms": sum(int(item.get("queue_ms") or 0) for item in dispatches)}
+        current["returned_fields"] = list(dict.fromkeys(returned_keys))
+        current["adopted_fields"] = list(dict.fromkeys(adopted_keys))
+    selected = [obs for obs in observations if obs.get("selected")]
+    outcomes = [obs.get("outcome") for obs in selected]
+    reason = None
+    if outcomes and "ACCEPTED" not in outcomes:
+        reason = next((item for item in outcomes if item), None)
+    called = bool(dispatches)
+    return {
+        "status": "COMPLETED" if called else "SKIPPED",
+        "warnings": warnings,
+        "reason": reason,
+        "payload": {"observations": observations},
+        "dispatches": dispatches,
+        "queue_ms": sum(int(item.get("queue_ms") or 0) for item in dispatches),
+    }
 
 
 def stage_codes(task, repo, engines, settings, budget_ms: int, role: str) -> dict:
@@ -836,7 +1001,10 @@ def stage_verify(task, repo, engines, settings, budget_ms: int) -> dict:
     labels = _labels(repo, task["task_id"])
     extracted = {item["label_id"]: item for item in _payload(repo, task["task_id"], "EXTRACT").get("labels") or []}
     parseq_reads = _payload(repo, task["task_id"], "PARSEQ").get("reads") or []
-    vlm_obs = [item for item in _payload(repo, task["task_id"], "FIELD_VLM").get("observations") or [] if item.get("value")]
+    vlm_obs = [
+        item for item in _payload(repo, task["task_id"], "FIELD_VLM").get("observations") or []
+        if item.get("value") and not item.get("provisional")
+    ]
     required = task["profile_snapshot"]["business"].get("required_supplier_fields") or ["material_name", "batch_no"]
     resolved_by_label = {}
     evidence = []
@@ -986,26 +1154,322 @@ def _layout_for_label(label, blocks, doc, repo, engines, layout_info, legacy, mo
     )
 
 
-def _extract_for_route(decision: dict, blocks: list[dict], bounds, engines, budget_ms: int) -> list[dict]:
+def vlm_targets(resolved: list[dict], *, required: list[str], fallback_fields: list[str]) -> list[str]:
+    """已有合格单值的字段不再补读。必核缺项排在其余配置字段前面。冲突仍可补证。"""
+    order = []
+    for key in [*required, *fallback_fields]:
+        if key in FIELD_KEYS and key not in order:
+            order.append(key)
+    by_key = {item["key"]: item for item in resolved}
+    wanted = []
+    for key in order:
+        if (by_key.get(key) or {}).get("status") == "RECOGNIZED":
+            continue
+        wanted.append(key)
+    return wanted
+
+
+def choose_vlm_labels(rows: list[dict]) -> list[dict]:
+    """每张原图只选一个标签：必核缺项多的优先，其次可读性，最后标签号。"""
+    grouped: dict[str, list[dict]] = {}
+    for row in rows:
+        grouped.setdefault(row["raw_image_id"], []).append(row)
+    chosen = []
+    for items in grouped.values():
+        ranked = sorted(
+            items,
+            key=lambda item: (-int(item.get("missing_required") or 0), -float(item.get("readable") or 0), item["label_id"]),
+        )
+        best = dict(ranked[0])
+        best["selected"] = True
+        best["quota_reason"] = None
+        chosen.append(best)
+        for other in ranked[1:]:
+            skipped = dict(other)
+            skipped["selected"] = False
+            skipped["quota_reason"] = "VLM_IMAGE_QUOTA"
+            chosen.append(skipped)
+    return chosen
+
+
+def _attach_reread_crops(repo, label: dict | None, lines: list[dict], blocks: list[dict]) -> list[dict]:
+    roi = None
+    if label and label.get("roi_ref") and label.get("roi_to_raw"):
+        try:
+            roi = load_bgr(repo.asset_path(label["roi_ref"], ".png"))
+        except Exception:
+            roi = None
+    height = width = 0
+    if roi is not None and getattr(roi, "size", 0):
+        height, width = roi.shape[:2]
+    prepared = []
+    for line in lines:
+        item = dict(line)
+        item.pop("image", None)
+        own = set(line.get("block_ids") or [])
+        blockers = [
+            block.get("polygon_raw")
+            for block in blocks
+            if block.get("block_id") not in own and block.get("polygon_raw") and _find_anchors(block.get("text") or "")
+        ]
+        if roi is not None and width and height:
+            box = batch_region_in_roi(
+                line.get("polygon_raw"),
+                label.get("roi_to_raw"),
+                width,
+                height,
+                anchor_only=bool(line.get("anchor_only")),
+                blockers=blockers,
+            )
+            if box:
+                x1, y1, x2, y2 = box
+                item["image"] = roi[y1:y2, x1:x2]
+                item["roi_box"] = [x1, y1, x2, y2]
+        prepared.append(item)
+    return prepared
+
+
+def _pending_observation(label: dict, clue: dict, outcome: str) -> dict:
+    polygon = clue.get("polygon_roi")
+    return {
+        "label_id": label["label_id"],
+        "key": clue.get("key"),
+        "value_raw": clue.get("value_raw"),
+        "value": None,
+        "engine": "Qwen2.5-VL",
+        "engine_score": None,
+        "role_basis": "VLM_UNVERIFIED",
+        "polygon_raw": apply_polygon(label.get("roi_to_raw"), polygon) if polygon and label.get("roi_to_raw") else None,
+        "evidence_quote": clue.get("evidence_quote"),
+        "provisional": True,
+        "vlm_origin": True,
+        "outcome": outcome,
+    }
+
+
+def reread_vlm_clues(roi, roi_to_raw, clues: list[dict], ocr, sha: str, *, deadline: float, parseq=None):
+    """同一安全区域的多条线索合并成一次局部 OCR。预算不够或角色仍无法确认时保持待核。"""
+    if not clues:
+        return [], [], None
+    if roi is None or not getattr(roi, "size", 0) or ocr is None or time.perf_counter() + 0.4 > deadline:
+        return [], list(clues), None
+    promoted = []
+    pending = []
+    started = time.perf_counter()
+    for group in _cluster_clues(clues):
+        if time.perf_counter() + 0.4 > deadline:
+            pending.extend(group)
+            continue
+        crop = _clue_crop(roi, [item.get("polygon_roi") for item in group])
+        if crop is None:
+            pending.extend(group)
+            continue
+        blocks, _notes = ocr.read(crop, f"{sha}:vlm-clue", None)
+        text = "\n".join(block.get("text") or "" for block in blocks)
+        if parseq is not None and any(item.get("key") == "batch_no" for item in group) and time.perf_counter() < deadline:
+            text = _parseq_text(parseq, crop, text)
+        for clue in group:
+            confirmed = _confirm_reread_text(text, blocks, clue, roi_to_raw, getattr(ocr, "backend", ""))
+            if confirmed:
+                promoted.append(confirmed)
+            else:
+                pending.append(clue)
+    return promoted, pending, int((time.perf_counter() - started) * 1000)
+
+
+def promote_vlm_clue(roi, roi_to_raw, clue: dict, ocr, sha: str) -> dict | None:
+    """图上没有原文的线索必须由局部复读确认完整值和字段角色。"""
+    if roi is None or not getattr(roi, "size", 0) or ocr is None:
+        return None
+    crop = _clue_crop(roi, [clue.get("polygon_roi")])
+    if crop is None:
+        return None
+    blocks, _notes = ocr.read(crop, f"{sha}:vlm-clue", None)
+    text = "\n".join(block.get("text") or "" for block in blocks)
+    return _confirm_reread_text(text, blocks, clue, roi_to_raw, getattr(ocr, "backend", ""))
+
+
+def _confirm_reread_text(text: str, blocks: list, clue: dict, roi_to_raw, backend: str) -> dict | None:
+    from mie.adapters.vlm_accept import local_role
+
+    raw = clue.get("value_raw") or ""
+    role = local_role(clue.get("key"), text, raw)
+    value = normalize_value(clue.get("key"), raw) if role else None
+    if not role or not value:
+        return None
+    score = min((float(block.get("confidence") or 0) for block in blocks), default=0.0)
+    polygon = clue.get("polygon_roi")
+    return {
+        "label_id": clue.get("label_id"),
+        "key": clue.get("key"),
+        "value_raw": raw,
+        "value": value,
+        "engine": "PARSeq" if backend == "parseq-http" else "PaddleOCR",
+        "engine_score": score,
+        "ocr_score": score,
+        "role_basis": role,
+        "polygon_raw": apply_polygon(roi_to_raw, polygon) if roi_to_raw and polygon else polygon,
+        "evidence_quote": text,
+        "backend": backend,
+        "localize_source": "Qwen2.5-VL",
+        "read_source": backend or "paddleocr",
+        "provisional": False,
+    }
+
+
+def _parseq_text(parseq, crop, ocr_text: str) -> str:
+    if not any(phrase in fold_width(ocr_text) for phrase in ("批号", "LOT", "Batch")):
+        return ocr_text
+    try:
+        rows, _notes = parseq.read_lines("", [{"key": "batch_no", "label_id": "vlm", "line_id": 1, "image": crop}])
+    except Exception:
+        return ocr_text
+    extra = "\n".join(row.get("text") or "" for row in rows or [])
+    return f"{ocr_text}\n{extra}" if extra else ocr_text
+
+
+def _cluster_clues(clues: list[dict]) -> list[list[dict]]:
+    boxes = [_clue_bounds(clue) for clue in clues]
+    parent = list(range(len(clues)))
+
+    def find(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    for left in range(len(clues)):
+        for right in range(left + 1, len(clues)):
+            if boxes[left] and boxes[right] and _bounds_near(boxes[left], boxes[right]):
+                parent[find(left)] = find(right)
+    groups: dict[int, list] = {}
+    for index, clue in enumerate(clues):
+        groups.setdefault(find(index), []).append(clue)
+    return list(groups.values())
+
+
+def _clue_bounds(clue: dict):
+    polygon = clue.get("polygon_roi") or []
+    try:
+        return polygon_bounds(polygon)
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def _bounds_near(left, right) -> bool:
+    ax1, ay1, ax2, ay2 = left
+    bx1, by1, bx2, by2 = right
+    gap_x = max(0.0, max(ax1, bx1) - min(ax2, bx2))
+    gap_y = max(0.0, max(ay1, by1) - min(ay2, by2))
+    return gap_x <= 16 and gap_y <= 16
+
+
+def _clue_crop(roi, polygons: list):
+    height, width = roi.shape[:2]
+    points = [point for polygon in polygons if polygon for point in polygon]
+    if not points:
+        return None
+    try:
+        xs = [float(point[0]) for point in points]
+        ys = [float(point[1]) for point in points]
+    except (TypeError, ValueError, IndexError):
+        return None
+    x1, y1 = max(0, int(min(xs)) - 4), max(0, int(min(ys)) - 4)
+    x2, y2 = min(width, int(max(xs)) + 4), min(height, int(max(ys)) + 4)
+    if x2 - x1 < 2 or y2 - y1 < 2:
+        return None
+    return roi[y1:y2, x1:x2]
+
+
+def _extract_for_route(decision: dict, blocks: list[dict], _bounds, engines, budget_ms: int) -> list[dict]:
     timings = decision.setdefault("timings_ms", _blank_timings())
-    if decision.get("requested_channel") != "UIE":
-        decision["executed_channel"] = "RULE"
-        decision["base_channel"] = "RULE"
-        return extract_fields(blocks, engine="rule-kie", label_bounds=bounds)
+    targets = [key for key in (decision.get("targets") or FIELD_KEYS) if key in FIELD_KEYS]
+    entry = decision.get("entry")
+    if entry not in {"UIE", "VLM"}:
+        entry = "UIE" if decision.get("requested_channel") == "UIE" else "VLM"
+        decision["entry"] = entry
+    if entry != "UIE":
+        decision["executed_channel"] = "VLM"
+        decision["base_channel"] = "VLM"
+        decision["requested_channel"] = "VLM"
+        decision["vlm_fields"] = list(targets)
+        decision["vlm_reason"] = decision.get("vlm_reason") or "GATE_FAILED"
+        decision["uie_scores"] = []
+        decision["field_sources"] = _pending_sources(targets, decision["vlm_reason"])
+        return []
     started = time.perf_counter()
     try:
+        uie = getattr(engines, "uie", None)
+        available = getattr(uie, "available", None)
+        if uie is None or (callable(available) and not available()):
+            raise UieUnavailable("UIE_ENGINE_UNAVAILABLE")
         content, char_map = serialize_ocr(blocks)
         results = engines.uie.extract(content, PROMPTS, timeout_s=max(0.2, budget_ms / 1000))
         timings["uie"] = int((time.perf_counter() - started) * 1000)
-        decision["executed_channel"] = "UIE"
-        decision["base_channel"] = "UIE"
-        return candidates_from_uie(content, char_map, results, blocks)
-    except Exception:
+    except Exception as exc:
         timings["uie"] = int((time.perf_counter() - started) * 1000)
-        decision["executed_channel"] = "RULE"
-        decision["base_channel"] = "RULE"
-        decision["reason_codes"] = [*(decision.get("reason_codes") or []), "UIE_ENGINE_UNAVAILABLE"]
-        return extract_fields(blocks, engine="rule-kie", label_bounds=bounds)
+        code = _uie_failure_code(exc)
+        decision["executed_channel"] = "UIE_FAILED"
+        decision["base_channel"] = "UIE"
+        decision["reason_codes"] = [*(decision.get("reason_codes") or []), code]
+        decision["vlm_fields"] = list(targets)
+        decision["vlm_reason"] = code
+        decision["uie_scores"] = [{"key": key, "probability": None, "status": "FAIL", "reason": code} for key in targets]
+        decision["field_sources"] = _pending_sources(targets, code)
+        return []
+    if not isinstance(results, list):
+        results = []
+    kept, sources, gaps, vlm_reason, scores = plan_uie_followup(
+        candidates_from_uie(content, char_map, results, blocks),
+        results,
+        targets,
+    )
+    decision["executed_channel"] = "UIE+VLM" if gaps else "UIE"
+    decision["base_channel"] = "UIE"
+    decision["vlm_fields"] = gaps
+    decision["vlm_reason"] = vlm_reason
+    decision["uie_scores"] = scores
+    decision["field_sources"] = sources
+    return kept
+
+
+def _pending_sources(targets: list[str], reason: str) -> list[dict]:
+    wanted = set(targets)
+    return [
+        {"key": key, "source": "NONE", "fallback_reason": reason if key in wanted else None}
+        for key in FIELD_KEYS
+    ]
+
+
+def _uie_failure_code(exc: BaseException) -> str:
+    import urllib.error
+
+    if isinstance(exc, UieUnavailable):
+        return "UIE_ENGINE_UNAVAILABLE"
+    if isinstance(exc, TimeoutError):
+        return "UIE_TIMEOUT"
+    if isinstance(exc, urllib.error.URLError):
+        return "UIE_TIMEOUT" if "timed out" in str(exc).lower() else "UIE_ENGINE_UNAVAILABLE"
+    text = str(exc).lower()
+    if "timed out" in text or "timeout" in text:
+        return "UIE_TIMEOUT"
+    return "UIE_RESPONSE_INVALID"
+
+
+def _vlm_plan(route: dict, resolved: list[dict], required: list[str], fallback: list[str]) -> dict | None:
+    entry = route.get("entry")
+    if entry in {"UIE", "VLM"}:
+        fields = [key for key in (route.get("vlm_fields") or []) if key in FIELD_KEYS]
+        if entry == "VLM" and not fields:
+            fields = [key for key in fallback if key in FIELD_KEYS]
+        if not fields:
+            return None
+        trigger = route.get("vlm_reason") or ("GATE_FAILED" if entry == "VLM" else "UIE_GAP")
+        return {"targets": fields, "trigger": trigger}
+    fields = vlm_targets(resolved, required=required, fallback_fields=fallback)
+    if not fields:
+        return None
+    return {"targets": fields, "trigger": "LEGACY"}
 
 
 def _kept_blocks(blocks: list[dict], label: dict) -> list[dict]:
@@ -1044,16 +1508,6 @@ def _classify_blocks(blocks: list[dict], label: dict) -> list[tuple[dict, str | 
             continue
         classified.append((block, None))
     return classified
-
-
-def _code_ready(repo, task_id: str, label: dict) -> bool:
-    observations = _payload(repo, task_id, "CROP").get("observations") or []
-    return any(
-        code.get("owner_label_id") == label.get("label_id")
-        and code.get("protocol_status") == "VALID"
-        and code.get("payload")
-        for code in observations
-    )
 
 
 def _region_outers(regions: list | None) -> list:
@@ -1107,7 +1561,9 @@ def _evidence_from_candidate(task_id: str, label: dict, cand: dict, status: str)
         "task_id": task_id,
         "raw_image_id": label["raw_image_id"],
         "label_id": label["label_id"],
+        "key": cand.get("key"),
         "source": cand.get("engine"),
+        "vlm_origin": bool(cand.get("vlm_origin") or cand.get("engine") == "Qwen2.5-VL" or cand.get("role_basis") == "VLM"),
         "source_ids": cand.get("block_ids") or [],
         "polygon_raw": cand.get("polygon_raw"),
         "value_raw": cand.get("value_raw"),

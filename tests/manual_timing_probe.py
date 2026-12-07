@@ -55,9 +55,8 @@ def main():
 
     view = call("GET", f"/v1/tasks/{tid}")
     pi = view["process_info"]
-    stages = call("GET", f"/v1/tasks/{tid}/stages")["stages"]
-    per_stage = {s["stage_id"]: s["execution_ms"] or 0 for s in stages}
-    total_sum = sum(per_stage.values())
+    per_stage = {s["stage_id"]: s.get("elapsed_ms") for s in pi["stages"]}
+    total_sum = sum(value for value in per_stage.values() if isinstance(value, int))
     print("task_status:", view["task_status"])
     print("timing_mode:", pi["timing_mode"], "total:", pi["total_time_ms"], "阶段之和:", total_sum)
     print("分阶段:", per_stage)

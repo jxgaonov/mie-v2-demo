@@ -1,23 +1,11 @@
 from __future__ import annotations
 
+import json
 import time
+from pathlib import Path
 
-from mie.domain.common import FIELD_KEYS
-
-# 计入总耗时的环节（RECEIVE 恒为 0，不计）
-TOTAL_STAGES = (
-    "QUALITY",
-    "DETECT",
-    "CROP",
-    "OCR",
-    "EXTRACT",
-    "PARSEQ",
-    "FIELD_VLM",
-    "STK_CODES",
-    "PPR_CODES",
-    "VERIFY",
-    "FINALIZE",
-)
+from mie.domain.common import FIELD_KEYS, STAGE_CATALOG
+from mie.imaging.geometry import polygon_bounds, reading_quad
 
 
 WARNING_TEXT = {
@@ -38,53 +26,22 @@ def project_response(task: dict, repo, *, run_mode: str) -> dict:
     resolved = verified.get("resolved") or {}
     verification = verified.get("verification") or {}
     codes = verified.get("codes") or []
-    extracted = {item["label_id"]: item for item in (_payload(repo, task["task_id"], "EXTRACT").get("labels") or [])}
-    vlm = repo.latest_stage(task["task_id"], "FIELD_VLM")
+    documents = {item["label_id"]: item for item in (_payload(repo, task["task_id"], "OCR").get("documents") or [])}
+    image_size = {item["raw_image_id"]: (item.get("width"), item.get("height")) for item in images}
     supplier_labels = []
     if not task["config"].get("qr_only"):
         for label in labels:
             if label.get("role") != "supplier":
                 continue
             fields = {item["key"]: item for item in resolved.get(label["label_id"]) or []}
-            info = []
-            for key in FIELD_KEYS:
-                field = fields.get(key) or {}
-                warning = ""
-                if field.get("status") == "CONFLICT" and key == "batch_no":
-                    warning = "批次读数冲突，需人工核对"
-                elif field.get("status") not in {None, "RECOGNIZED", "SKIPPED"} and field.get("reason"):
-                    warning = field["reason"]
-                value = field.get("value") if field.get("status") == "RECOGNIZED" else None
-                info.append({
-                    "key": key,
-                    "value": value,
-                    "confidence": field.get("confidence") if value is not None else None,
-                    "source": field.get("source") if value is not None else "",
-                    "warning": warning,
-                    "evidence_ids": field.get("evidence_ids") or [],
-                    "decisions": [
-                        {
-                            "value_raw": cand.get("value_raw"),
-                            "acceptance": cand.get("acceptance"),
-                            "reason": cand.get("reason"),
-                        }
-                        for cand in field.get("candidates") or []
-                        if cand.get("acceptance")
-                    ],
-                })
-            observations = []
-            for cand in (extracted.get(label["label_id"]) or {}).get("candidates") or []:
-                if str(cand.get("role_basis") or "").startswith("OBSERVATION"):
-                    observations.append({
-                        "key": cand.get("key"),
-                        "text": cand.get("value_raw"),
-                        "role_basis": cand.get("role_basis"),
-                    })
+            blocks = {block.get("block_id"): block for block in (documents.get(label["label_id"]) or {}).get("blocks") or [] if block.get("block_id")}
+            width, height = image_size.get(label["raw_image_id"]) or (None, None)
+            info, missing = _supplier_fields(fields, blocks, width, height)
             supplier_labels.append({
                 "raw_image_id": label["raw_image_id"],
                 "label_id": label["label_id"],
                 "label_info": info,
-                "observations": observations,
+                "missing_fields": missing,
             })
     tpx = []
     for image in images:
@@ -94,15 +51,17 @@ def project_response(task: dict, repo, *, run_mode: str) -> dict:
                 continue
             ids = [item["label_id"] for item in group_labels]
             accepted = [code for code in codes if code.get("label_id") in ids and code.get("accepted")]
-            tpx.append({
+            row = {
                 "raw_image_id": image["raw_image_id"],
                 "source": source,
                 "qr_codes": [code.get("payload_raw") or code["payload"] for code in accepted],
                 "label_count": len(ids),
-                "warning": None,
                 "label_ids": ids,
-                "evidence_ids": [code["evidence_id"] for code in accepted if code.get("evidence_id")],
-            })
+            }
+            warnings = [code.get("warning") for code in accepted if code.get("warning")]
+            if warnings:
+                row["warnings"] = warnings
+            tpx.append(row)
     projected_images = []
     for image in images:
         qual = quality.get(image["raw_image_id"]) or {}
@@ -117,85 +76,304 @@ def project_response(task: dict, repo, *, run_mode: str) -> dict:
         else:
             label_type = None
         processing, text = _image_status(image, qual, image_labels, resolved, task)
-        projected_images.append({
+        row = {
             "image_index": image["image_index"],
             "raw_image_id": image["raw_image_id"],
             "label-type": label_type,
             "processing_status": processing,
-            "warnings": text,
-        })
-    channels = []
-    used = set()
-    for label in labels:
-        if label.get("role") != "supplier":
-            continue
-        route = (extracted.get(label["label_id"]) or {}).get("route") or {}
-        base = route.get("executed_channel") or route.get("base_channel") or "SKIPPED"
-        used.add(base)
-        vlm_called = any(
-            item.get("label_id") == label["label_id"] and item.get("state") == "DONE"
-            for item in (vlm or {}).get("dispatches") or []
-        )
-        if vlm_called:
-            used.add("VLM")
-        channels.append({
-            "label_id": label["label_id"],
-            "base_channel": base,
-            "requested_channel": route.get("requested_channel") or base,
-            "executed_channel": base,
-            "field_vlm_status": "DONE" if vlm_called else "SKIPPED",
-            "resolved_by_vlm": [],
-        })
-    if task["config"].get("qr_only"):
-        kie = "SKIPPED"
-    elif "VLM" in used and ("UIE" in used or "RULE" in used):
-        kie = "MIXED"
-    elif used == {"UIE"}:
-        kie = "UIE"
-    elif used == {"RULE"}:
-        kie = "RULE"
-    elif not used:
-        kie = "SKIPPED"
-    else:
-        kie = "MIXED"
-    detect_ms = _ms(repo, task["task_id"], "DETECT")
-    ocr_ms = _ms(repo, task["task_id"], "OCR")
-    kie_ms = _ms(repo, task["task_id"], "EXTRACT")
-    if run_mode == "all":
-        meta = task.get("meta") or {}
-        wall = int(meta.get("run_wall_ms") or 0)
-        if wall:
-            total, timing_mode = wall, "run_all_wall_clock"
-        else:
-            # 墙钟只在 run_all 收尾时落库；FINALIZE 投影那一刻还没写，用「运行中已过时间」顶上，
-            # 且只在本次运行仍在进行时才算，避免中途中断的任务算出几小时的假值。
-            started = meta.get("run_started_epoch")
-            elapsed = int((time.time() - float(started)) * 1000) if started and task.get("active_run") else 0
-            if elapsed > 0:
-                total, timing_mode = elapsed, "run_all_wall_clock"
-            else:
-                total, timing_mode = stage_sum_ms(repo, task["task_id"]), "manual_stage_sum"
-    else:
-        total, timing_mode = stage_sum_ms(repo, task["task_id"]), "manual_stage_sum"
+            "width": image.get("width"),
+            "height": image.get("height"),
+        }
+        if text:
+            row["warnings"] = text
+        projected_images.append(row)
+    timing_mode = "run_all_wall_clock" if run_mode == "all" else "manual_stage_sum"
     return {
         "task_id": task["task_id"],
         "task_status": "DONE",
         "verification_status": verification.get("verification_status"),
-        "order_verification": verification.get("order_verification"),
+        "order_verification": slim_order(verification.get("order_verification")),
         "images": projected_images,
         "supplier_label": supplier_labels,
         "tpx_label": tpx,
         "process_info": {
-            "kie_channel": kie,
-            "label_detect_time_ms": detect_ms,
-            "ocr_time_ms": ocr_ms,
-            "kie_time_ms": kie_ms,
-            "total_time_ms": total,
+            "total_time_ms": None,
             "timing_mode": timing_mode,
-            "channel_details": channels,
+            "stages": stage_timings(repo, task["task_id"]),
         },
-        "raw_image_id": images[0]["raw_image_id"] if len(images) == 1 else None,
     }
+
+
+def channel_detail(label: dict, route: dict, vlm_stage: dict | None, observations: list, evidence: list) -> dict:
+    label_id = label["label_id"]
+    plan = next((item for item in observations or [] if item.get("label_id") == label_id and "trigger" in item), None)
+    if plan and plan.get("outcome"):
+        vlm_status = plan["outcome"]
+        vlm_trigger = plan.get("trigger")
+    elif not vlm_stage or vlm_stage.get("status") in {None, "BLOCKED", "READY", "STALE"}:
+        vlm_status = "无执行记录"
+        vlm_trigger = (route or {}).get("vlm_reason")
+    else:
+        vlm_status = vlm_stage.get("reason") or vlm_stage.get("status") or "无执行记录"
+        vlm_trigger = (route or {}).get("vlm_reason")
+    resolved = []
+    for item in evidence or []:
+        if item.get("label_id") != label_id or item.get("acceptance") != "ACCEPTED":
+            continue
+        origin = item.get("vlm_origin") or item.get("source") == "Qwen2.5-VL" or item.get("role_basis") == "VLM"
+        key = item.get("key")
+        if origin and key and key not in resolved:
+            resolved.append(key)
+    entry = (route or {}).get("entry")
+    vlm_fields = list((route or {}).get("vlm_fields") or [])
+    return {
+        "raw_image_id": label.get("raw_image_id"),
+        "label_id": label_id,
+        "entry": entry,
+        "path": _label_path(entry, vlm_fields, resolved, vlm_status),
+        "base_channel": (route or {}).get("base_channel") or entry or "SKIPPED",
+        "requested_channel": (route or {}).get("requested_channel") or entry or "SKIPPED",
+        "executed_channel": (route or {}).get("executed_channel") or entry or "SKIPPED",
+        "gates": (route or {}).get("gates") or [],
+        "vlm_fields": vlm_fields,
+        "vlm_trigger": vlm_trigger,
+        "field_vlm_status": vlm_status,
+        "dispatch_state": (plan or {}).get("dispatch_state"),
+        "queue_ms": (plan or {}).get("queue_ms"),
+        "inference_ms": (plan or {}).get("inference_ms"),
+        "returned_fields": (plan or {}).get("returned_fields") or [],
+        "resolved_by_vlm": resolved,
+        "field_sources": (route or {}).get("field_sources") or [],
+        "uie_scores": (route or {}).get("uie_scores") or [],
+    }
+
+
+def kie_channel_of(paths: list[str], *, qr_only: bool = False) -> str:
+    if qr_only:
+        return "SKIPPED"
+    kinds = {item for item in paths if item and item != "SKIPPED"}
+    if not kinds:
+        return "SKIPPED"
+    if kinds <= {"UIE", "UIE+VLM"}:
+        return "UIE+VLM" if "UIE+VLM" in kinds else "UIE"
+    if kinds == {"VLM"}:
+        return "VLM"
+    return "MIXED"
+
+
+def _label_path(entry: str | None, vlm_fields: list, resolved_by_vlm: list, vlm_status: str) -> str:
+    supplemented = bool(vlm_fields) or bool(resolved_by_vlm) or vlm_status not in {None, "VLM_NOT_NEEDED", "无执行记录"}
+    if entry == "VLM":
+        return "VLM"
+    if entry == "UIE":
+        return "UIE+VLM" if supplemented else "UIE"
+    if resolved_by_vlm:
+        return "VLM"
+    return "SKIPPED"
+
+
+def _supplier_fields(fields: dict, blocks: dict, width, height) -> tuple[list[dict], list[str]]:
+    info = []
+    missing = []
+    for key in FIELD_KEYS:
+        field = fields.get(key) or {}
+        status = field.get("status")
+        reason = field.get("reason")
+        if status == "RECOGNIZED" and field.get("value") is not None:
+            item = {
+                "key": key,
+                "value": field.get("value"),
+                "confidence": field.get("confidence"),
+                "source": field.get("source") or "",
+                "text_regions": text_regions_of(field, blocks, width, height),
+            }
+            if field.get("evidence_ids"):
+                item["evidence_ids"] = field["evidence_ids"]
+            info.append(item)
+            continue
+        if reason and reason != "NOT_FOUND":
+            warning = "批次读数冲突，需人工核对" if status == "CONFLICT" and key == "batch_no" else reason
+            info.append({"key": key, "value": None, "warning": warning})
+            continue
+        missing.append(key)
+    return info, missing
+
+
+def text_regions_of(field: dict, blocks: dict, width, height) -> list:
+    """只取最终采纳证据上的文字框，并排到原图像素。没有可靠位置时返回空数组。"""
+    accepted = [item for item in field.get("candidates") or [] if item.get("acceptance") == "ACCEPTED"]
+    accepted.sort(key=_region_order)
+    regions = []
+    for cand in accepted:
+        polygons = _evidence_polygons(cand, blocks)
+        for polygon in polygons:
+            quad = reading_quad(polygon)
+            if quad and _quad_on_image(quad, width, height):
+                regions.append(quad)
+    return regions
+
+
+def _evidence_polygons(cand: dict, blocks: dict) -> list:
+    span_ids = [item.get("block_id") for item in cand.get("spans") or [] if item.get("block_id")]
+    polygons = []
+    for block_id in dict.fromkeys(span_ids):
+        block = blocks.get(block_id) or {}
+        if block.get("polygon_raw"):
+            polygons.append(block["polygon_raw"])
+    if polygons:
+        return polygons
+    if cand.get("polygon_raw"):
+        return [cand["polygon_raw"]]
+    return []
+
+
+def _region_order(cand: dict) -> tuple:
+    polygon = cand.get("polygon_raw") or []
+    if polygon:
+        try:
+            left, top, _, _ = polygon_bounds(polygon)
+            return (cand.get("line_id") or top, left)
+        except (TypeError, ValueError, IndexError):
+            pass
+    return (cand.get("line_id") or 0, 0)
+
+
+def _quad_on_image(quad: list, width, height) -> bool:
+    if not width or not height:
+        return True
+    center_x = sum(point[0] for point in quad) / 4
+    center_y = sum(point[1] for point in quad) / 4
+    return -2 <= center_x <= float(width) + 2 and -2 <= center_y <= float(height) + 2
+
+
+def slim_order(order: dict | None) -> dict | None:
+    if not order:
+        return order
+    material = _slim_check(order.get("material"))
+    batch = _slim_check(order.get("batch"))
+    shared = None
+    if material and batch and material.get("reason") and material.get("reason") == batch.get("reason"):
+        shared = material["reason"]
+        material = {key: value for key, value in material.items() if key != "reason"}
+        batch = {key: value for key, value in batch.items() if key != "reason"}
+    body = {}
+    for key in ("order_id", "order_line_id", "snapshot_version"):
+        if order.get(key) not in {None, ""}:
+            body[key] = order[key]
+    if shared:
+        body["reason"] = shared
+    body["material"] = material
+    body["batch"] = batch
+    return body
+
+
+def _slim_check(item: dict | None) -> dict | None:
+    if not item:
+        return item
+    body = {"status": item.get("status")}
+    for key in ("expected", "observed", "reason"):
+        value = item.get(key)
+        if value is None or value == "" or value == []:
+            continue
+        body[key] = value
+    if item.get("evidence_ids"):
+        body["evidence_ids"] = item["evidence_ids"]
+    return body
+
+
+def stage_timings(repo, task_id: str) -> list[dict]:
+    rows = {item["stage_id"]: item for item in repo.list_stages(task_id)}
+    timings = []
+    for spec in STAGE_CATALOG:
+        row = rows.get(spec["stage_id"]) or {}
+        status = row.get("status") or "UNKNOWN"
+        measured = status in {"COMPLETED", "FAILED"} and row.get("execution_ms") is not None
+        if not measured:
+            timings.append({
+                "stage_id": spec["stage_id"],
+                "name": spec["name"],
+                "status": status,
+                "elapsed_ms": None,
+                "queue_ms": None,
+                "execution_ms": None,
+            })
+            continue
+        elapsed = int(row.get("execution_ms") or 0)
+        queue = int(row.get("queue_ms") or 0)
+        timings.append({
+            "stage_id": spec["stage_id"],
+            "name": spec["name"],
+            "status": status,
+            "elapsed_ms": elapsed,
+            "queue_ms": queue,
+            "execution_ms": max(0, elapsed - queue),
+        })
+    return timings
+
+
+def seal_published_timing(repo, task_id: str) -> None:
+    """最终节点落库后再写总耗时，并让保存结果与节点输出里的那一份相同。"""
+    task = repo.get_task(task_id)
+    result = repo.latest_result(task_id)
+    if not task or not result:
+        return
+    response = dict(result["response"])
+    info = dict(response.get("process_info") or {})
+    stages = stage_timings(repo, task_id)
+    info["stages"] = stages
+    meta = task.get("meta") or {}
+    if task.get("active_run") and meta.get("run_started_perf") is not None:
+        info["total_time_ms"] = max(0, int((time.perf_counter() - float(meta["run_started_perf"])) * 1000))
+        info["timing_mode"] = "run_all_wall_clock"
+        repo.update_meta(task_id, lambda item: item.update({"run_wall_ms": info["total_time_ms"]}))
+    else:
+        measured = [item["elapsed_ms"] for item in stages if isinstance(item.get("elapsed_ms"), int)]
+        info["total_time_ms"] = sum(measured) if measured else None
+        info["timing_mode"] = "manual_stage_sum"
+    for key in ("kie_channel", "label_detect_time_ms", "ocr_time_ms", "kie_time_ms", "channel_details"):
+        info.pop(key, None)
+    response["process_info"] = info
+    repo.save_result(task_id, result["revision"], response, result.get("trace_manifest_ref"))
+    stage = repo.latest_stage(task_id, "FINALIZE")
+    ref = (stage or {}).get("output_ref")
+    if not ref:
+        return
+    body = repo.read_json(ref) or {}
+    payload = dict(body.get("payload") or {})
+    payload["response"] = response
+    body["payload"] = payload
+    Path(ref).write_text(json.dumps(body, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def present_response(body: dict | None) -> dict | None:
+    """历史结果缺字段时只在读取层补齐，不把缺测耗时写成 0。"""
+    if not isinstance(body, dict) or not body.get("process_info"):
+        return body
+    shown = dict(body)
+    info = dict(body["process_info"])
+    if "stages" not in info:
+        info["stages"] = [
+            {
+                "stage_id": item["stage_id"],
+                "name": item["name"],
+                "status": "UNKNOWN",
+                "elapsed_ms": None,
+                "queue_ms": None,
+                "execution_ms": None,
+            }
+            for item in STAGE_CATALOG
+        ]
+    shown["process_info"] = info
+    labels = []
+    for label in body.get("supplier_label") or []:
+        item = dict(label)
+        item["label_info"] = [
+            {**field, "text_regions": field.get("text_regions") or []}
+            for field in label.get("label_info") or []
+        ]
+        labels.append(item)
+    shown["supplier_label"] = labels
+    return shown
 
 
 def live_response(task: dict, repo) -> dict:
@@ -254,12 +432,12 @@ def _payload(repo, task_id: str, stage_id: str) -> dict:
     return body.get("payload") or {}
 
 
-def stage_sum_ms(repo, task_id: str) -> int:
-    return sum(_ms(repo, task_id, stage_id) for stage_id in TOTAL_STAGES)
-
-
-def _ms(repo, task_id: str, stage_id: str) -> int:
-    stage = repo.latest_stage(task_id, stage_id)
-    if not stage or stage.get("execution_ms") is None:
-        return 0
-    return int(stage["execution_ms"] or 0)
+def current_task_view(task: dict, repo) -> dict:
+    final = repo.latest_stage(task["task_id"], "FINALIZE")
+    if final and final["status"] == "COMPLETED":
+        saved = repo.latest_result(task["task_id"])
+        if saved:
+            body = present_response(saved["response"])
+            body["task_status"] = task["status"]
+            return body
+    return live_response(task, repo)

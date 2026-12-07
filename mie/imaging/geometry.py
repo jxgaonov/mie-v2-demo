@@ -157,6 +157,41 @@ def quad_from_box(x1: float, y1: float, x2: float, y2: float) -> list[list[float
     return [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
 
 
+def reading_quad(polygon: Sequence[Point]) -> list[list[float]] | None:
+    """把文字框排成左上、右上、右下、左下。退化或少于四个点时不编造区域。"""
+    if not polygon or len(polygon) < 4:
+        return None
+    try:
+        points = [(float(point[0]), float(point[1])) for point in polygon]
+    except (TypeError, ValueError, IndexError):
+        return None
+    if len(points) == 4:
+        corners = points
+    else:
+        corners = [
+            min(points, key=lambda item: item[0] + item[1]),
+            max(points, key=lambda item: item[0] - item[1]),
+            max(points, key=lambda item: item[0] + item[1]),
+            min(points, key=lambda item: item[0] - item[1]),
+        ]
+    ordered = _order_quad(corners)
+    if ordered is None or polygon_area(ordered) < 1:
+        return None
+    return [[round(point[0], 2), round(point[1], 2)] for point in ordered]
+
+
+def _order_quad(points: Sequence[Point]) -> list[tuple[float, float]] | None:
+    top_left = min(points, key=lambda item: (item[0] + item[1], item[0]))
+    bottom_right = max(points, key=lambda item: (item[0] + item[1], item[0]))
+    top_right = max(points, key=lambda item: (item[0] - item[1], item[0]))
+    bottom_left = min(points, key=lambda item: (item[0] - item[1], item[0]))
+    ordered = [top_left, top_right, bottom_right, bottom_left]
+    unique = {(round(point[0], 3), round(point[1], 3)) for point in ordered}
+    if len(unique) < 4:
+        return None
+    return ordered
+
+
 def polygon_area(polygon: Sequence[Point]) -> float:
     if len(polygon) < 3:
         return 0.0

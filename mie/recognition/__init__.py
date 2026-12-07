@@ -9,19 +9,25 @@ from mie.domain.common import FIELD_KEYS
 
 
 # 长词在前。品名不能截中「产品名称」，称重不能写成净重，保质期不能写成失效日期。
+# 生产批号必须整词命中，否则内层「批号」会被词边界拦住，整行掉进品名拒绝。
 ANCHOR_SPECS = [
     ("material_name", "field", ["产品名称", "物料名称", "产品名", "品名", "Material"]),
-    ("batch_no", "field", ["批次号", "批号", "LOT", "Batch"]),
+    ("batch_no", "field", ["生产批次号", "生产批号", "批次号", "批号", "LOT", "Batch"]),
     ("production_date", "field", ["生产日期", "制造日期", "MFG"]),
     ("expiry_date", "field", ["有效期至", "失效日期", "有效期", "EXP"]),
     ("shelf_life", "observation", ["保质期"]),
     ("origin", "observation", ["原产地", "产地"]),
-    ("net_weight", "field", ["净重", "Net Weight"]),
+    ("net_weight", "field", ["净含量", "净重", "Net Content", "Net Weight"]),
     ("gross_weight", "exclude", ["毛重", "Gross Weight", "Gross"]),
     ("weighing", "observation", ["散装称重", "称重"]),
     ("supplier", "field", ["供应商", "Supplier"]),
     ("manufacturer", "observation", ["生产商", "制造商"]),
     ("order_no", "exclude", ["订单号", "Order No.", "Order No"]),
+    ("phone", "boundary", ["联系电话", "电话", "Tel"]),
+    ("address", "boundary", ["公司地址", "地址"]),
+    ("license", "boundary", ["生产许可证", "许可证编号", "许可证"]),
+    ("standard", "boundary", ["执行标准", "产品标准"]),
+    ("ingredients", "boundary", ["配料表", "配料"]),
 ]
 _PHRASES = sorted(
     ((phrase, key, kind) for key, kind, phrases in ANCHOR_SPECS for phrase in phrases),
@@ -30,7 +36,11 @@ _PHRASES = sorted(
 )
 _DURATION = re.compile(r"\d+\s*(?:个\s*月|个月|天|年)")
 _BATCH_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/\-]*")
+_MASS = re.compile(r"(\d+(?:\.\d+)?)\s*(?:千克|kg|克|g)", re.I)
+_VOLUME = re.compile(r"(\d+(?:\.\d+)?)\s*(?:毫升|ml|升|(?<![A-Za-z])L(?![A-Za-z]))", re.I)
+_COUNT = re.compile(r"(\d+(?:\.\d+)?)\s*(?:袋|包|瓶|盒|支|片|个|听|罐)")
 AMBIGUOUS_CHARS = set("0O1Il8B")
+_BATCH_ANCHOR = re.compile(r"(?:生产批次号|生产批号|批次号|批号|LOT|Batch)", re.I)
 _FIELD_SCORE = {"ANCHOR_SAME_LINE": 0.86, "ANCHOR_NEXT_LINE": 0.78}
 _NON_NAME_LABELS = ("原产地", "产地", "地址", "规格")
 
@@ -119,6 +129,7 @@ def code_requirement_check(required: bool, code_ready: bool | None) -> dict:
 
 
 def decide_route(checks: list[dict], *, mode: str = "off") -> dict:
+    """A–E 矩阵的对照判断。文字主流程以 decide_admission 为准。"""
     by_id = {item["check_id"]: item for item in checks}
     ok = all(by_id[key]["status"] == "PASS" for key in ("A", "B", "C", "D")) and by_id["E"]["status"] in {"PASS", "NOT_APPLICABLE"}
     requested = "UIE" if mode == "enforce" and ok else "RULE"
@@ -129,6 +140,74 @@ def decide_route(checks: list[dict], *, mode: str = "off") -> dict:
         "passed_checks": [item["check_id"] for item in checks if item["status"] == "PASS"],
         "checks": checks,
         "reason_codes": [item["reason"] for item in checks if item.get("reason")],
+    }
+
+
+def decide_admission(
+    blocks: list[dict],
+    *,
+    layout_result: dict | None,
+    thresholds: dict | None,
+    quality_status: str | None,
+    crop_status: str | None,
+    occluded_ratio: float,
+) -> dict:
+    """三道门各自给出观测。全部通过才进入 UIE，否则直接进入字段补证。"""
+    gates = [
+        _gate("layout", "版式匹配", _layout_gate(layout_result, thresholds)),
+        _gate("ocr", "OCR 文本置信度", confidence_check(blocks)),
+        _gate("occlusion", "遮挡", visibility_check(quality_status, crop_status, occluded_ratio)),
+    ]
+    passed = all(item["status"] == "PASS" for item in gates)
+    entry = "UIE" if passed else "VLM"
+    return {
+        "entry": entry,
+        "base_channel": entry,
+        "requested_channel": entry,
+        "executed_channel": entry,
+        "gates": gates,
+        "passed_checks": [item["gate_id"] for item in gates if item["status"] == "PASS"],
+        "reason_codes": [item["reason"] for item in gates if item.get("reason")],
+        "vlm_fields": [],
+        "vlm_reason": None,
+        "uie_scores": [],
+        "field_sources": [],
+    }
+
+
+def _gate(gate_id: str, label: str, result: dict) -> dict:
+    passed = result.get("status") == "PASS"
+    return {
+        "gate_id": gate_id,
+        "label": label,
+        "status": "PASS" if passed else "FAIL",
+        "observed": result.get("observed"),
+        "expected": result.get("expected"),
+        "reason": None if passed else (result.get("reason") or "GATE_FAILED"),
+        "block_ids": result.get("block_ids") or [],
+    }
+
+
+def _layout_gate(result: dict | None, thresholds: dict | None) -> dict:
+    supported, structure = _heads_from_layout(result, thresholds)
+    for head in (supported, structure):
+        if head.get("status") == "PASS":
+            continue
+        reason = head.get("reason") or "LAYOUT_UNSUPPORTED"
+        observed = "SKIPPED" if head.get("status") == "SKIPPED" else head.get("observed")
+        return {
+            "status": "FAIL",
+            "reason": reason,
+            "observed": observed,
+            "expected": head.get("expected") or "OK",
+            "block_ids": [],
+        }
+    return {
+        "status": "PASS",
+        "reason": None,
+        "observed": {"a": supported.get("observed"), "c": structure.get("observed")},
+        "expected": "supported",
+        "block_ids": [],
     }
 
 
@@ -260,30 +339,37 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
     for index, line in enumerate(lines):
         text, char_map = _join_line(line["blocks"])
         hits = _find_anchors(text)
-        consumed_until = 0
         for hit_index, hit in enumerate(hits):
             value_end = hits[hit_index + 1]["start"] if hit_index + 1 < len(hits) else len(text)
             raw, value_start = _value_after(text, hit["end"], value_end)
             basis = "ANCHOR_SAME_LINE"
             source_blocks = line["blocks"]
             source_map = char_map
+            anchor_blocks = _blocks_for_span(line["blocks"], char_map, hit["start"], hit["end"])
+            if hit["kind"] == "boundary":
+                candidates.append(_candidate("background", text.strip(), None, engine, line["blocks"], "DIAGNOSTIC_BACKGROUND", 0, len(text), line["blocks"], char_map))
+                continue
+            if hit["kind"] == "exclude":
+                if raw:
+                    candidates.append(_candidate(hit["key"], raw, fold_width(raw), engine, source_blocks, f"OBSERVATION_{hit['key'].upper()}", value_start, value_start + len(raw), source_blocks, source_map))
+                continue
             if not raw and index + 1 < len(lines):
                 next_text, next_map = _join_line(lines[index + 1]["blocks"])
-                if _near_line(line, lines[index + 1]) and not _find_anchors(next_text):
+                if _associated(line, lines[index + 1]) and _can_continue(next_text):
                     located = next_text.strip(" ：:;")
                     found_at = next_text.find(located) if located else -1
-                    if found_at >= 0:
+                    if found_at >= 0 and located:
                         raw = located
                         value_start = found_at
                         basis = "ANCHOR_NEXT_LINE"
                         source_blocks = lines[index + 1]["blocks"]
                         source_map = next_map
-            if hit["kind"] == "exclude" or not raw:
+            if not raw:
+                candidates.append(_candidate(hit["key"], "", None, engine, anchor_blocks, "VALUE_MISSING", hit["start"], hit["end"], anchor_blocks, char_map))
                 continue
-            item = _emit(hit, raw, engine, basis, source_blocks, source_map, value_start)
+            item = _emit(hit, raw, engine, basis, source_blocks, source_map, value_start, anchor_blocks)
             if item:
                 candidates.append(item)
-            consumed_until = max(consumed_until, hit["end"])
         if hits:
             continue
         joined = text.strip()
@@ -349,6 +435,32 @@ def _near_line(current: dict, nxt: dict) -> bool:
     return 0 <= top - bottom <= height * 1.3
 
 
+def _associated(current: dict, nxt: dict) -> bool:
+    """换行接续只接受紧挨着、且仍在同一列附近的下一块。"""
+    if not _near_line(current, nxt):
+        return False
+    left = min(item["_x1"] for item in current["blocks"])
+    right = max(item["_x2"] for item in current["blocks"])
+    nxt_left = min(item["_x1"] for item in nxt["blocks"])
+    width = max(right - left, 1.0)
+    if nxt_left < left - width * 0.5:
+        return False
+    return nxt_left <= right + width
+
+
+def _can_continue(text: str) -> bool:
+    if _find_anchors(text):
+        return False
+    return bool((text or "").strip(" ：:;"))
+
+
+def _blocks_for_span(blocks: list[dict], char_map: list, start: int, end: int) -> list[dict]:
+    spans = _spans(char_map, start, end)
+    ids = {item["block_id"] for item in spans}
+    chosen = [block for block in blocks if block.get("block_id") in ids]
+    return chosen or list(blocks)
+
+
 def _join_line(blocks: list[dict]) -> tuple[str, list]:
     text = ""
     char_map: list = []
@@ -391,7 +503,8 @@ def _find_anchors(text: str) -> list[dict]:
 def _boundary_before(text: str, index: int) -> bool:
     if index <= 0:
         return True
-    return text[index - 1] in " \t\r\n;；,，"
+    prev = unicodedata.normalize("NFKC", text[index - 1])
+    return prev in " \t\r\n;；,，"
 
 
 def _value_after(text: str, start: int, end: int) -> tuple[str, int]:
@@ -410,32 +523,45 @@ def _value_after(text: str, start: int, end: int) -> tuple[str, int]:
     return raw, cursor + (offset if offset >= 0 else 0)
 
 
-def _emit(hit: dict, raw: str, engine: str, basis: str, blocks: list[dict], char_map: list, value_start: int) -> dict | None:
+def _emit(hit: dict, raw: str, engine: str, basis: str, blocks: list[dict], char_map: list, value_start: int, anchor_blocks: list[dict] | None = None) -> dict | None:
     key = hit["key"]
     kind = hit["kind"]
     if kind == "observation":
-        return _candidate(key, raw, fold_width(raw), engine, blocks, f"OBSERVATION_{key.upper()}", value_start, value_start + len(raw), blocks, char_map)
+        return _candidate(key, raw, fold_width(raw), engine, blocks, f"OBSERVATION_{key.upper()}", value_start, value_start + len(raw), blocks, char_map, anchor_blocks)
     if key == "expiry_date" and norm_date(raw) is None and _DURATION.search(fold_width(raw)):
-        return _candidate("shelf_life", raw, fold_width(raw), engine, blocks, "OBSERVATION_SHELF_LIFE", value_start, value_start + len(raw), blocks, char_map)
+        return _candidate("shelf_life", raw, fold_width(raw), engine, blocks, "OBSERVATION_SHELF_LIFE", value_start, value_start + len(raw), blocks, char_map, anchor_blocks)
+    if key == "net_weight":
+        value, reason = _classify_weight(raw)
+        if reason:
+            return _candidate(key, raw, None, engine, blocks, reason, value_start, value_start + len(raw), blocks, char_map, anchor_blocks)
+        return _candidate(key, raw, value, engine, blocks, basis, value_start, value_start + len(raw), blocks, char_map, anchor_blocks)
     span_end = None
     if key == "batch_no":
-        direct = _BATCH_TOKEN.search(raw)
-        if direct:
-            value_start += direct.start()
-            raw = direct.group(0)
-        else:
-            folded = fold_width(raw)
-            token = _BATCH_TOKEN.search(folded)
-            if not token:
-                return None
-            span_end = value_start + len(raw)
-            raw = token.group(0)
+        token = _BATCH_TOKEN.search(raw)
+        if not token:
+            return _candidate(key, raw, None, engine, blocks, "FORMAT_INVALID", value_start, value_start + len(raw), blocks, char_map, anchor_blocks)
+        value_start += token.start()
+        span_end = value_start + len(token.group(0))
+        raw = token.group(0)
     value = normalize_value(key, raw) if raw else None
-    if not raw or (key in {"production_date", "expiry_date", "net_weight", "batch_no"} and not value):
-        return None
+    if not raw or (key in {"production_date", "expiry_date", "batch_no"} and not value):
+        return _candidate(key, raw, None, engine, blocks, "FORMAT_INVALID" if raw else "VALUE_MISSING", value_start, value_start + len(raw or ""), blocks, char_map, anchor_blocks)
     if span_end is None:
         span_end = value_start + len(raw)
-    return _candidate(key, raw, value, engine, blocks, basis, value_start, span_end, blocks, char_map)
+    return _candidate(key, raw, value, engine, blocks, basis, value_start, span_end, blocks, char_map, anchor_blocks)
+
+
+def _classify_weight(raw: str) -> tuple[str | None, str | None]:
+    """净含量只在唯一的质量单位成立时采纳。体积、计数或并列重量保持歧义。"""
+    text = fold_width(raw)
+    masses = list(_MASS.finditer(text))
+    if len(masses) == 1 and not _VOLUME.search(text) and not _COUNT.search(text):
+        value = norm_weight(masses[0].group(0))
+        if value:
+            return value, None
+    if not text.strip():
+        return None, "VALUE_MISSING"
+    return None, "FORMAT_INVALID"
 
 
 def _line_center(line: dict) -> float:
@@ -446,7 +572,7 @@ def _looks_like_title(text: str, blocks: list[dict]) -> bool:
     if _find_anchors(text) or _non_name_line(text):
         return False
     joined = "\n".join(block.get("text") or "" for block in blocks)
-    has_context = any(token in joined for token in ("净重", "规格", "LOT", "批号", "供应商", "生产日期"))
+    has_context = any(token in joined for token in ("净含量", "净重", "规格", "LOT", "批号", "供应商", "生产日期"))
     return has_context and len(text) >= 2
 
 
@@ -473,14 +599,18 @@ def _isolated_word(text: str) -> bool:
     return len(text) <= 8 and " " not in text and ":" not in text and "：" not in text and not _find_anchors(text)
 
 
-def _candidate(key, raw, value, engine, blocks, basis, start, end, _blocks, char_map=None) -> dict:
-    involved = blocks
-    spans = _spans(char_map, start, end) if char_map else [{"block_id": blocks[0]["block_id"], "start": start, "end": end}]
-    if spans:
+def _candidate(key, raw, value, engine, blocks, basis, start, end, _blocks, char_map=None, extra_blocks=None) -> dict:
+    involved = blocks or []
+    spans = _spans(char_map, start, end) if char_map else [{"block_id": involved[0]["block_id"], "start": start, "end": end}]
+    if spans and involved:
         ids = {item["block_id"] for item in spans}
-        chosen = [block for block in blocks if block["block_id"] in ids]
+        chosen = [block for block in involved if block["block_id"] in ids]
         if chosen:
             involved = chosen
+    block_ids = [block["block_id"] for block in involved]
+    for block in extra_blocks or []:
+        if block.get("block_id") and block["block_id"] not in block_ids:
+            block_ids.append(block["block_id"])
     confidences = [float(block.get("confidence") or 0) for block in involved]
     return {
         "key": key,
@@ -488,12 +618,12 @@ def _candidate(key, raw, value, engine, blocks, basis, start, end, _blocks, char
         "value": value,
         "engine": engine,
         "ocr_score": min(confidences) if confidences else 0,
-        "engine_score": _FIELD_SCORE.get(basis, float(involved[0].get("confidence") or 0)),
+        "engine_score": _FIELD_SCORE.get(basis, float(involved[0].get("confidence") or 0) if involved else 0),
         "role_basis": basis,
-        "polygon_raw": involved[0].get("polygon_raw"),
-        "block_ids": [block["block_id"] for block in involved],
+        "polygon_raw": involved[0].get("polygon_raw") if involved else None,
+        "block_ids": block_ids,
         "spans": spans,
-        "line_id": involved[0].get("line_id"),
+        "line_id": involved[0].get("line_id") if involved else None,
     }
 
 
@@ -514,30 +644,206 @@ def _spans(char_map: list | None, start: int, end: int) -> list[dict]:
 
 
 def batch_reread_needed(blocks: list[dict], candidates: list[dict]) -> list[dict]:
-    """返回需要 PARSeq 重读的批次行。置信度已高且无混淆字符时不重读。"""
-    batch = [c for c in candidates if c["key"] == "batch_no" and c.get("role_basis") != "FIELD_ROLE_UNCONFIRMED"]
+    """返回需要重读的批次行。判定用 OCR 分数，不用规则引擎的固定分。"""
+    batch = [
+        c for c in candidates
+        if c.get("key") == "batch_no" and c.get("role_basis") not in {"FIELD_ROLE_UNCONFIRMED", "FIELD_PREFIX_REJECTED", "TITLE_CLUE"}
+    ]
     lines = []
     if batch:
         for cand in batch:
-            score = float(cand.get("engine_score") or 0)
-            raw = cand.get("value_raw") or ""
+            score = float(cand.get("ocr_score") or 0)
+            raw = str(cand.get("value") or "")
+            missing = not cand.get("value") or cand.get("role_basis") in {"VALUE_MISSING", "FORMAT_INVALID"}
             confused = any(ch in AMBIGUOUS_CHARS for ch in raw) and score < 0.90
-            low = score < 0.75
-            if low or confused or score < 0.65:
-                lines.append(cand)
+            if missing or score < 0.75 or confused:
+                item = dict(cand)
+                item["anchor_only"] = not cand.get("value")
+                lines.append(item)
         return lines
     for block in blocks:
-        if re.search(r"(?:LOT|Batch|批号|批次号)", block.get("text") or "", re.I):
+        if _BATCH_ANCHOR.search(block.get("text") or ""):
             lines.append({
                 "key": "batch_no",
                 "value_raw": "",
+                "value": None,
+                "ocr_score": float(block.get("confidence") or 0),
                 "engine_score": float(block.get("confidence") or 0),
                 "polygon_raw": block.get("polygon_raw"),
                 "block_ids": [block["block_id"]],
                 "line_id": block.get("line_id"),
-                "role_basis": "LOT_ANCHOR_MISREAD",
+                "role_basis": "VALUE_MISSING",
+                "anchor_only": True,
             })
     return lines
+
+
+def accept_batch_text(raw: str) -> bool:
+    text = fold_width(raw).strip()
+    return bool(text) and _BATCH_TOKEN.fullmatch(text) is not None
+
+
+def uie_adoptable(cand: dict) -> bool:
+    if cand.get("key") not in FIELD_KEYS or not cand.get("value"):
+        return False
+    if cand.get("role_basis") != "UIE_SPAN":
+        return False
+    try:
+        if float(cand.get("engine_score") or 0) < 0.75:
+            return False
+        if float(cand.get("ocr_score") or 0) < 0.75:
+            return False
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def plan_uie_followup(
+    candidates: list[dict],
+    raw_results: list[dict] | None,
+    targets: list[str],
+) -> tuple[list[dict], list[dict], list[str], str | None, list[dict]]:
+    """留下概率达到 0.75 且位置有效的 UIE 字段。其余目标字段合成一次补证。"""
+    raw_results = list(raw_results or [])
+    grouped: dict[str, list[dict]] = {}
+    for cand in candidates or []:
+        grouped.setdefault(cand.get("key"), []).append(cand)
+    wanted = [key for key in targets if key in FIELD_KEYS]
+    kept: list[dict] = []
+    sources = []
+    scores = []
+    gaps = []
+    reasons = []
+    empty = not raw_results
+    for key in FIELD_KEYS:
+        items = grouped.get(key) or []
+        good = [item for item in items if uie_adoptable(item)]
+        values = {item.get("value") for item in good}
+        if len(values) > 1:
+            kept.extend(good)
+            scores.append({"key": key, "probability": _best_probability(good), "status": "CONFLICT", "reason": "FIELD_CONFLICT"})
+            sources.append({"key": key, "source": "UIE", "fallback_reason": "FIELD_CONFLICT"})
+            continue
+        if len(values) == 1:
+            kept.extend(good)
+            scores.append({"key": key, "probability": _best_probability(good), "status": "PASS", "reason": None})
+            sources.append({"key": key, "source": "UIE", "fallback_reason": None})
+            continue
+        if key not in wanted:
+            sources.append({"key": key, "source": "NONE", "fallback_reason": None})
+            continue
+        reason = _score_gap_reason(key, raw_results, items, empty)
+        gaps.append(key)
+        reasons.append(reason)
+        scores.append({"key": key, "probability": _best_probability(items), "status": "FAIL", "reason": reason})
+        sources.append({"key": key, "source": "NONE", "fallback_reason": reason})
+    return kept, sources, gaps, _aggregate_vlm_reason(reasons) if gaps else None, scores
+
+
+def _best_probability(items: list[dict]):
+    scores = []
+    for item in items:
+        try:
+            scores.append(float(item.get("engine_score")))
+        except (TypeError, ValueError):
+            continue
+    return max(scores) if scores else None
+
+
+def _score_gap_reason(key: str, raw_results: list[dict], parsed: list[dict], empty: bool) -> str:
+    raw = [item for item in raw_results if item.get("key") == key]
+    if raw and all(not isinstance(item.get("probability"), (int, float)) or isinstance(item.get("probability"), bool) for item in raw):
+        return "UIE_SCORE_MISSING"
+    return _uie_gap_reason(key, raw_results, parsed, empty)
+
+
+def _aggregate_vlm_reason(reasons: list[str]) -> str:
+    unique = list(dict.fromkeys(reasons))
+    if unique == ["BELOW_THRESHOLD"]:
+        return "UIE_LOW_SCORE"
+    if len(unique) == 1:
+        return unique[0]
+    return "UIE_GAP"
+
+
+def _uie_gap_reason(key: str, raw_results: list[dict], parsed: list[dict], empty: bool) -> str:
+    if empty:
+        return "UIE_EMPTY"
+    raw = [item for item in raw_results if item.get("key") == key]
+    if not raw:
+        return "UIE_FIELD_MISSING"
+    if not parsed:
+        return "UIE_OFFSET_INVALID"
+    scores = []
+    ocr_scores = []
+    for item in parsed:
+        try:
+            scores.append(float(item.get("engine_score") or 0))
+        except (TypeError, ValueError):
+            scores.append(0.0)
+        try:
+            ocr_scores.append(float(item.get("ocr_score") or 0))
+        except (TypeError, ValueError):
+            ocr_scores.append(0.0)
+    if scores and max(scores) < 0.75:
+        return "BELOW_THRESHOLD"
+    if ocr_scores and max(ocr_scores) < 0.75:
+        return "BELOW_THRESHOLD"
+    return "FIELD_ROLE_UNCONFIRMED"
+
+
+def batch_region_in_roi(polygon_raw, roi_to_raw, width: int, height: int, *, anchor_only: bool = False, blockers: list | None = None):
+    """把原图上的批次框映回标签 ROI。锚词单独出现时向右和下一行扩展，但避开其他标题。"""
+    from mie.imaging.geometry import apply_polygon, invert_affine
+
+    if not polygon_raw or not roi_to_raw or width <= 1 or height <= 1:
+        return None
+    try:
+        inverse = invert_affine(roi_to_raw)
+        roi_poly = apply_polygon(inverse, polygon_raw)
+    except Exception:
+        return None
+    xs = [point[0] for point in roi_poly]
+    ys = [point[1] for point in roi_poly]
+    pad = 4.0
+    origin = (min(xs) - pad, min(ys) - pad, max(xs) + pad, max(ys) + pad)
+    x1, y1, x2, y2 = origin
+    if anchor_only:
+        line_h = max(8.0, (max(ys) - min(ys)) or 8.0)
+        x2 += line_h * 6
+        y2 += line_h * 1.2
+    x1, y1, x2, y2 = _shrink_blockers(x1, y1, x2, y2, origin, inverse, blockers or [])
+    x1, y1 = max(0, int(x1)), max(0, int(y1))
+    x2, y2 = min(int(width), int(x2)), min(int(height), int(y2))
+    if x2 - x1 < 2 or y2 - y1 < 2:
+        return None
+    return x1, y1, x2, y2
+
+
+def _shrink_blockers(x1, y1, x2, y2, origin, inverse, blockers: list) -> tuple[float, float, float, float]:
+    from mie.imaging.geometry import apply_polygon
+
+    ox1, oy1, ox2, oy2 = origin
+    for polygon in blockers:
+        if not polygon:
+            continue
+        try:
+            mapped = apply_polygon(inverse, polygon)
+        except Exception:
+            continue
+        cx = sum(point[0] for point in mapped) / len(mapped)
+        cy = sum(point[1] for point in mapped) / len(mapped)
+        if ox1 <= cx <= ox2 and oy1 <= cy <= oy2:
+            continue
+        if not (x1 <= cx <= x2 and y1 <= cy <= y2):
+            continue
+        top = min(point[1] for point in mapped)
+        left = min(point[0] for point in mapped)
+        if top > oy2 and top < y2:
+            y2 = top
+        if left > ox2 and left < x2:
+            x2 = left
+    return x1, y1, x2, y2
 
 
 def line_image_box(polygon: list, pad: int = 4) -> tuple[int, int, int, int] | None:

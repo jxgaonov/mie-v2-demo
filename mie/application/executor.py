@@ -3,9 +3,9 @@ from __future__ import annotations
 import threading
 import time
 
-from mie.application.project import live_response, stage_sum_ms
+from mie.application.project import current_task_view, seal_published_timing
 from mie.application.stages import run_stage
-from mie.domain.common import STAGE_IDS, STAGE_PREREQUISITES, SUCCESS_STAGE, ApiError, new_id, warning
+from mie.domain.common import RUN_ORDER, STAGE_PREREQUISITES, SUCCESS_STAGE, ApiError, new_id, warning
 
 
 def execute_stage(
@@ -76,8 +76,8 @@ def execute_stage(
             result = run_stage(stage_id, fresh, repo, engines, settings, budget)
             repo.finish_stage(task_id, stage_id, stage["stage_revision"], token, result)
             refresh_ready(repo, task_id)
-            if stage_id == "FINALIZE":
-                _stamp_totals(repo, task_id)
+            if stage_id == "FINALIZE" and result.get("status") == "COMPLETED":
+                seal_published_timing(repo, task_id)
         except Exception as exc:
             repo.finish_stage(
                 task_id,
@@ -114,7 +114,10 @@ def run_all(repo, engines, settings, task_id: str, caller_id: str) -> dict:
     if _pipeline_settled(repo, task_id):
         return {"started": False, "run_id": None, "done": True}
     run_id = new_id()
-    repo.update_meta(task_id, lambda meta: meta.update({"run_started_epoch": time.time(), "run_mode": "all"}))
+    repo.update_meta(
+        task_id,
+        lambda meta: meta.update({"run_started_epoch": time.time(), "run_started_perf": time.perf_counter(), "run_mode": "all"}),
+    )
     repo.set_task_status(task_id, "PROCESSING", active_run=run_id, run_mode="all")
 
     def loop() -> None:
@@ -123,7 +126,7 @@ def run_all(repo, engines, settings, task_id: str, caller_id: str) -> dict:
             while idle_rounds < 3:
                 refresh_ready(repo, task_id)
                 progressed = False
-                for stage_id in STAGE_IDS:
+                for stage_id in RUN_ORDER:
                     if stage_id == "RECEIVE":
                         continue
                     current = repo.latest_stage(task_id, stage_id)
@@ -156,13 +159,6 @@ def run_all(repo, engines, settings, task_id: str, caller_id: str) -> dict:
                     idle_rounds += 1
                     if not settings.inline_runner:
                         time.sleep(0.05)
-            fresh = repo.get_task(task_id, caller_id)
-            started = (fresh.get("meta") or {}).get("run_started_epoch")
-            if started:
-                repo.update_meta(task_id, lambda meta: meta.update({"run_wall_ms": int((time.time() - started) * 1000)}))
-            final = repo.latest_stage(task_id, "FINALIZE")
-            if final and final["status"] == "COMPLETED":
-                _stamp_totals(repo, task_id)
         finally:
             repo.set_task_status(task_id, repo.get_task(task_id).get("status") or "PROCESSING", active_run=None)
 
@@ -223,35 +219,3 @@ def _wait_stage(repo, task_id: str, stage_id: str, timeout: float) -> None:
         time.sleep(0.02)
 
 
-def _stamp_totals(repo, task_id: str) -> None:
-    """FINALIZE 投影时总耗时必然不完整：全流程墙钟还没落库，手动求和也缺 FINALIZE 自己那一笔。
-
-    等这一笔记录完成后再回写一次，避免响应里留下 0 或偏小的值。
-    """
-    task = repo.get_task(task_id)
-    result = repo.latest_result(task_id)
-    if not task or not result:
-        return
-    response = result["response"]
-    info = response.get("process_info")
-    if not info:
-        return
-    if info.get("timing_mode") == "run_all_wall_clock":
-        wall = (task.get("meta") or {}).get("run_wall_ms")
-        if wall is None:
-            return
-        info["total_time_ms"] = int(wall)
-    else:
-        info["total_time_ms"] = stage_sum_ms(repo, task_id)
-    repo.save_result(task_id, result["revision"], response, result.get("trace_manifest_ref"))
-
-
-def current_task_view(task: dict, repo) -> dict:
-    final = repo.latest_stage(task["task_id"], "FINALIZE")
-    if final and final["status"] == "COMPLETED":
-        saved = repo.latest_result(task["task_id"])
-        if saved:
-            body = saved["response"]
-            body["task_status"] = task["status"]
-            return body
-    return live_response(task, repo)

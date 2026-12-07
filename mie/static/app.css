@@ -199,6 +199,7 @@ main {
 }
 .eng.ocr { color: #1d6b3a; background: #e5f4ea; }
 .eng.vlm { color: #8a4b08; background: #f8ead2; }
+.eng.idle { color: #5c6570; background: #eef1f4; }
 .stages { list-style: none; margin: 0; padding: 0 8px 12px; overflow: auto; }
 .row {
   position: relative;
