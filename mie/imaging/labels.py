@@ -429,17 +429,57 @@ def code_owner(code_quad: Sequence[Sequence[float]], candidates: list[dict], cov
     return {"owner_status": "UNBOUND", "owner_candidate_id": None, "coverage": best, "conflict_candidate_ids": []}
 
 
+# 已解码且已归属到检测框，但字符串不满足该角色配置的前缀或长度。
+FORMAT_MISMATCH_TEXT = "已扫码并归属，码格式不符合配置"
+
+
+def configured_prefixes(rule: dict | None) -> list[str]:
+    """显式 prefixes 与旧字段 prefix 合并。"""
+    if not rule:
+        return []
+    found: list[str] = []
+    for item in rule.get("prefixes") or []:
+        text = str(item or "")
+        if text and text not in found:
+            found.append(text)
+    legacy = str(rule.get("prefix") or "")
+    if legacy and legacy not in found:
+        found.append(legacy)
+    return found
+
+
+def _letter_head(prefix: str) -> str:
+    """只保留开头连续字母。STK-、STK: 和 STK 都按 STK 判断。"""
+    chars = []
+    for ch in prefix:
+        if not ch.isalpha():
+            break
+        chars.append(ch)
+    return "".join(chars)
+
+
 def protocol_of(payload: str, protocols: dict) -> tuple[str | None, str]:
+    """STK 开头是原料/库存标签，PPR 开头是备料标签。
+
+    只看这几个字母，后面有没有符号不参与判断。长度不在配置内仍记为 INVALID，原文不改写。
+    """
     text = payload or ""
+    ranked: list[tuple[str, str, dict]] = []
+    seen: set[tuple[str, str]] = set()
     for role, rule in protocols.items():
-        prefix = rule.get("prefix", "")
-        if prefix and text.startswith(prefix):
+        for prefix in configured_prefixes(rule):
+            head = _letter_head(prefix)
+            key = (role, head)
+            if head and key not in seen:
+                seen.add(key)
+                ranked.append((role, head, rule))
+    ranked.sort(key=lambda item: (-len(item[1]), item[0]))
+    for role, head, rule in ranked:
+        if text.startswith(head):
             length = len(text)
             if rule.get("min_length", 1) <= length <= rule.get("max_length", 256):
                 return role, "VALID"
             return role, "INVALID"
-    if text.startswith("STK") or text.startswith("PPR"):
-        return None, "INVALID"
     return None, "UNCONFIGURED"
 
 
@@ -461,6 +501,9 @@ def code_retry_decision(cand: dict, codes: list[dict]) -> str:
         return "CONFLICT"
     if roles:
         return "NOT_NEEDED"
+    # 已经扫到并归属，只是格式不在配置里。再读一次不会把原文变成合法前缀。
+    if any(code.get("protocol_status") == "INVALID" and code.get("protocol_role") in {"stk", "ppr"} for code in owned):
+        return "FORMAT"
     if hint in {"tpx", "stk", "ppr"}:
         return ""
     return "NOT_NEEDED"
@@ -498,6 +541,21 @@ def assign_roles(candidates: list[dict], codes: list[dict], *, class_names: list
                 continue
             evidence = ["PROTOCOL_VALID", "UNIQUE_CODE", f"HINT_{hint or 'none'}"]
             decided.append(_with_role(cand, role, "CONFIRMED", evidence))
+            continue
+        invalid = [c for c in owned if c.get("protocol_status") == "INVALID" and c.get("protocol_role") in {"stk", "ppr"}]
+        invalid_roles = {c.get("protocol_role") for c in invalid}
+        if not valid and len(invalid_roles) == 1:
+            role = next(iter(invalid_roles))
+            if hint == "supplier":
+                decided.append(_with_role(cand, "unknown", "UNCERTAIN", ["CODE_ROLE_CONFLICT", "PROTOCOL_FORMAT_MISMATCH"]))
+                continue
+            if hint in {"stk", "ppr"} and hint != role:
+                decided.append(_with_role(cand, "unknown", "UNCERTAIN", ["HINT_PROTOCOL_CONFLICT", "PROTOCOL_FORMAT_MISMATCH"]))
+                continue
+            decided.append(_with_role(cand, role, "FORMAT_MISMATCH", ["CODE_BOUND", "PROTOCOL_FORMAT_MISMATCH"]))
+            continue
+        if not valid and len(invalid_roles) > 1:
+            decided.append(_with_role(cand, "unknown", "UNCERTAIN", ["CODE_ROLE_CONFLICT", "PROTOCOL_FORMAT_MISMATCH"]))
             continue
         if not valid and internal_hint and hint in {"stk", "ppr"}:
             # 没有读出内部码时，仅有模型提示不足以单独确认。保留码支路做受限复读。

@@ -17,6 +17,7 @@
     <div class="appbar-right">
       <span id="service" class="service" title="服务状态"><i></i><span id="service-text">连接中</span></span>
       <span id="task-pill" class="chip">未收图</span>
+      <button id="clear-run" class="btn" type="button" disabled title="清空上次运行结果">清空结果</button>
       <button id="run-all" class="btn primary" disabled>全流程执行</button>
     </div>
   </header>
@@ -26,7 +27,7 @@
       <label for="business">业务</label>
       <select id="business">
         <option value="material_preparation_verification">备料核验</option>
-        <option value="receiving_verification">收料核验</option>
+        <option value="receiving_verification" selected>收料核验</option>
       </select>
     </div>
     <span class="sep"></span>

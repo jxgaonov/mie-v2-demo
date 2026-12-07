@@ -574,6 +574,83 @@ def test_refine_boundary_keeps_outer_quad_and_rejects_weak_or_inner_edges():
     assert rejected["geometry_reason"] in {"LOW_EDGE_SUPPORT", "QUAD_REJECTED", "NO_CONTOUR"}
 
 
+def test_tpx_protocol_keeps_stk_prefixes_and_raw_payload():
+    from mie.application.stages import resolve_image_codes
+    from mie.imaging.labels import FORMAT_MISMATCH_TEXT, protocol_of
+
+    protocols = {
+        "stk": {"prefix": "STK", "min_length": 8, "max_length": 64},
+        "ppr": {"prefix": "PPR", "min_length": 8, "max_length": 64},
+    }
+    colon = "STK:MAT-20261130-001234"
+    dash = "STK-MAT-20261130-001234"
+    plain = "STKMAT20261130001234"
+    ppr = "PPR202611300009"
+    assert protocol_of(colon, protocols) == ("stk", "VALID")
+    assert protocol_of(dash, protocols) == ("stk", "VALID")
+    assert protocol_of(plain, protocols) == ("stk", "VALID")
+    assert protocol_of("STK/MAT-20261130-001234", protocols) == ("stk", "VALID")
+    assert protocol_of(ppr, protocols) == ("ppr", "VALID")
+    assert protocol_of("PPR:20261130-0009", protocols) == ("ppr", "VALID")
+    assert protocol_of("PPR-20261130-0009", protocols) == ("ppr", "VALID")
+    assert protocol_of("STK", protocols) == ("stk", "INVALID")
+    legacy = {"stk": {"prefix": "STK-", "min_length": 8, "max_length": 64}, "ppr": {"prefix": "PPR-", "min_length": 8, "max_length": 64}}
+    assert protocol_of(colon, legacy) == ("stk", "VALID")
+    assert protocol_of(plain, legacy) == ("stk", "VALID")
+    assert protocol_of(ppr, legacy) == ("ppr", "VALID")
+
+    geometry = {"code_cover_min": 0.95, "code_retry_enabled": True, "code_retry_max_per_image": 1, "code_retry_reserve_ms": 500}
+    box = [[100, 100], [400, 100], [400, 320], [100, 320]]
+    quad = [[140, 140], [200, 140], [200, 200], [140, 200]]
+
+    def reader(cand, enhance):
+        assert enhance is False
+        return [{"symbology": "QR", "payload": colon, "quad_raw": quad, "source": "test"}], box, 1
+
+    observations, decided = resolve_image_codes(
+        [{"candidate_id": "C1", "role_hint": "tpx", "polygon_raw": box}],
+        reader,
+        geometry,
+        protocols,
+        class_names=["supplier", "tpx"],
+        protocol_version="fixture",
+        raw_image_id="RAW",
+        image_index=0,
+        sha256="abc",
+        remaining_ms=lambda: 5000,
+    )
+    assert decided[0]["role"] == "stk"
+    assert decided[0]["role_status"] == "CONFIRMED"
+    assert observations[0]["payload"] == colon
+    assert observations[0]["payload_raw"] == colon
+    assert observations[0]["protocol_status"] == "VALID"
+
+    def mismatched(cand, enhance):
+        assert enhance is False
+        return [{"symbology": "QR", "payload": "STK", "quad_raw": quad, "source": "test"}], box, 1
+
+    bad_obs, bad = resolve_image_codes(
+        [{"candidate_id": "C2", "role_hint": "tpx", "polygon_raw": box}],
+        mismatched,
+        geometry,
+        protocols,
+        class_names=["supplier", "tpx"],
+        protocol_version="fixture",
+        raw_image_id="RAW",
+        image_index=1,
+        sha256="abc",
+        remaining_ms=lambda: 5000,
+    )
+    assert bad[0]["role"] == "stk"
+    assert bad[0]["role_status"] == "FORMAT_MISMATCH"
+    assert "PROTOCOL_FORMAT_MISMATCH" in bad[0]["role_evidence"]
+    assert bad[0]["code_attempts"]["retry"]["executed"] is False
+    assert bad[0]["code_attempts"]["retry"]["reason"] == "FORMAT"
+    assert bad_obs[0]["owner_status"] == "BOUND"
+    assert bad_obs[0]["payload_raw"] == "STK"
+    assert FORMAT_MISMATCH_TEXT == "已扫码并归属，码格式不符合配置"
+
+
 def test_retry_recovers_tpx_and_stops_on_conflict_or_budget():
     from mie.adapters import merge_codes
     from mie.application.stages import resolve_image_codes

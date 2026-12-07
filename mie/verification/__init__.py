@@ -10,7 +10,8 @@ def bind_packages(labels: list[dict], codes: list[dict], profile: dict) -> dict:
     for code in codes:
         if code.get("accepted") is not True:
             continue
-        entity = entities.get(code.get("payload") or "")
+        raw_code = code.get("payload_raw") or code.get("payload") or ""
+        entity = entities.get(raw_code)
         package_id = entity.get("package_id") if entity else None
         if package_id and "TPX_ENTITY_MAP" in sources:
             members.append({
@@ -18,7 +19,7 @@ def bind_packages(labels: list[dict], codes: list[dict], profile: dict) -> dict:
                 "raw_image_id": code.get("raw_image_id"),
                 "package_id": package_id,
                 "basis": "TPX_ENTITY_MAP",
-                "code_payload": code.get("payload"),
+                "code_payload": raw_code,
             })
             package_of_image.setdefault(code["raw_image_id"], set()).add(package_id)
     if "ANNOTATED_FRAME" in sources:

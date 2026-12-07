@@ -15,7 +15,7 @@
   "tpx_entities": {},
   "orders": {},
   "protocols": {
-    "stk": {"prefix": "STK-", "min_length": 8, "max_length": 64},
-    "ppr": {"prefix": "PPR-", "min_length": 8, "max_length": 64}
+    "stk": {"prefix": "STK", "min_length": 8, "max_length": 64},
+    "ppr": {"prefix": "PPR", "min_length": 8, "max_length": 64}
   }
 }

@@ -51,6 +51,8 @@ const BUSINESS = {
   receiving_verification: "收料核验",
 };
 
+let viewEpoch = 0;
+
 const state = {
   caller: "demo-pda",
   taskId: null,
@@ -127,8 +129,10 @@ function renderRail() {
   }).join("");
 
   const done = state.stages.filter((item) => ["COMPLETED", "SKIPPED"].includes(item.status)).length;
+  const busy = locked || state.stages.some((item) => item.status === "RUNNING");
   $("progress").textContent = `${done} / ${STAGES.length}`;
   $("run-all").disabled = !state.taskId || locked;
+  $("clear-run").disabled = !state.taskId || busy;
   renderTotal();
 }
 
@@ -173,9 +177,15 @@ function cardKey(item) {
 function cropCaption(item) {
   const retry = item.code_attempts?.retry;
   const modern = item.geometry_reason != null || item.code_attempts != null || item.edge_support != null;
+  const evidence = item.role_evidence || [];
+  const formatMismatch = item.role_status === "FORMAT_MISMATCH" || (
+    evidence.includes("PROTOCOL_FORMAT_MISMATCH")
+    && !evidence.includes("CODE_ROLE_CONFLICT")
+    && !evidence.includes("HINT_PROTOCOL_CONFLICT")
+  );
+  if (formatMismatch) return "已扫码并归属，码格式不符合配置";
   const uncertain = item.role_status === "UNCERTAIN" || (!item.label_id && item.role_status && !["CONFIRMED", "UNCONFIRMED_RETRY"].includes(item.role_status));
   if (uncertain) {
-    const evidence = item.role_evidence || [];
     let text = evidence.includes("CODE_ROLE_CONFLICT") || evidence.includes("HINT_PROTOCOL_CONFLICT")
       ? "角色未确认 · 类别与有效码冲突"
       : "角色未确认 · 未找到可归属的有效码";
@@ -559,14 +569,45 @@ function imageMeta() {
   return meta;
 }
 
+function clearLastRun() {
+  if (!state.taskId || $("clear-run").disabled) return;
+  viewEpoch += 1;
+  for (const bitmap of Object.values(state.blobs || {})) {
+    if (bitmap?.close) bitmap.close();
+  }
+  state.taskId = null;
+  state.snapshot = null;
+  state.stages = [];
+  state.task = null;
+  state.blobs = {};
+  state.imageIndex = 0;
+  state.labelId = null;
+  state.view = "raw";
+  state.stage = "RECEIVE";
+  const canvas = $("view");
+  canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+  renderRail();
+  renderSummary();
+  renderLabels();
+  drawThumbs();
+  draw();
+  flash("已清空上次运行结果");
+}
+
 async function refresh() {
-  if (!state.taskId) {
+  const epoch = viewEpoch;
+  const taskId = state.taskId;
+  if (!taskId) {
     renderRail();
     return;
   }
-  state.snapshot = await api(`/v1/tasks/${state.taskId}/stages`);
-  state.stages = state.snapshot.stages || [];
-  state.task = await api(`/v1/tasks/${state.taskId}`);
+  const snapshot = await api(`/v1/tasks/${taskId}/stages`);
+  if (epoch !== viewEpoch || state.taskId !== taskId) return;
+  const task = await api(`/v1/tasks/${taskId}`);
+  if (epoch !== viewEpoch || state.taskId !== taskId) return;
+  state.snapshot = snapshot;
+  state.stages = snapshot.stages || [];
+  state.task = task;
   const meta = imageMeta();
   if (state.task?.images) {
     state.task.images = state.task.images.map((image) => {
@@ -659,10 +700,12 @@ $("files").addEventListener("change", async (event) => {
 });
 
 $("receive").addEventListener("click", () => receive().catch((error) => flash(error.message, true)));
+$("clear-run").addEventListener("click", () => clearLastRun());
 $("run-all").addEventListener("click", () => {
   flash("正在执行全流程");
   api(`/v1/tasks/${state.taskId}/run-all`, { method: "POST" })
     .then(() => {
+      if (!state.taskId) return;
       state.stage = "FINALIZE";
       return refresh();
     })

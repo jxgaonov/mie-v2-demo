@@ -97,7 +97,7 @@ def project_response(task: dict, repo, *, run_mode: str) -> dict:
             tpx.append({
                 "raw_image_id": image["raw_image_id"],
                 "source": source,
-                "qr_codes": [code["payload"] for code in accepted],
+                "qr_codes": [code.get("payload_raw") or code["payload"] for code in accepted],
                 "label_count": len(ids),
                 "warning": None,
                 "label_ids": ids,

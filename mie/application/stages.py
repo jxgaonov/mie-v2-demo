@@ -24,6 +24,7 @@ from mie.imaging.labels import (
     assign_roles,
     build_visible_mask,
     canonical_class_names,
+    FORMAT_MISMATCH_TEXT,
     code_owner,
     code_retry_decision,
     mask_regions,
@@ -400,6 +401,7 @@ def _decorate_codes(reads, candidates, cover_min, protocols, protocol_version, r
             "sha256": sha256,
             "symbology": read.get("symbology"),
             "payload": read["payload"],
+            "payload_raw": read["payload"],
             "quad_raw": read["quad_raw"],
             "source": read.get("source"),
             "read_pass": read.get("read_pass") or "first",
@@ -445,9 +447,13 @@ _CROP_FAIL_TEXT = {
 def _crop_warnings(labels: list[dict], unassigned: list[dict]) -> list[dict]:
     warnings = []
     for item in unassigned:
+        evidence = set(item.get("role_evidence") or [])
+        format_mismatch = item.get("role_status") == "FORMAT_MISMATCH" or (
+            "PROTOCOL_FORMAT_MISMATCH" in evidence and not evidence & {"CODE_ROLE_CONFLICT", "HINT_PROTOCOL_CONFLICT"}
+        )
         warnings.append(warning(
-            "LABEL_ROLE_UNCERTAIN",
-            _role_warning_text(item),
+            "CODE_PROTOCOL_INVALID" if format_mismatch else "LABEL_ROLE_UNCERTAIN",
+            FORMAT_MISMATCH_TEXT if format_mismatch else _role_warning_text(item),
             raw_image_id=item.get("raw_image_id"),
             candidate_id=item.get("candidate_id"),
         ))
@@ -485,6 +491,8 @@ def _role_warning_text(item: dict) -> str:
     evidence = set(item.get("role_evidence") or [])
     if evidence & {"CODE_ROLE_CONFLICT", "HINT_PROTOCOL_CONFLICT"}:
         text = "角色未确认 · 类别与有效码冲突"
+    elif "PROTOCOL_FORMAT_MISMATCH" in evidence or item.get("role_status") == "FORMAT_MISMATCH":
+        return FORMAT_MISMATCH_TEXT
     else:
         text = "角色未确认 · 未找到可归属的有效码"
     return _append_retry(text, item)
@@ -799,12 +807,18 @@ def stage_codes(task, repo, engines, settings, budget_ms: int, role: str) -> dic
             else:
                 record["accepted"] = False
                 diagnostic.append(record)
-                reason = "CODE_PROTOCOL_INVALID" if code.get("protocol_status") == "INVALID" else "CODE_UNREADABLE"
-                if code.get("protocol_status") == "UNCONFIGURED":
-                    reason = "CODE_PROTOCOL_UNCONFIGURED"
+                reason = "CODE_UNREADABLE"
+                message = "码未进入有效结果"
                 if code.get("owner_status") == "CONFLICT":
                     reason = "CODE_OWNER_CONFLICT"
-                warnings.append(warning(reason, "码未进入有效结果", raw_image_id=label["raw_image_id"], label_id=label["label_id"]))
+                elif code.get("owner_status") == "BOUND" and code.get("protocol_status") == "INVALID":
+                    reason = "CODE_PROTOCOL_INVALID"
+                    message = FORMAT_MISMATCH_TEXT
+                elif code.get("protocol_status") == "INVALID":
+                    reason = "CODE_PROTOCOL_INVALID"
+                elif code.get("protocol_status") == "UNCONFIGURED":
+                    reason = "CODE_PROTOCOL_UNCONFIGURED"
+                warnings.append(warning(reason, message, raw_image_id=label["raw_image_id"], label_id=label["label_id"]))
         if not accepted and not owned:
             warnings.append(warning("CODE_UNREADABLE", "已确认标签但没有读出有效码", raw_image_id=label["raw_image_id"], label_id=label["label_id"]))
         results.append({
@@ -852,7 +866,7 @@ def stage_verify(task, repo, engines, settings, budget_ms: int) -> dict:
                     "label_id": code["label_id"],
                     "source": code.get("source") or result["source"],
                     "polygon_raw": code.get("quad_raw"),
-                    "value_raw": code.get("payload"),
+                    "value_raw": code.get("payload_raw") or code.get("payload"),
                     "role_basis": "CODE_PROTOCOL",
                     "acceptance": "ACCEPTED",
                 })
@@ -860,7 +874,7 @@ def stage_verify(task, repo, engines, settings, budget_ms: int) -> dict:
         code["evidence_id"] = code.get("evidence_id")
     binding = bind_packages(labels, codes, task["profile_snapshot"]["business"])
     for member in binding.get("members") or []:
-        match = next((code for code in codes if code.get("label_id") == member["label_id"] and code.get("payload") == member.get("code_payload")), None)
+        match = next((code for code in codes if code.get("label_id") == member["label_id"] and (code.get("payload_raw") or code.get("payload")) == member.get("code_payload")), None)
         if match:
             member["evidence_id"] = match.get("evidence_id")
     result = verify(
