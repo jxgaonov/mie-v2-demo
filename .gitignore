@@ -11,3 +11,4 @@ models/*.onnx
 .idea/
 .vscode/
 .tmp-ui/
+tests/
