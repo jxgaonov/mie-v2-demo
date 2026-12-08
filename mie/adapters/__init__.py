@@ -277,7 +277,10 @@ class CodeReader:
         ok, points = detector.detect(crop)
         if not ok or points is None:
             return found
-        value, pts, _ = detector.detectAndDecode(crop)
+        value, _straight = detector.decode(crop, points)
+        pts = points
+        if not value:
+            value, pts, _ = detector.detectAndDecode(crop)
         if value and pts is not None:
             quad = [[float(p[0] + left), float(p[1] + top)] for p in pts.reshape(-1, 2)]
             found.append({"symbology": "QR", "payload": value, "quad_raw": quad, "source": "opencv-qr"})

@@ -1086,8 +1086,54 @@ document.querySelectorAll(".tab").forEach((button) => {
     const summary = button.dataset.tab === "summary";
     $("summary").classList.toggle("hidden", !summary);
     $("json").classList.toggle("hidden", summary);
+    $("copy-json").classList.toggle("hidden", summary);
   });
 });
+
+let copyReset = 0;
+$("copy-json").addEventListener("click", async () => {
+  const button = $("copy-json");
+  try {
+    await copyText($("json").textContent || "");
+    flashCopy(button, "已复制");
+  } catch {
+    flashCopy(button, "复制失败");
+  }
+});
+
+function flashCopy(button, label) {
+  button.textContent = label;
+  clearTimeout(copyReset);
+  copyReset = setTimeout(() => {
+    button.textContent = "复制";
+  }, 1400);
+}
+
+function copyText(text) {
+  if (copyViaSelection(text)) return Promise.resolve();
+  if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text);
+  return Promise.reject(new Error("copy failed"));
+}
+
+function copyViaSelection(text) {
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.style.position = "fixed";
+  area.style.left = "-9999px";
+  document.body.appendChild(area);
+  area.focus();
+  area.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  } finally {
+    area.remove();
+  }
+  return ok;
+}
 
 function readBase64(file) {
   return new Promise((resolve, reject) => {

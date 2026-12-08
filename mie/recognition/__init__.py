@@ -316,6 +316,17 @@ def _check(check_id: str, result: dict, **extra: Any) -> dict:
     return item
 
 
+def prepare_match_text(text: str) -> list[tuple[int, str, bool]]:
+    """逐字符 NFKC、casefold 与间隙标记，供同一段文本上的多次前缀匹配复用。"""
+    pieces: list[tuple[int, str, bool]] = []
+    for index, char in enumerate(text or ""):
+        folded = unicodedata.normalize("NFKC", char).casefold()
+        gap = _prefix_gap(char)
+        for piece in folded:
+            pieces.append((index, piece, gap))
+    return pieces
+
+
 def serialize_ocr(blocks: list[dict]) -> tuple[str, list]:
     lines = _group_lines(blocks)
     text = ""
@@ -330,7 +341,14 @@ def serialize_ocr(blocks: list[dict]) -> tuple[str, list]:
     return text, char_map
 
 
-def candidates_from_uie(content: str, char_map: list, results: list[dict], blocks: list[dict]) -> list[dict]:
+def candidates_from_uie(
+    content: str,
+    char_map: list,
+    results: list[dict],
+    blocks: list[dict],
+    *,
+    content_anchors: list[dict] | None = None,
+) -> list[dict]:
     """UIE 先证明文字能回溯，再由锚词位置确认角色。高分本身不能确认角色。"""
     by_id = {block["block_id"]: block for block in blocks if block.get("block_id")}
     found = []
@@ -349,7 +367,7 @@ def candidates_from_uie(content: str, char_map: list, results: list[dict], block
         probability = item.get("probability")
         finite = isinstance(probability, (int, float)) and not isinstance(probability, bool)
         score = float(probability) if finite else 0.0
-        role = _confirm_span_role(key, content, start, end)
+        role = _confirm_span_role(key, content, start, end, anchors=content_anchors)
         value = normalize_value(key, raw)
         reject = None
         if key == "expiry_date" and value is None and _duration_token(raw):
@@ -395,7 +413,8 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
     height = max(1.0, y2 - y1)
     for index, line in enumerate(lines):
         text, char_map = _join_line(line["blocks"])
-        hits = _find_anchors(text)
+        line_prepared = prepare_match_text(text)
+        hits = _find_anchors(text, prepared=line_prepared)
         for hit_index, hit in enumerate(hits):
             value_end = hits[hit_index + 1]["start"] if hit_index + 1 < len(hits) else len(text)
             raw, value_start = _value_after(text, hit["end"], value_end)
@@ -545,7 +564,12 @@ def _prefix_gap(char: str) -> bool:
     return folded in " \t\u00a0"
 
 
-def find_gapped_phrase(text: str, phrase: str) -> list[tuple[int, int]]:
+def find_gapped_phrase(
+    text: str,
+    phrase: str,
+    *,
+    prepared: list[tuple[int, str, bool]] | None = None,
+) -> list[tuple[int, int]]:
     """在原文坐标里找字段前缀。字与字之间可以有半角、全角或连续空格。"""
     target = []
     for char in phrase or "":
@@ -554,11 +578,7 @@ def find_gapped_phrase(text: str, phrase: str) -> list[tuple[int, int]]:
         target.extend(unicodedata.normalize("NFKC", char).casefold())
     if not target or not text:
         return []
-    pieces = []
-    for index, char in enumerate(text):
-        folded = unicodedata.normalize("NFKC", char).casefold()
-        for piece in folded:
-            pieces.append((index, piece, _prefix_gap(char)))
+    pieces = prepared if prepared is not None else prepare_match_text(text)
     spans = []
     for start in range(len(pieces)):
         if pieces[start][2] or pieces[start][1] != target[0]:
@@ -594,11 +614,12 @@ def _consume_phrase(pieces: list[tuple], start: int, target: list[str]) -> int |
     return cursor
 
 
-def _find_anchors(text: str) -> list[dict]:
+def _find_anchors(text: str, *, prepared: list[tuple[int, str, bool]] | None = None) -> list[dict]:
     occupied = [False] * len(text)
     found = []
+    pieces = prepared if prepared is not None else prepare_match_text(text)
     for phrase, key, kind in _phrases_for():
-        for start, end in find_gapped_phrase(text, phrase):
+        for start, end in find_gapped_phrase(text, phrase, prepared=pieces):
             if start < 0 or end > len(text) or start >= end:
                 continue
             if any(occupied[start:end]) or not _boundary_before(text, start):
@@ -1188,9 +1209,16 @@ def add_period(iso_date: str, count: int, unit: str, policy: dict) -> str | None
     return base.isoformat()
 
 
-def _confirm_span_role(key: str, content: str, start: int, end: int) -> str:
+def _confirm_span_role(
+    key: str,
+    content: str,
+    start: int,
+    end: int,
+    *,
+    anchors: list[dict] | None = None,
+) -> str:
     """值必须落在同字段锚词后面，并且没有跨进下一个字段。"""
-    anchors = _find_anchors(content)
+    anchors = anchors if anchors is not None else _find_anchors(content)
     line_start = content.rfind("\n", 0, start) + 1
     same = [item for item in anchors if line_start <= item["start"] and item["end"] <= start]
     owner = max(same, key=lambda item: item["start"]) if same else None
@@ -1233,14 +1261,21 @@ def mentions_role(text: str, key: str) -> bool:
     return any(name and name.casefold() in folded for name in _role_names(role))
 
 
-def select_uie_prompts(blocks: list[dict]) -> list[dict]:
+def select_uie_prompts(
+    blocks: list[dict],
+    *,
+    content: str | None = None,
+    content_prepared: list[tuple[int, str, bool]] | None = None,
+) -> list[dict]:
     """每个字段只带一个提示词。只命中一个别名时用那个别名，多个或没有时回到标准词。"""
-    content, _char_map = serialize_ocr(blocks)
+    if content is None:
+        content, _char_map = serialize_ocr(blocks)
+    prepared = content_prepared if content_prepared is not None else prepare_match_text(content)
     by_key = {role["key"]: role for role in active_rules()["roles"]}
     prompts = []
     for key in FIELD_KEYS:
         role = by_key[key]
-        hits = [alias for alias in _role_names(role) if find_gapped_phrase(content, alias)]
+        hits = [alias for alias in _role_names(role) if find_gapped_phrase(content, alias, prepared=prepared)]
         distinct = list(dict.fromkeys(hits))
         text = distinct[0] if len(distinct) == 1 else role["prompt"]
         prompts.append({"key": key, "text": text})
@@ -1263,8 +1298,15 @@ def _single_reliable_ocr(items: list[dict]) -> list[dict]:
     return usable
 
 
-def reliable_rule_candidates(blocks: list[dict], label_bounds, engine: str = "PaddleOCR") -> list[dict]:
-    found = extract_fields(blocks, engine=engine, label_bounds=label_bounds or (0, 0, 1, 1))
+def _observations_from_found(found: list[dict]) -> list[dict]:
+    return [
+        dict(item)
+        for item in found
+        if str(item.get("role_basis") or "").startswith("OBSERVATION") and item.get("value_raw")
+    ]
+
+
+def _reliable_from_found(found: list[dict]) -> list[dict]:
     grouped: dict[str, list[dict]] = {}
     for cand in found:
         grouped.setdefault(cand.get("key"), []).append(cand)
@@ -1277,13 +1319,30 @@ def reliable_rule_candidates(blocks: list[dict], label_bounds, engine: str = "Pa
     return kept
 
 
-def observation_candidates(blocks: list[dict], label_bounds, engine: str = "PaddleOCR") -> list[dict]:
-    found = extract_fields(blocks, engine=engine, label_bounds=label_bounds or (0, 0, 1, 1))
-    return [
-        dict(item)
-        for item in found
-        if str(item.get("role_basis") or "").startswith("OBSERVATION") and item.get("value_raw")
-    ]
+def reliable_rule_candidates(
+    blocks: list[dict],
+    label_bounds,
+    engine: str = "PaddleOCR",
+    *,
+    found: list[dict] | None = None,
+) -> list[dict]:
+    parsed = found
+    if parsed is None:
+        parsed = extract_fields(blocks, engine=engine, label_bounds=label_bounds or (0, 0, 1, 1))
+    return _reliable_from_found(parsed)
+
+
+def observation_candidates(
+    blocks: list[dict],
+    label_bounds,
+    engine: str = "PaddleOCR",
+    *,
+    found: list[dict] | None = None,
+) -> list[dict]:
+    parsed = found
+    if parsed is None:
+        parsed = extract_fields(blocks, engine=engine, label_bounds=label_bounds or (0, 0, 1, 1))
+    return _observations_from_found(parsed)
 
 
 def _usable_value(cand: dict, key: str) -> bool:
@@ -1446,14 +1505,24 @@ def _append_projection(kept, added, status, sources, scores, gaps):
     return gaps
 
 
-def finish_field_route(uie_candidates, raw_results, targets, blocks, label_bounds):
+def finish_field_route(
+    uie_candidates,
+    raw_results,
+    targets,
+    blocks,
+    label_bounds,
+    *,
+    rule_found: list[dict] | None = None,
+):
     """UIE 候选、可靠 OCR 和保质期换算合成这一轮字段。"""
-    observed = observation_candidates(blocks, label_bounds)
+    bounds = label_bounds or (0, 0, 1, 1)
+    found = rule_found if rule_found is not None else extract_fields(blocks, engine="PaddleOCR", label_bounds=bounds)
+    observed = _observations_from_found(found)
     kept, sources, gaps, _reason, scores = plan_uie_followup(
         uie_candidates,
         raw_results,
         targets,
-        reliable_rule_candidates(blocks, label_bounds),
+        _reliable_from_found(found),
     )
     added, status = project_expiry(list(kept) + observed)
     gaps = _append_projection(kept, added, status, sources, scores, gaps)
@@ -1466,10 +1535,12 @@ def finish_field_route(uie_candidates, raw_results, targets, blocks, label_bound
     return kept, sources, gaps, _gap_reason(sources, gaps), scores, internal
 
 
-def finish_vlm_entry(targets, blocks, label_bounds):
+def finish_vlm_entry(targets, blocks, label_bounds, *, rule_found: list[dict] | None = None):
     """未进 UIE 时，先收可靠 OCR，再决定这一次补证还缺什么。"""
-    observed = observation_candidates(blocks, label_bounds)
-    kept = reliable_rule_candidates(blocks, label_bounds)
+    bounds = label_bounds or (0, 0, 1, 1)
+    found = rule_found if rule_found is not None else extract_fields(blocks, engine="PaddleOCR", label_bounds=bounds)
+    observed = _observations_from_found(found)
+    kept = _reliable_from_found(found)
     have = {item["key"] for item in kept if item.get("value")}
     gaps = [key for key in targets if key not in have]
     sources = []

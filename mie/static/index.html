@@ -85,9 +85,12 @@
     </section>
 
     <aside class="panel">
-      <div class="tabs">
-        <button type="button" class="tab on" data-tab="summary">概要</button>
-        <button type="button" class="tab" data-tab="json">原始数据</button>
+      <div class="panel-head">
+        <div class="tabs">
+          <button type="button" class="tab on" data-tab="summary">概要</button>
+          <button type="button" class="tab" data-tab="json">原始数据</button>
+        </div>
+        <button id="copy-json" class="btn copy-json hidden" type="button">复制</button>
       </div>
       <div id="summary" class="summary"></div>
       <pre id="json" class="hidden"></pre>

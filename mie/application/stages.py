@@ -45,6 +45,7 @@ from mie.recognition import (
     batch_reread_needed,
     candidates_from_uie,
     decide_admission,
+    extract_fields,
     finish_field_route,
     finish_vlm_entry,
     fold_width,
@@ -872,10 +873,17 @@ def stage_ocr(task, repo, engines, settings, budget_ms: int) -> dict:
 def stage_extract(task, repo, engines, settings, budget_ms: int) -> dict:
     if task["config"].get("qr_only"):
         return {"status": "SKIPPED", "reason": "QR_ONLY", "warnings": [], "payload": {"labels": []}}
+    load_started = time.perf_counter()
     documents = {item["label_id"]: item for item in _payload(repo, task["task_id"], "OCR").get("documents") or []}
     labels = [item for item in _labels(repo, task["task_id"]) if item.get("role") == "supplier"]
+    input_load_ms = elapsed_ms(load_started)
     if not labels:
-        return {"status": "SKIPPED", "reason": "NO_SUPPLIER_ROI", "warnings": [], "payload": {"labels": []}}
+        return {
+            "status": "SKIPPED",
+            "reason": "NO_SUPPLIER_ROI",
+            "warnings": [],
+            "payload": {"labels": [], "timings_ms": {"input_load_ms": input_load_ms, "id_alloc_ms": None}},
+        }
     snapshot = task["profile_snapshot"]
     layout_info = snapshot.get("layout")
     legacy = layout_info is None and "templates" in snapshot
@@ -883,8 +891,10 @@ def stage_extract(task, repo, engines, settings, budget_ms: int) -> dict:
     geometry_version = (snapshot.get("geometry_profile") or {}).get("version")
     mode = "off" if legacy else (layout_info or {}).get("mode") or "off"
     outputs = []
+    pending_ids: list[dict] = []
     with rules_scope(_task_rules(task)):
         for label in labels:
+            label_started = time.perf_counter()
             doc = documents.get(label["label_id"]) or {"blocks": []}
             blocks = doc.get("blocks") or []
             bounds = polygon_bounds(label["polygon_raw"])
@@ -892,6 +902,7 @@ def stage_extract(task, repo, engines, settings, budget_ms: int) -> dict:
             layout_result = _layout_for_label(
                 label, blocks, doc, repo, engines, layout_info, legacy, mode, geometry_version, budget_ms
             )
+            admission_started = time.perf_counter()
             decision = decide_admission(
                 blocks,
                 layout_result=layout_result,
@@ -901,21 +912,51 @@ def stage_extract(task, repo, engines, settings, budget_ms: int) -> dict:
                 occluded_ratio=occluded_ratio,
             )
             decision["layout_release_id"] = (layout_info or {}).get("release_id")
-            decision["timings_ms"] = dict(layout_result.get("timings_ms") or _blank_timings())
+            route_timings = dict(layout_result.get("timings_ms") or _blank_timings())
+            route_timings["admission_ms"] = elapsed_ms(admission_started)
+            decision["timings_ms"] = route_timings
             decision["targets"] = fallback_fields_of(business)
             candidates = _extract_for_route(decision, blocks, bounds, engines, budget_ms)
             for cand in candidates:
-                cand["field_candidate_id"] = f"FC-{repo.next_counter(task['task_id'], 'field')}"
-                if not cand.get("evidence_ids"):
-                    cand["evidence_ids"] = [f"E-{repo.next_counter(task['task_id'], 'evidence'):04d}"]
+                pending_ids.append(cand)
                 cand["label_id"] = label["label_id"]
+            route_timings["unclassified_ms"] = _extract_route_unclassified(
+                int((time.perf_counter() - label_started) * 1000),
+                route_timings,
+            )
             outputs.append({
                 "label_id": label["label_id"],
                 "raw_image_id": label["raw_image_id"],
                 "route": decision,
                 "candidates": candidates,
             })
-    return {"status": "COMPLETED", "warnings": [], "reason": None, "payload": {"labels": outputs}}
+    field_count = len(pending_ids)
+    evidence_count = sum(1 for cand in pending_ids if not cand.get("evidence_ids"))
+    id_alloc_ms = None
+    if field_count or evidence_count:
+        alloc_started = time.perf_counter()
+        reserved = repo.reserve_counters(
+            task["task_id"],
+            {"field": field_count, "evidence": evidence_count},
+        )
+        field_next = int(reserved.get("field", 0))
+        evidence_next = int(reserved.get("evidence", 0))
+        for cand in pending_ids:
+            cand["field_candidate_id"] = f"FC-{field_next}"
+            field_next += 1
+            if not cand.get("evidence_ids"):
+                cand["evidence_ids"] = [f"E-{evidence_next:04d}"]
+                evidence_next += 1
+        id_alloc_ms = elapsed_ms(alloc_started)
+    return {
+        "status": "COMPLETED",
+        "warnings": [],
+        "reason": None,
+        "payload": {
+            "labels": outputs,
+            "timings_ms": {"input_load_ms": input_load_ms, "id_alloc_ms": id_alloc_ms},
+        },
+    }
 
 
 def stage_parseq(task, repo, engines, settings, budget_ms: int) -> dict:
@@ -1503,7 +1544,33 @@ def _ocr_signature(task: dict, engines) -> str:
 
 
 def _blank_timings() -> dict:
-    return {"layout_queue": 0, "layout_preprocess": 0, "layout_inference": 0, "uie": 0}
+    return {
+        "layout_queue": 0,
+        "layout_preprocess": 0,
+        "layout_inference": 0,
+        "layout_roi_load_ms": None,
+        "admission_ms": None,
+        "ocr_prepare_ms": None,
+        "uie": 0,
+        "uie_call_ms": None,
+        "field_postprocess_ms": None,
+        "unclassified_ms": None,
+    }
+
+
+def _extract_route_unclassified(label_ms: int, timings: dict) -> int:
+    parts = (
+        "layout_queue",
+        "layout_preprocess",
+        "layout_inference",
+        "layout_roi_load_ms",
+        "admission_ms",
+        "ocr_prepare_ms",
+        "uie_call_ms",
+        "field_postprocess_ms",
+    )
+    known = sum(int(timings.get(key) or 0) for key in parts)
+    return max(0, label_ms - known)
 
 
 def _layout_for_label(label, blocks, doc, repo, engines, layout_info, legacy, mode, geometry_version, budget_ms: int) -> dict:
@@ -1521,10 +1588,13 @@ def _layout_for_label(label, blocks, doc, repo, engines, layout_info, legacy, mo
             "release_id": layout_info.get("release_id"),
         }
     roi = None
+    roi_load_ms = None
     if label.get("crop_status") == "READY" and label.get("roi_ref"):
+        roi_started = time.perf_counter()
         roi = load_bgr(repo.asset_path(label["roi_ref"], ".png"))
+        roi_load_ms = elapsed_ms(roi_started)
     limit = min(int(layout_info.get("max_ms") or budget_ms), budget_ms)
-    return engines.layout.predict(
+    result = engines.layout.predict(
         roi,
         blocks,
         raw_to_roi=label.get("raw_to_roi"),
@@ -1533,6 +1603,12 @@ def _layout_for_label(label, blocks, doc, repo, engines, layout_info, legacy, mo
         release=layout_info,
         budget_ms=limit,
     )
+    merged = dict(timings)
+    for key, value in (result.get("timings_ms") or {}).items():
+        merged[key] = value
+    merged["layout_roi_load_ms"] = roi_load_ms
+    result["timings_ms"] = merged
+    return result
 
 
 def vlm_targets(resolved: list[dict], *, required: list[str], fallback_fields: list[str]) -> list[str]:
@@ -1791,8 +1867,12 @@ def _extract_for_route(decision: dict, blocks: list[dict], _bounds, engines, bud
         entry = "UIE" if decision.get("requested_channel") == "UIE" else "VLM"
         decision["entry"] = entry
     _stamp_rules(decision)
+    bounds = _bounds or (0, 0, 1, 1)
     if entry != "UIE":
-        kept, gaps, internal, sources = finish_vlm_entry(targets, blocks, _bounds)
+        post_started = time.perf_counter()
+        rule_found = extract_fields(blocks, engine="PaddleOCR", label_bounds=bounds)
+        kept, gaps, internal, sources = finish_vlm_entry(targets, blocks, _bounds, rule_found=rule_found)
+        timings["field_postprocess_ms"] = elapsed_ms(post_started)
         decision["executed_channel"] = "VLM"
         decision["base_channel"] = "VLM"
         decision["requested_channel"] = "VLM"
@@ -1802,21 +1882,32 @@ def _extract_for_route(decision: dict, blocks: list[dict], _bounds, engines, bud
         decision["uie_scores"] = []
         decision["field_sources"] = sources
         return kept
-    started = time.perf_counter()
+    route_started = time.perf_counter()
+    content = ""
+    char_map: list = []
+    content_prepared: list | None = None
+    results: list = []
     try:
         uie = getattr(engines, "uie", None)
         available = getattr(uie, "available", None)
         if uie is None or (callable(available) and not available()):
             raise UieUnavailable("UIE_ENGINE_UNAVAILABLE")
-        from mie.recognition import serialize_ocr
+        from mie.recognition import prepare_match_text, serialize_ocr
 
+        prep_started = time.perf_counter()
         content, char_map = serialize_ocr(blocks)
-        prompts = select_uie_prompts(blocks)
+        content_prepared = prepare_match_text(content)
+        prompts = select_uie_prompts(blocks, content=content, content_prepared=content_prepared)
+        timings["ocr_prepare_ms"] = elapsed_ms(prep_started)
+        call_started = time.perf_counter()
         results = engines.uie.extract(content, prompts, timeout_s=max(0.2, budget_ms / 1000))
-        timings["uie"] = int((time.perf_counter() - started) * 1000)
+        timings["uie_call_ms"] = elapsed_ms(call_started)
+        timings["uie"] = int((time.perf_counter() - route_started) * 1000)
         decision["uie_prompts"] = prompts
     except Exception as exc:
-        timings["uie"] = int((time.perf_counter() - started) * 1000)
+        timings["uie"] = int((time.perf_counter() - route_started) * 1000)
+        if timings.get("uie_call_ms") is None and timings.get("ocr_prepare_ms") is not None:
+            timings["uie_call_ms"] = max(0, timings["uie"] - int(timings["ocr_prepare_ms"]))
         code = _uie_failure_code(exc)
         decision["executed_channel"] = "UIE_FAILED"
         decision["base_channel"] = "UIE"
@@ -1829,13 +1920,24 @@ def _extract_for_route(decision: dict, blocks: list[dict], _bounds, engines, bud
         return []
     if not isinstance(results, list):
         results = []
+    post_started = time.perf_counter()
+    from mie.recognition import _find_anchors
+
+    rule_found = extract_fields(blocks, engine="PaddleOCR", label_bounds=bounds)
+    content_anchors = (
+        _find_anchors(content, prepared=content_prepared)
+        if content and content_prepared is not None
+        else []
+    )
     kept, sources, gaps, vlm_reason, scores, internal = finish_field_route(
-        candidates_from_uie(content, char_map, results, blocks),
+        candidates_from_uie(content, char_map, results, blocks, content_anchors=content_anchors),
         results,
         targets,
         blocks,
         _bounds,
+        rule_found=rule_found,
     )
+    timings["field_postprocess_ms"] = elapsed_ms(post_started)
     decision["executed_channel"] = "UIE+VLM" if gaps else "UIE"
     decision["base_channel"] = "UIE"
     decision["vlm_fields"] = gaps

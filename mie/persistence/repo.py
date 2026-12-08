@@ -389,16 +389,25 @@ class Repository:
         return self.db.write(op)
 
     def next_counter(self, task_id: str, name: str, start: int = 1) -> int:
-        holder = {}
+        first = self.reserve_counters(task_id, {name: 1}, start=start).get(name)
+        return int(first)
+
+    def reserve_counters(self, task_id: str, counts: dict[str, int], start: int = 1) -> dict[str, int]:
+        """在同一写事务里为各计数器预留连续编号区间，返回每个名称的起始值。"""
+        holder: dict[str, int] = {}
 
         def mutate(meta):
             counters = meta.setdefault("counters", {})
-            value = int(counters.get(name, start - 1)) + 1
-            counters[name] = value
-            holder["value"] = value
+            for name, count in counts.items():
+                need = int(count)
+                if need <= 0:
+                    continue
+                current = int(counters.get(name, start - 1))
+                holder[name] = current + 1
+                counters[name] = current + need
 
         self.update_meta(task_id, mutate)
-        return holder["value"]
+        return holder
 
     def save_result(self, task_id: str, revision: int, response: dict, trace_ref: str) -> None:
         def op(conn):
