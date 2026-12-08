@@ -73,7 +73,7 @@
       "kind": "field",
       "prompt": "供应商",
       "value_type": "organization",
-      "aliases": ["供应商", "供货商", "Supplier"]
+      "aliases": ["供应商", "供货商", "供货单位", "Supplier"]
     },
     {
       "key": "manufacturer",
@@ -128,6 +128,7 @@
   "units": {
     "mass": [
       {"text": "千克", "canonical": "kg"},
+      {"text": "公斤", "canonical": "kg"},
       {"text": "kg", "canonical": "kg"},
       {"text": "克", "canonical": "g"},
       {"text": "g", "canonical": "g"}

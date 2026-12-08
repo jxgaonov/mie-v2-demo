@@ -153,6 +153,9 @@ def channel_detail(label: dict, route: dict, vlm_stage: dict | None, observation
         "resolved_by_vlm": resolved,
         "field_sources": (route or {}).get("field_sources") or [],
         "uie_scores": (route or {}).get("uie_scores") or [],
+        "field_trace": (route or {}).get("field_trace") or [],
+        "field_diagnostics": (plan or {}).get("field_diagnostics") or [],
+        "vlm_counts": (plan or {}).get("vlm_counts") or {},
     }
 
 

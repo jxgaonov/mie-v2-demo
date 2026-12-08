@@ -896,6 +896,12 @@ def stage_ocr(task, repo, engines, settings, budget_ms: int) -> dict:
             "dispatch": receipt.get("timings_ms"),
             "read": (value.get("timings_ms") or {}),
         })
+        diag = bool(task["config"].get("field_diagnostic"))
+        if diag:
+            for item in excluded:
+                reason = item.get("exclude_reason") or "UNKNOWN"
+                item["loss_layer"] = "MIE_GEOMETRY_FILTER" if reason != "MISSING_POLYGON" else "OCR_NO_POLYGON"
+                item["loss_reason"] = "MIE 坐标筛掉" if reason in {"OUTSIDE_VISIBLE", "OCCLUDED_OR_AMBIGUOUS"} else reason
         documents.append({
             "label_id": label["label_id"],
             "raw_image_id": label["raw_image_id"],
@@ -904,6 +910,8 @@ def stage_ocr(task, repo, engines, settings, budget_ms: int) -> dict:
             "excluded_blocks": excluded,
             "ocr_signature": _ocr_signature(task, engines),
             "roi_version": label.get("roi_ref"),
+            "geometry_version": (task.get("profile_snapshot") or {}).get("geometry_profile", {}).get("version"),
+            **({"ocr_diagnostic": per_label_timings[-1]} if diag else {}),
         })
     queue_ms = sum(int(item.get("scheduler_wait_ms") or item.get("queue_ms") or 0) for item in dispatches)
     return {
@@ -1016,8 +1024,8 @@ def stage_parseq(task, repo, engines, settings, budget_ms: int) -> dict:
         return {"status": "SKIPPED", "reason": "QR_ONLY", "warnings": [], "payload": {"reads": [], "applicable": False}, "dispatches": []}
     if not task["profile_snapshot"]["server"].get("enable_parseq", True):
         return {"status": "SKIPPED", "reason": "PARSEQ_DISABLED", "warnings": [], "payload": {"reads": [], "applicable": False}, "dispatches": []}
-    if not task["config"].get("parseq_diagnostic"):
-        return {"status": "SKIPPED", "reason": "PARSEQ_NOT_IN_ROUTE", "warnings": [], "payload": {"reads": [], "applicable": False}, "dispatches": []}
+    stage_started = time.perf_counter()
+    deadline = stage_started + max(0, budget_ms) / 1000
     extracted = _payload(repo, task["task_id"], "EXTRACT")
     labels = {item["label_id"]: item for item in _labels(repo, task["task_id"])}
     documents = {item["label_id"]: item for item in _payload(repo, task["task_id"], "OCR").get("documents") or []}
@@ -1045,6 +1053,7 @@ def stage_parseq(task, repo, engines, settings, budget_ms: int) -> dict:
         def runner(sha=sha, prepared=prepared):
             return engines.parseq.read_lines(sha, prepared)
 
+        remaining_ms = max(0, int((deadline - time.perf_counter()) * 1000))
         receipt = engines.ocr_sched.submit(
             {
                 "dispatch_key": f"{task['task_id']}:{_revision(repo, task['task_id'], 'PARSEQ')}:{raw_image_id}:BATCH_REREAD",
@@ -1055,7 +1064,8 @@ def stage_parseq(task, repo, engines, settings, budget_ms: int) -> dict:
                 "stage_revision": _revision(repo, task["task_id"], "PARSEQ"),
                 "run_attempt": task.get("run_attempt") or 0,
                 "device": "cpu",
-                "remaining_ms": budget_ms,
+                "remaining_ms": remaining_ms,
+                "deadline_perf": deadline,
                 "manual": True,
             },
             runner,
@@ -1101,7 +1111,9 @@ def stage_parseq(task, repo, engines, settings, budget_ms: int) -> dict:
 
 def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
     started = time.perf_counter()
-    deadline = started + max(0, budget_ms) / 1000
+    hard_ms = int(getattr(settings, "vlm_hard_limit_ms", 2000) or 2000)
+    stage_cap = min(max(0, budget_ms), hard_ms) if budget_ms else hard_ms
+    deadline = started + stage_cap / 1000
     server = (task.get("profile_snapshot") or {}).get("server") or {}
     prompt_version = server["prompt_version"] if "prompt_version" in server else None
     if task["config"].get("qr_only"):
@@ -1109,7 +1121,9 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
     server_on = task["profile_snapshot"]["server"].get("enable_vlm_fallback_server", True)
     request_on = bool(task["config"].get("enable_vlm_fallback"))
     extracted = {item["label_id"]: item for item in (_payload(repo, task["task_id"], "EXTRACT").get("labels") or [])}
+    parseq_reads = _payload(repo, task["task_id"], "PARSEQ").get("reads") or []
     documents_ocr = {item["label_id"]: item for item in _payload(repo, task["task_id"], "OCR").get("documents") or []}
+    verify_rules = _task_rules(task)
     labels = [item for item in _labels(repo, task["task_id"]) if item.get("role") == "supplier" and item.get("crop_status") == "READY"]
     if not labels:
         return {"status": "SKIPPED", "reason": "NO_SUPPLIER_ROI", "warnings": [], "payload": {"observations": []}, "dispatches": []}
@@ -1122,12 +1136,15 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
     rows = []
     for label in labels:
         route = (extracted.get(label["label_id"]) or {}).get("route") or {}
-        resolved = resolve_fields(
-            list((extracted.get(label["label_id"]) or {}).get("candidates") or []),
-            required_keys=list(dict.fromkeys([*FIELD_KEYS, *required, *fallback])),
-            occluded_polygons=_region_outers(label.get("occluded_regions")),
-        )
-        plan = _vlm_plan(route, resolved, required, fallback)
+        merged = _merged_label_candidates(extracted.get(label["label_id"]), parseq_reads, label["label_id"])
+        with rules_scope(verify_rules):
+            merged = rebuild_expiry(merged, verify_rules)
+            resolved = resolve_fields(
+                merged,
+                required_keys=list(dict.fromkeys([*FIELD_KEYS, *required, *fallback])),
+                occluded_polygons=_region_outers(label.get("occluded_regions")),
+            )
+        plan = _vlm_plan(route, resolved, required, fallback, merged=merged)
         if plan is None:
             observations.append({
                 "label_id": label["label_id"],
@@ -1286,12 +1303,20 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
         current["attempts"] = receipt.get("attempts")
         current["rejections"] = []
         current["field_diagnostics"] = []
+        current["vlm_counts"] = {
+            "model_returned": 0,
+            "enter_local_reread": 0,
+            "evidence_passed": 0,
+            "adopted": 0,
+        }
         for note in notes or []:
             detail = dict(note.get("detail") or {})
             key = detail.get("key") or (note.get("pending") or note.get("clue") or {}).get("key")
             code = note.get("code")
             if code and code != "VLM_UNVERIFIED_CLUE":
                 current["rejections"].append({"key": key, "code": code})
+            if code == "VLM_UNVERIFIED_CLUE":
+                current["vlm_counts"]["enter_local_reread"] += 1
             if detail:
                 current["field_diagnostics"].append(detail)
             elif key and code:
@@ -1331,6 +1356,7 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
             parseq=parseq,
         )
         current["local_ocr_ms"] = local_ms
+        current["vlm_counts"]["evidence_passed"] += len(promoted)
         for item in promoted:
             item["vlm_origin"] = True
             item["evidence_ids"] = [f"E-{repo.next_counter(task['task_id'], 'evidence'):04d}"]
@@ -1338,6 +1364,7 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
             observations.append(item)
             if item.get("key"):
                 adopted_keys.append(item["key"])
+                current["vlm_counts"]["adopted"] += 1
         for clue in still_pending:
             observations.append(_pending_observation(label, clue, "UNVERIFIED"))
         if not receipt.get("reason"):
@@ -1360,6 +1387,7 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
                 current["outcome"] = role_codes[0] if len(set(role_codes)) == 1 else "VLM_ROLE_UNCONFIRMED"
             else:
                 current["outcome"] = "VLM_EMPTY"
+        current["vlm_counts"]["model_returned"] = len(set(returned_keys))
         for field in fields or []:
             if not field.get("value_raw") or not field.get("polygon_roi"):
                 continue
@@ -1367,6 +1395,7 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
             if field.get("key"):
                 returned_keys.append(field["key"])
                 adopted_keys.append(field["key"])
+                current["vlm_counts"]["adopted"] += 1
             observations.append({
                 "label_id": label["label_id"],
                 "key": field["key"],
@@ -1901,6 +1930,8 @@ def _extract_for_route(decision: dict, blocks: list[dict], _bounds, engines, bud
         decision["executed_channel"] = "VLM"
         decision["base_channel"] = "VLM"
         decision["requested_channel"] = "VLM"
+        decision["field_gaps"] = list(gaps)
+        decision["field_gaps_version"] = 1
         decision["vlm_fields"] = gaps
         decision["vlm_internal"] = internal
         decision["vlm_reason"] = decision.get("vlm_reason") or "GATE_FAILED"
@@ -1934,15 +1965,22 @@ def _extract_for_route(decision: dict, blocks: list[dict], _bounds, engines, bud
         if timings.get("uie_call_ms") is None and timings.get("ocr_prepare_ms") is not None:
             timings["uie_call_ms"] = max(0, timings["uie"] - int(timings["ocr_prepare_ms"]))
         code = _uie_failure_code(exc)
+        post_started = time.perf_counter()
+        rule_found = extract_fields(blocks, engine="PaddleOCR", label_bounds=bounds)
+        kept, gaps, internal, sources = finish_vlm_entry(targets, blocks, _bounds, rule_found=rule_found)
+        timings["field_postprocess_ms"] = elapsed_ms(post_started)
         decision["executed_channel"] = "UIE_FAILED"
         decision["base_channel"] = "UIE"
         decision["reason_codes"] = [*(decision.get("reason_codes") or []), code]
-        decision["vlm_fields"] = list(targets)
-        decision["vlm_internal"] = ["shelf_life"] if "expiry_date" in targets else []
+        decision["field_gaps"] = list(gaps)
+        decision["field_gaps_version"] = 1
+        decision["vlm_fields"] = gaps
+        decision["vlm_internal"] = internal
         decision["vlm_reason"] = code
         decision["uie_scores"] = [{"key": key, "probability": None, "status": "FAIL", "reason": code} for key in targets]
-        decision["field_sources"] = _pending_sources(targets, code)
-        return []
+        decision["field_sources"] = sources
+        decision["field_trace"] = _field_trace_from_sources(sources, code)
+        return kept
     if not isinstance(results, list):
         results = []
     post_started = time.perf_counter()
@@ -1965,12 +2003,41 @@ def _extract_for_route(decision: dict, blocks: list[dict], _bounds, engines, bud
     timings["field_postprocess_ms"] = elapsed_ms(post_started)
     decision["executed_channel"] = "UIE+VLM" if gaps else "UIE"
     decision["base_channel"] = "UIE"
+    decision["field_gaps"] = list(gaps)
+    decision["field_gaps_version"] = 1
     decision["vlm_fields"] = gaps
     decision["vlm_internal"] = internal
     decision["vlm_reason"] = vlm_reason
     decision["uie_scores"] = scores
     decision["field_sources"] = sources
+    decision["field_trace"] = _field_trace(decision, scores, gaps)
     return kept
+
+
+def _field_trace_from_sources(sources: list[dict], default_reason: str) -> list[dict]:
+    rows = []
+    for item in sources or []:
+        key = item.get("key")
+        if not key:
+            continue
+        source = item.get("source") or "NONE"
+        reason = item.get("fallback_reason") or (default_reason if source == "NONE" else None)
+        rows.append({"key": key, "layer": source, "reason": reason})
+    return rows
+
+
+def _field_trace(decision: dict, scores: list[dict], gaps: list[str]) -> list[dict]:
+    rows = []
+    score_map = {item.get("key"): item for item in scores or []}
+    for key in FIELD_KEYS:
+        src = next((item for item in (decision.get("field_sources") or []) if item.get("key") == key), {})
+        layer = src.get("source") or "NONE"
+        score = score_map.get(key) or {}
+        reason = score.get("reason") or src.get("fallback_reason")
+        if key in gaps and not reason:
+            reason = decision.get("vlm_reason") or "FIELD_GAP"
+        rows.append({"key": key, "layer": layer, "reason": reason, "status": score.get("status")})
+    return rows
 
 
 def _pending_sources(targets: list[str], reason: str) -> list[dict]:
@@ -1996,21 +2063,43 @@ def _uie_failure_code(exc: BaseException) -> str:
     return "UIE_RESPONSE_INVALID"
 
 
-def _vlm_plan(route: dict, resolved: list[dict], required: list[str], fallback: list[str]) -> dict | None:
-    entry = route.get("entry")
-    internal = [key for key in (route.get("vlm_internal") or []) if key == "shelf_life"]
-    if entry in {"UIE", "VLM"}:
-        fields = [key for key in (route.get("vlm_fields") or []) if key in FIELD_KEYS]
-        if entry == "VLM" and not fields:
-            fields = [key for key in fallback if key in FIELD_KEYS]
+def _merged_label_candidates(label_row: dict | None, parseq_reads: list[dict], label_id: str) -> list[dict]:
+    merged = list((label_row or {}).get("candidates") or [])
+    merged.extend([item for item in parseq_reads if item.get("label_id") == label_id])
+    return merged
+
+
+def _vlm_plan(
+    route: dict,
+    resolved: list[dict],
+    required: list[str],
+    fallback: list[str],
+    *,
+    merged: list[dict] | None = None,
+) -> dict | None:
+    by_key = {item["key"]: item for item in resolved}
+    if isinstance(route.get("field_gaps"), list):
+        fields = [
+            key
+            for key in route["field_gaps"]
+            if key in FIELD_KEYS and (by_key.get(key) or {}).get("status") != "RECOGNIZED"
+        ]
+    else:
+        fields = vlm_targets(resolved, required=required, fallback_fields=fallback)
         if not fields:
-            return None
-        trigger = route.get("vlm_reason") or ("GATE_FAILED" if entry == "VLM" else "UIE_GAP")
-        return {"targets": fields, "trigger": trigger, "internal": internal if "expiry_date" in fields else []}
-    fields = vlm_targets(resolved, required=required, fallback_fields=fallback)
+            legacy = [key for key in (route.get("vlm_fields") or []) if key in FIELD_KEYS]
+            if legacy:
+                fields = [key for key in legacy if (by_key.get(key) or {}).get("status") != "RECOGNIZED"]
     if not fields:
         return None
-    return {"targets": fields, "trigger": "LEGACY"}
+    internal = [key for key in (route.get("vlm_internal") or []) if key == "shelf_life"]
+    if "expiry_date" in fields and not internal and merged:
+        from mie.recognition import _ready_shelf
+
+        if not _ready_shelf(merged):
+            internal = ["shelf_life"]
+    trigger = route.get("vlm_reason") or ("GATE_FAILED" if route.get("entry") == "VLM" else "FIELD_GAP")
+    return {"targets": fields, "trigger": trigger, "internal": internal if "expiry_date" in fields else []}
 
 
 def _partition_blocks(blocks: list[dict], label: dict) -> tuple[list[dict], list[dict]]:

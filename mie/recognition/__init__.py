@@ -39,7 +39,7 @@ _PHRASES = sorted(
 )
 _DURATION = re.compile(r"\d+\s*(?:个\s*月|个月|天|年)")
 _BATCH_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/\-]*")
-_MASS = re.compile(r"(\d+(?:\.\d+)?)\s*(?:千克|kg|克|g)", re.I)
+_MASS = re.compile(r"(\d+(?:\.\d+)?)\s*(?:千克|公斤|kg|克|g)", re.I)
 _VOLUME = re.compile(r"(\d+(?:\.\d+)?)\s*(?:毫升|ml|升|(?<![A-Za-z])L(?![A-Za-z]))", re.I)
 _COUNT = re.compile(r"(\d+(?:\.\d+)?)\s*(?:袋|包|瓶|盒|支|片|个|听|罐)")
 AMBIGUOUS_CHARS = set("0O1Il8B")
@@ -457,10 +457,10 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
         start, end = _raw_span(text, joined)
         if _non_name_line(joined):
             candidates.append(_candidate("material_name", joined, None, engine, line["blocks"], "FIELD_PREFIX_REJECTED", start, end, line["blocks"], char_map))
-        elif _isolated_word(joined):
-            candidates.append(_candidate("material_name", joined, normalize_value("material_name", joined), engine, line["blocks"], "FIELD_ROLE_UNCONFIRMED", start, end, line["blocks"], char_map))
         elif (_line_center(line) - y1) / height <= 0.28 and _looks_like_title(joined, blocks):
             candidates.append(_candidate("material_name", joined, normalize_value("material_name", joined), engine, line["blocks"], "TITLE_CLUE", start, end, line["blocks"], char_map))
+        elif _isolated_word(joined):
+            candidates.append(_candidate("material_name", joined, normalize_value("material_name", joined), engine, line["blocks"], "FIELD_ROLE_UNCONFIRMED", start, end, line["blocks"], char_map))
     return [item for item in candidates if item]
 
 
@@ -499,12 +499,22 @@ def _group_lines(blocks: list[dict]) -> list[dict]:
 def _same_line(block: dict, others: list[dict]) -> bool:
     y1 = min(item["_y1"] for item in others)
     y2 = max(item["_y2"] for item in others)
+    line_h = max(y2 - y1, 1.0)
     overlap = min(block["_y2"], y2) - max(block["_y1"], y1)
-    if overlap <= 0 or overlap / max(block["_h"], y2 - y1, 1.0) < 0.45:
+    if overlap <= 0:
         return False
+    overlap_ratio = overlap / max(block["_h"], line_h, 1.0)
+    cy_block = (block["_y1"] + block["_y2"]) / 2
+    cy_line = (y1 + y2) / 2
+    center_gap = abs(cy_block - cy_line)
     heights = sorted(item["_h"] for item in others)
     median = heights[len(heights) // 2]
-    return not (block["_h"] > median * 2.4 or median > block["_h"] * 2.4)
+    tall_mismatch = block["_h"] > median * 2.8 or median > block["_h"] * 2.8
+    if overlap_ratio >= 0.35 and center_gap <= max(median, block["_h"], 8.0) * 0.65:
+        return not tall_mismatch or overlap_ratio >= 0.5
+    if overlap_ratio < 0.45:
+        return False
+    return not tall_mismatch
 
 
 def _near_line(current: dict, nxt: dict) -> bool:
@@ -670,12 +680,14 @@ def _emit(hit: dict, raw: str, engine: str, basis: str, blocks: list[dict], char
         return _candidate(key, raw, None, engine, blocks, "FIELD_ROLE_UNCONFIRMED", value_start, value_start + len(raw), blocks, char_map, anchor_blocks)
     span_end = None
     if key == "batch_no":
-        token = _BATCH_TOKEN.search(raw)
-        if not token:
-            return _candidate(key, raw, None, engine, blocks, "FORMAT_INVALID", value_start, value_start + len(raw), blocks, char_map, anchor_blocks)
-        value_start += token.start()
-        span_end = value_start + len(token.group(0))
-        raw = token.group(0)
+        from mie.recognition.field_binding import parse_batch_value_region
+
+        parsed, reject, needs_reread = parse_batch_value_region(raw, norm_batch=norm_batch)
+        if reject:
+            return _candidate(key, raw, None, engine, blocks, reject, value_start, value_start + len(raw), blocks, char_map, anchor_blocks)
+        raw = parsed
+        basis = "BATCH_NEEDS_REREAD" if needs_reread else basis
+        span_end = value_start + len(raw)
     value = normalize_value(key, raw) if raw else None
     if not raw or (key in {"production_date", "expiry_date", "batch_no"} and not value):
         return _candidate(key, raw, None, engine, blocks, "FORMAT_INVALID" if raw else "VALUE_MISSING", value_start, value_start + len(raw or ""), blocks, char_map, anchor_blocks)
@@ -795,7 +807,8 @@ def batch_reread_needed(blocks: list[dict], candidates: list[dict]) -> list[dict
             raw = str(cand.get("value") or "")
             missing = not cand.get("value") or cand.get("role_basis") in {"VALUE_MISSING", "FORMAT_INVALID"}
             confused = any(ch in AMBIGUOUS_CHARS for ch in raw) and score < 0.90
-            if missing or score < 0.75 or confused:
+            needs = cand.get("role_basis") == "BATCH_NEEDS_REREAD"
+            if missing or score < 0.75 or confused or needs:
                 item = dict(cand)
                 item["anchor_only"] = not cand.get("value")
                 lines.append(item)
@@ -1282,10 +1295,52 @@ def select_uie_prompts(
     return prompts
 
 
+def promote_material_title_candidates(found: list[dict], label_bounds) -> list[dict]:
+    """无前缀品名：唯一标题线索具版面上下文时提升为 LAYOUT_CONTEXT。"""
+    titles = [
+        item
+        for item in found
+        if item.get("key") == "material_name"
+        and item.get("role_basis") == "TITLE_CLUE"
+        and item.get("value")
+    ]
+    if len(titles) != 1:
+        return found
+    anchored = [
+        item
+        for item in found
+        if item.get("key") == "material_name"
+        and item.get("role_basis") in {"ANCHOR_SAME_LINE", "ANCHOR_NEXT_LINE", "UIE_ROLE_CONFIRMED"}
+        and item.get("value")
+    ]
+    if anchored:
+        return found
+    title = titles[0]
+    competitors = [
+        item
+        for item in found
+        if item.get("key") == "material_name"
+        and item.get("role_basis") in {"FIELD_ROLE_UNCONFIRMED", "TITLE_CLUE"}
+        and item is not title
+        and item.get("value")
+    ]
+    if competitors:
+        return found
+    out = []
+    for item in found:
+        if item is title:
+            row = dict(item)
+            row["role_basis"] = "LAYOUT_CONTEXT"
+            out.append(row)
+        else:
+            out.append(item)
+    return out
+
+
 def _single_reliable_ocr(items: list[dict]) -> list[dict]:
     usable = []
     for item in items:
-        if item.get("role_basis") not in {"ANCHOR_SAME_LINE", "ANCHOR_NEXT_LINE"} or not item.get("value"):
+        if item.get("role_basis") not in {"ANCHOR_SAME_LINE", "ANCHOR_NEXT_LINE", "LAYOUT_CONTEXT"} or not item.get("value"):
             continue
         try:
             if float(item.get("ocr_score") or 0) < 0.75:
@@ -1306,7 +1361,9 @@ def _observations_from_found(found: list[dict]) -> list[dict]:
     ]
 
 
-def _reliable_from_found(found: list[dict]) -> list[dict]:
+def _reliable_from_found(found: list[dict], *, label_bounds=None) -> list[dict]:
+    if label_bounds is not None:
+        found = promote_material_title_candidates(found, label_bounds)
     grouped: dict[str, list[dict]] = {}
     for cand in found:
         grouped.setdefault(cand.get("key"), []).append(cand)
@@ -1517,12 +1574,13 @@ def finish_field_route(
     """UIE 候选、可靠 OCR 和保质期换算合成这一轮字段。"""
     bounds = label_bounds or (0, 0, 1, 1)
     found = rule_found if rule_found is not None else extract_fields(blocks, engine="PaddleOCR", label_bounds=bounds)
+    found = promote_material_title_candidates(found, bounds)
     observed = _observations_from_found(found)
     kept, sources, gaps, _reason, scores = plan_uie_followup(
         uie_candidates,
         raw_results,
         targets,
-        _reliable_from_found(found),
+        _reliable_from_found(found, label_bounds=bounds),
     )
     added, status = project_expiry(list(kept) + observed)
     gaps = _append_projection(kept, added, status, sources, scores, gaps)
@@ -1539,8 +1597,9 @@ def finish_vlm_entry(targets, blocks, label_bounds, *, rule_found: list[dict] | 
     """未进 UIE 时，先收可靠 OCR，再决定这一次补证还缺什么。"""
     bounds = label_bounds or (0, 0, 1, 1)
     found = rule_found if rule_found is not None else extract_fields(blocks, engine="PaddleOCR", label_bounds=bounds)
+    found = promote_material_title_candidates(found, bounds)
     observed = _observations_from_found(found)
-    kept = _reliable_from_found(found)
+    kept = _reliable_from_found(found, label_bounds=bounds)
     have = {item["key"] for item in kept if item.get("value")}
     gaps = [key for key in targets if key not in have]
     sources = []

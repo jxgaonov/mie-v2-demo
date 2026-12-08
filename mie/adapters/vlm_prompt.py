@@ -79,21 +79,28 @@ def build_vlm_prompt(spec: dict) -> dict:
             },
         }
     example_key = requested[0] if requested else "batch_no"
+    blocks = spec.get("ocr_blocks") or []
+    sample_ids = [block.get("block_id") for block in blocks[:2] if block.get("block_id")]
+    example_block_ids = sample_ids[:1] if sample_ids else []
     return {
         "prompt_version": version,
         "requested_fields": requested,
         "field_definitions": {key: FIELD_DEFINITIONS[key] for key in requested},
         "image_width": spec.get("image_width"),
         "image_height": spec.get("image_height"),
-        "ocr_blocks": spec.get("ocr_blocks") or [],
+        "ocr_blocks": blocks,
         "candidates": spec.get("candidates") or [],
-        "instruction": CURRENT_INSTRUCTION,
+        "instruction": CURRENT_INSTRUCTION + (
+            "\n\n仅引用 ocr_blocks 中真实存在且包含 value_raw 的 block_id；无法引用时 block_ids 返回 []，polygon_roi 围住可见区域。"
+            if not example_block_ids
+            else ""
+        ),
         "response_schema": {
             "fields": [{
                 "key": example_key,
                 "value_raw": "示例值",
                 "evidence_quote": "字段前缀：示例值",
-                "block_ids": ["B1"],
+                "block_ids": example_block_ids,
                 "polygon_roi": _example_quad(spec.get("image_width"), spec.get("image_height")),
                 "role_basis": "ANCHOR_SAME_LINE",
             }]

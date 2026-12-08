@@ -18,7 +18,7 @@ STAGE_CATALOG = [
     {"stage_id": "CROP", "name": "标签裁剪"},
     {"stage_id": "OCR", "name": "OCR 识别"},
     {"stage_id": "EXTRACT", "name": "字段抽取"},
-    {"stage_id": "PARSEQ", "name": "批次重读"},
+    {"stage_id": "PARSEQ", "name": "局部重读"},
     {"stage_id": "FIELD_VLM", "name": "字段补读"},
     {"stage_id": "STK_CODES", "name": "STK 读码"},
     {"stage_id": "PPR_CODES", "name": "PPR 读码"},
@@ -36,7 +36,7 @@ STAGE_PREREQUISITES = {
     "OCR": ["CROP"],
     "EXTRACT": ["OCR"],
     "PARSEQ": ["EXTRACT"],
-    "FIELD_VLM": ["EXTRACT"],
+    "FIELD_VLM": ["EXTRACT", "PARSEQ"],
     "STK_CODES": ["CROP"],
     "PPR_CODES": ["CROP"],
     "FINALIZE": ["PARSEQ", "FIELD_VLM", "STK_CODES", "PPR_CODES"],
@@ -57,15 +57,15 @@ DOWNSTREAM = {
     "FINALIZE": [],
 }
 
-# 展示顺序仍是 STAGE_IDS。执行时先补证，批次重读不挡字段补证。
+# 展示顺序仍是 STAGE_IDS。字段补读在局部重读之后，按合并候选重算缺口。
 RUN_ORDER = [
     "QUALITY",
     "DETECT",
     "CROP",
     "OCR",
     "EXTRACT",
-    "FIELD_VLM",
     "PARSEQ",
+    "FIELD_VLM",
     "STK_CODES",
     "PPR_CODES",
     "FINALIZE",

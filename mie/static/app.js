@@ -5,7 +5,7 @@ let STAGES = [
   ["CROP", "标签裁剪"],
   ["OCR", "OCR 识别"],
   ["EXTRACT", "字段抽取"],
-  ["PARSEQ", "批次重读"],
+  ["PARSEQ", "局部重读"],
   ["FIELD_VLM", "字段补读"],
   ["STK_CODES", "STK 读码"],
   ["PPR_CODES", "PPR 读码"],
@@ -115,7 +115,7 @@ function engineBadges(id) {
     return "";
   }
   if (id === "PARSEQ") {
-    if (stage?.reason === "PARSEQ_NOT_IN_ROUTE") return `<i class="eng idle">不适用</i>`;
+    if (stage?.reason === "NO_ELIGIBLE_LINES") return `<i class="eng idle">无需重读</i>`;
     if (stage?.status === "COMPLETED") return `<i class="eng ocr">重读</i>`;
     return "";
   }
@@ -453,8 +453,8 @@ const FIELD_REASON = {
 const DECISION_LABEL = { ACCEPTED: "采纳", REJECTED: "拒绝", CONFLICT: "冲突" };
 
 const ROUTE_TEXT = {
-  PARSEQ_NOT_IN_ROUTE: "不适用",
-  PARSEQ_DISABLED: "批次重读已关闭",
+  NO_ELIGIBLE_LINES: "无需局部重读",
+  PARSEQ_DISABLED: "局部重读已关闭",
   VLM_NOT_NEEDED: "无需补证",
   VLM_DISABLED: "字段补证开关未启用",
   VLM_TIMEOUT: "补证超时",
@@ -795,10 +795,16 @@ function layoutRows() {
     .join("");
   const parseqText = !parseq || parseq.status === "BLOCKED" || parseq.status === "READY"
     ? "无执行记录"
-    : parseq.reason === "PARSEQ_NOT_IN_ROUTE"
+    : parseq.reason === "NO_ELIGIBLE_LINES"
       ? "不适用"
       : `${reasonText(parseq.reason)} · 重读 ${(parseq.outputs?.reads || []).length} 条 · 调度 ${(parseq.dispatches || []).map((item) => item.state || item.reason || "—").join("、") || "无"}`;
-  return `<section class="sec"><h2>文字分流</h2>${body}<h2 class="sub">批次重读</h2><div class="note">${esc(parseqText)}</div></section>`;
+  const trace = labels.flatMap((item) => (item.route || {}).field_trace || []);
+  const traceHtml = trace.length
+    ? `<h2 class="sub">字段归因</h2><table class="tbl"><thead><tr><th>字段</th><th>层</th><th>原因</th></tr></thead><tbody>${trace
+        .map((row) => `<tr><td>${esc(FIELD_LABEL[row.key] || row.key)}</td><td>${esc(row.layer || "—")}</td><td>${esc(row.reason || "—")}</td></tr>`)
+        .join("")}</tbody></table>`
+    : "";
+  return `<section class="sec"><h2>文字分流</h2>${body}<h2 class="sub">局部重读</h2><div class="note">${esc(parseqText)}</div>${traceHtml}</section>`;
 }
 
 function renderSummary() {

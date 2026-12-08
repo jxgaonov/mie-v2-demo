@@ -98,6 +98,12 @@ def _judge_one(field: dict, spec: dict, key: str, width: float, height: float):
         return None, warning("VLM_QUOTE_MISMATCH", f"字段 {key} 的引文对不上字段值")
     support, located = _locate_value(spec.get("ocr_blocks") or [], quad, key, value, block_ids)
     if support == "invalid_ids":
+        if quad is not None:
+            return None, warning(
+                "VLM_UNVERIFIED_CLUE",
+                f"字段 {key} 的块编号无效，仅保留区域线索",
+                clue={"key": key, "value_raw": value, "evidence_quote": quote, "polygon_roi": quad, "role_basis": ""},
+            )
         return None, _role_note("VLM_BLOCK_ID_INVALID", key, value, quote, [], located or [], "给出的 OCR 块编号无效，或对不上完整值")
     if quad is not None:
         visible, position_code = _raw_position(quad, spec)
@@ -205,25 +211,18 @@ def _union_quad(blocks: list):
 
 
 def _locate_value(blocks: list, quad, key: str, value: str, block_ids: list[str]):
-    by_id = {block.get("block_id"): block for block in blocks if block.get("block_id")}
-    if block_ids:
-        missing = [item for item in block_ids if item not in by_id]
-        chosen = [by_id[item] for item in block_ids if item in by_id]
-        if missing or not chosen or not _contains_value(key, "".join(block.get("text") or "" for block in chosen), value):
-            return "invalid_ids", chosen
-        return "value", chosen
-    if quad is None:
-        return "absent", []
-    overlapping = [block for block in blocks if block.get("polygon_roi") and _boxes_overlap(quad, block.get("polygon_roi"))]
-    holders = [block for block in blocks if _contains_value(key, block.get("text") or "", value)]
-    overlapped_holders = [block for block in holders if block in overlapping]
-    if overlapped_holders:
-        return "value", overlapped_holders
-    if overlapping and _contains_value(key, "".join(block.get("text") or "" for block in overlapping), value):
-        return "value", overlapping
-    if holders:
-        return "elsewhere", holders
-    return "absent", []
+    from mie.recognition.field_binding import locate_field_value
+
+    support, located, _diag = locate_field_value(
+        blocks,
+        key,
+        value,
+        quad=quad,
+        block_ids=block_ids,
+        contains_value=_contains_value,
+        boxes_overlap=_boxes_overlap,
+    )
+    return support, located
 
 
 def _bind_role(spec: dict, key: str, value: str, value_blocks: list, layout: str | None):
@@ -304,7 +303,7 @@ def _contains_value(key: str, text: str, value: str) -> bool:
     return bool(_value_spans(key, fold_width(text), value))
 
 
-_WEIGHT_TOKEN = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*(?:千克|kg|克|g)(?![A-Za-z\d])", re.I)
+_WEIGHT_TOKEN = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*(?:千克|公斤|kg|克|g)(?![A-Za-z\d])", re.I)
 _DATE_TOKEN = re.compile(r"(?<!\d)(?:20\d{2}\s*[-/.年]\s*\d{1,2}\s*[-/.月]\s*\d{1,2}\s*日?|20\d{6})(?!\d)")
 
 
