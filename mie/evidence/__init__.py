@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from mie.recognition.cold_start import candidate_is_provisional
 
 ENGINE_FLOOR = {
     "PaddleOCR": 0.75,
@@ -44,10 +45,22 @@ _REASON_PRIORITY = (
 )
 
 
-def resolve_fields(candidates: list[dict], *, required_keys: list[str], occluded_polygons: list | None = None) -> list[dict]:
+def resolve_fields(
+    candidates: list[dict],
+    *,
+    required_keys: list[str],
+    occluded_polygons: list | None = None,
+    supplier_resolution: dict | None = None,
+    field_rules: dict | None = None,
+) -> list[dict]:
     """按标签字段隔离候选。同值合并，合格但不一致则 CONFLICT，订单期望值不能消解冲突。"""
+    pool = candidates
+    if supplier_resolution:
+        from mie.recognition.supplier_resolution import apply_supplier_resolution
+
+        pool = apply_supplier_resolution(candidates, supplier_resolution, rules=field_rules)
     grouped: dict[str, list[dict]] = {}
-    for cand in candidates:
+    for cand in pool:
         item = _classify(cand, occluded_polygons or [])
         grouped.setdefault(item["key"], []).append(item)
 
@@ -67,16 +80,21 @@ def resolve_fields(candidates: list[dict], *, required_keys: list[str], occluded
         if len(by_value) == 1:
             value = next(iter(by_value))
             group = by_value[value]
-            best = max(group, key=lambda item: float(item.get("engine_score") or 0))
+            verified = [item for item in group if not candidate_is_provisional(item)]
+            pool = verified if verified else group
+            best = max(pool, key=lambda item: float(item.get("engine_score") or 0))
+            provisional = not verified and all(candidate_is_provisional(item) for item in group)
+            status = "PROVISIONAL" if provisional else "RECOGNIZED"
             resolved.append({
                 "key": key,
-                "status": "RECOGNIZED",
+                "status": status,
                 "value_raw": best.get("value_raw"),
                 "value": value,
-                "confidence": min(float(item.get("engine_score") or 0) for item in group),
+                "confidence": min(float(item.get("engine_score") or 0) for item in pool),
                 "source": best.get("engine") or "",
                 "evidence_ids": _ids(group),
-                "reason": None,
+                "reason": "NEEDS_HUMAN_REVIEW" if provisional else None,
+                "requires_human_review": provisional,
                 "candidates": [_publish(item, "ACCEPTED") for item in group] + [_publish(item, "REJECTED") for item in rejected],
             })
             continue
@@ -143,6 +161,8 @@ def _publish(item: dict, acceptance: str) -> dict:
 
 
 def _passes_floor(item: dict) -> bool:
+    if candidate_is_provisional(item):
+        return bool(item.get("value"))
     engine = item.get("engine") or ""
     floor = ENGINE_FLOOR.get(engine, 0.75)
     if floor is None:

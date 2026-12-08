@@ -2,7 +2,25 @@
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from typing import Callable
+
+# 值区内印刷小标题（非具体品名），跨行拼接或同行 tail 时应剔除。
+_MATERIAL_NAME_CAPTION_HEADS = ("食品原料", "原料", "半成品", "成品", "食品添加剂")
+_MATERIAL_NAME_CAPTION_EN = re.compile(
+    r"^(?:food\s*material|raw\s*material|product\s*name)\b",
+    re.I,
+)
+
+# 仅允许验证过的表头断行成对拼接，避免宽表整行误并。
+SPLIT_HEADER_FRAGMENTS = (
+    ("保质期", "到期日"),
+    ("保质期和", "贮存条件"),
+    ("保质期及", "贮存条件"),
+    ("食品生产", "许可证号"),
+    ("产品执行", "标准号"),
+)
 
 
 def _poly_bounds(block: dict) -> tuple[float, float, float, float] | None:
@@ -137,6 +155,59 @@ class LabelSpatialLayout:
             return False
         return nxt_left <= right + width
 
+    def column_follows(self, anchor_row: list[dict], next_row: list[dict], label_right: float) -> bool:
+        """宽表：下一行仅在纵向紧邻且右列有内容时，视作锚词行的续行值区。"""
+        bottom = max(item["_y2"] for item in anchor_row)
+        top = min(item["_y1"] for item in next_row)
+        height = max(
+            max(item["_h"] for item in anchor_row),
+            max(item["_h"] for item in next_row),
+            self._median_h,
+            12.0,
+        )
+        gap = top - bottom
+        if gap > height * 2.5 or gap < -height * 1.5:
+            return False
+        _, right = split_row_columns(next_row, label_right, self._median_h)
+        return bool(right)
+
+    def value_cell_row_above_reason(
+        self,
+        upper_row: list[dict],
+        anchor_row: list[dict],
+        label_right: float,
+        value_blocks: list[dict],
+    ) -> str | None:
+        """None 表示可视为同值格上一行；否则为拒绝拼接的原因码。"""
+        if not upper_row or not anchor_row or not value_blocks:
+            return "REJECT_NO_ROW"
+        bottom = max(item["_y2"] for item in upper_row)
+        top = min(item["_y1"] for item in anchor_row)
+        gap = top - bottom
+        tight = max(self._median_h * 1.55, 12.0)
+        if gap > tight:
+            return "REJECT_GAP_TOO_LARGE"
+        if gap < -self._median_h * 0.5:
+            return "REJECT_ROW_OVERLAP"
+        value_left = min(item.get("_x1", 0.0) for item in value_blocks)
+        upper_picks = _value_column_row_blocks(upper_row, label_right, self._median_h, value_left)
+        if not upper_picks:
+            return "REJECT_NO_UPPER_VALUE"
+        overlap = _blocks_x_overlap_ratio(upper_picks, value_blocks)
+        if overlap < 0.22:
+            return "REJECT_X_MISALIGN"
+        return None
+
+    def same_value_cell_row_above(
+        self,
+        upper_row: list[dict],
+        anchor_row: list[dict],
+        label_right: float,
+        value_blocks: list[dict],
+    ) -> bool:
+        """同一右列值格内、上一印刷行（紧间距 + 值区横向对齐），不是「上一业务行随便拼」。"""
+        return self.value_cell_row_above_reason(upper_row, anchor_row, label_right, value_blocks) is None
+
     def can_stitch_header(self, upper: list[dict], lower: list[dict], *, has_anchor) -> bool:
         if not self.associated(upper, lower):
             return False
@@ -144,16 +215,16 @@ class LabelSpatialLayout:
         lower_ids = {block.get("block_id") for block in lower}
         if upper_ids & lower_ids:
             return False
-        upper_text = "".join(block.get("text") or "" for block in upper)
-        lower_text = "".join(block.get("text") or "" for block in lower)
-        if any(ch.isdigit() for ch in upper_text):
+        upper_text = _blocks_plain(upper)
+        lower_text = _blocks_plain(lower)
+        if any(ch.isdigit() for ch in upper_text + lower_text):
             return False
         if ":" in lower_text or "：" in lower_text:
             return False
-        if has_anchor(lower_text):
-            return True
-        compact = (upper_text + lower_text).strip()
-        return bool(compact) and not any(ch.isdigit() for ch in compact) and len(compact) <= 24
+        for left, right in SPLIT_HEADER_FRAGMENTS:
+            if left in upper_text and right in lower_text:
+                return True
+        return False
 
     def value_after_anchor_in_row(
         self,
@@ -162,6 +233,7 @@ class LabelSpatialLayout:
         join_line: Callable,
         value_after: Callable,
         find_anchors: Callable | None = None,
+        anchor_char_end: int | None = None,
     ) -> tuple[str, int, list[dict], list] | None:
         if not anchor_blocks:
             return None
@@ -176,14 +248,19 @@ class LabelSpatialLayout:
         tail.sort(key=lambda item: item["_x1"])
         text, char_map = join_line(tail)
         anchor_text, _ = join_line(anchor_blocks)
-        cursor = text.find(anchor_text)
-        if cursor < 0:
-            cursor = 0
-            for block in anchor_blocks:
-                part = block.get("text") or ""
-                idx = text.find(part, cursor)
-                if idx >= 0:
-                    cursor = idx + len(part)
+        if anchor_char_end is not None and 0 <= anchor_char_end <= len(text):
+            cursor = anchor_char_end
+        else:
+            cursor = text.find(anchor_text)
+            if cursor < 0:
+                cursor = 0
+                for block in anchor_blocks:
+                    part = block.get("text") or ""
+                    idx = text.find(part, cursor)
+                    if idx >= 0:
+                        cursor = idx + len(part)
+            else:
+                cursor += len(anchor_text)
         value_end = len(text)
         if find_anchors is not None:
             for hit in find_anchors(text):
@@ -193,6 +270,465 @@ class LabelSpatialLayout:
         if not raw:
             return None
         return raw, value_start, tail, char_map
+
+
+def _blocks_plain(blocks: list[dict]) -> str:
+    return "".join(block.get("text") or "" for block in blocks or [])
+
+
+def pairing_note(trace: list[dict] | None, code: str, *, detail: str = "", **extra) -> None:
+    if trace is None:
+        return
+    row = {"code": code, "detail": detail or code}
+    row.update({key: value for key, value in extra.items() if value is not None})
+    trace.append(row)
+
+
+def summarize_layout_pairing_reason(trace: list[dict] | None) -> str | None:
+    if not trace:
+        return None
+    for code in (
+        "VALUE_CELL_ABOVE",
+        "REFINE_STRIP_PREFIX",
+        "REFINE_DROP_BLOCKS",
+        "SAME_LAYOUT_ROW",
+        "ANCHOR_NEXT_LINE",
+        "NO_STITCH",
+    ):
+        if any(item.get("code") == code for item in trace):
+            return code
+    for item in reversed(trace):
+        code = item.get("code")
+        if code and not str(code).startswith("STITCH_"):
+            return str(code)
+    return str(trace[-1].get("code") or "UNKNOWN")
+
+
+def attach_layout_pairing(candidate: dict | None, trace: list[dict] | None) -> dict | None:
+    if not candidate or not trace:
+        return candidate
+    candidate["layout_pairing_trace"] = list(trace)
+    candidate["layout_pairing_reason"] = summarize_layout_pairing_reason(trace)
+    return candidate
+
+
+def _blocks_x_overlap_ratio(left: list[dict], right: list[dict]) -> float:
+    if not left or not right:
+        return 0.0
+    lx1 = min(item.get("_x1", 0.0) for item in left)
+    lx2 = max(item.get("_x2", 0.0) for item in left)
+    rx1 = min(item.get("_x1", 0.0) for item in right)
+    rx2 = max(item.get("_x2", 0.0) for item in right)
+    inter = max(0.0, min(lx2, rx2) - max(lx1, rx1))
+    span = max(1.0, min(lx2 - lx1, rx2 - rx1))
+    return inter / span
+
+
+def row_label_edge(blocks: list[dict], median_h: float) -> float:
+    """估计标签列右缘，用于宽表按列切分值区。"""
+    if not blocks:
+        return 0.0
+    prepared = sorted(blocks, key=lambda item: item.get("_x1", 0))
+    if len(prepared) == 1:
+        return prepared[0].get("_x2", 0.0)
+    positions = [item.get("_cx", (item.get("_x1", 0) + item.get("_x2", 0)) / 2) for item in prepared]
+    span = max(positions) - min(positions)
+    if span < max(median_h * 0.8, 10):
+        return max(item.get("_x2", 0.0) for item in prepared)
+    split = min(positions) + span * 0.42
+    left = [item for item in prepared if item.get("_cx", 0) <= split]
+    return max(item.get("_x2", 0.0) for item in left) if left else split
+
+
+def split_row_columns(row: list[dict], label_right: float, median_h: float) -> tuple[list[dict], list[dict]]:
+    margin = max(median_h * 0.35, 10.0)
+    cutoff = label_right + margin
+    left = [block for block in row if block.get("_x1", 0) < cutoff]
+    right = [block for block in row if block.get("_x1", 0) >= cutoff - margin * 0.65]
+    right.sort(key=lambda item: item.get("_x1", 0))
+    return left, right
+
+
+def _column_value_ok(key: str, text: str, *, norm_date, norm_batch, classify_weight, norm_name) -> bool:
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    if key in {"production_date", "expiry_date"}:
+        return norm_date(raw) is not None
+    if key == "batch_no":
+        return norm_batch(raw) is not None
+    if key == "net_weight":
+        return classify_weight(raw)[0] is not None
+    if key == "supplier":
+        return bool(norm_name(raw))
+    if key == "shelf_life":
+        from mie.recognition import parse_shelf_life
+
+        return parse_shelf_life(raw).get("status") == "ok"
+    if key == "material_name":
+        if any(ch in raw for ch in ":："):
+            return False
+        return len(raw) >= 1
+    return False
+
+
+def pick_column_value(
+    layout: LabelSpatialLayout,
+    key: str,
+    anchor_blocks: list[dict],
+    row_index: int,
+    *,
+    join_line: Callable,
+    norm_date,
+    norm_batch,
+    classify_weight,
+    norm_name,
+    find_anchors: Callable,
+    max_rows: int = 3,
+) -> tuple[str, list[dict]] | None:
+    """锚词行无同行值时，在右列及紧邻续行按字段语义拼接值。"""
+    if key not in {"production_date", "expiry_date", "batch_no", "net_weight", "supplier", "shelf_life"}:
+        return None
+    if row_index >= len(layout.rows):
+        return None
+    label_right = max(block.get("_x2", 0.0) for block in anchor_blocks)
+    seed_row = layout.rows[row_index]
+    merged_blocks: list[dict] = []
+    merged_text = ""
+    for offset in range(max_rows):
+        target_index = row_index + offset
+        if target_index >= len(layout.rows):
+            break
+        row = layout.rows[target_index]
+        linked = layout.associated(seed_row, row) if offset == 0 else layout.column_follows(seed_row, row, label_right)
+        if offset and not linked:
+            break
+        left, right = split_row_columns(row, label_right, layout._median_h)
+        if offset > 0 and left:
+            left_text = _blocks_plain(left)
+            stop = False
+            for hit in find_anchors(left_text) or []:
+                if hit.get("kind") in {"field", "exclude"} and hit.get("key") != key:
+                    stop = True
+                    break
+                if hit.get("key") in {"address", "phone", "ingredients", "license", "standard"}:
+                    stop = True
+                    break
+            if stop:
+                break
+        if not right:
+            continue
+        fragment = _blocks_plain(right).strip(" ：:;，,")
+        if not fragment:
+            continue
+        if find_anchors(fragment):
+            continue
+        if key in {"production_date", "expiry_date", "batch_no", "net_weight"}:
+            if _column_value_ok(
+                key,
+                fragment,
+                norm_date=norm_date,
+                norm_batch=norm_batch,
+                classify_weight=classify_weight,
+                norm_name=norm_name,
+            ):
+                return fragment, list(right)
+            continue
+        candidate = f"{merged_text} {fragment}".strip() if merged_text else fragment
+        if _column_value_ok(
+            key,
+            candidate,
+            norm_date=norm_date,
+            norm_batch=norm_batch,
+            classify_weight=classify_weight,
+            norm_name=norm_name,
+        ):
+            merged_text = candidate
+            for block in right:
+                if block not in merged_blocks:
+                    merged_blocks.append(block)
+        elif not merged_text and _column_value_ok(
+            key,
+            fragment,
+            norm_date=norm_date,
+            norm_batch=norm_batch,
+            classify_weight=classify_weight,
+            norm_name=norm_name,
+        ):
+            merged_text = fragment
+            merged_blocks = list(right)
+    if not merged_text:
+        return None
+    return merged_text, merged_blocks
+
+
+def _value_column_row_blocks(
+    row: list[dict],
+    label_right: float,
+    median_h: float,
+    value_left: float,
+) -> list[dict]:
+    tol = max(median_h * 1.1, 12.0)
+    picks = [
+        block
+        for block in row
+        if block.get("_x1", 0) >= max(label_right - median_h * 0.35, value_left - tol)
+    ]
+    if picks:
+        picks.sort(key=lambda item: item.get("_x1", 0))
+        return picks
+    _left, right = split_row_columns(row, label_right, median_h)
+    return list(right)
+
+
+def _nfkc(text: str) -> str:
+    return unicodedata.normalize("NFKC", text or "").strip()
+
+
+def material_name_value_caption(text: str, find_anchors: Callable) -> bool:
+    """值区内说明性小标题/重复字段名，不是品名本体。"""
+    folded = _nfkc(text)
+    if not folded:
+        return True
+    compact = re.sub(r"\s+", "", folded)
+    if any(compact.startswith(head) for head in _MATERIAL_NAME_CAPTION_HEADS):
+        return True
+    if _MATERIAL_NAME_CAPTION_EN.match(folded):
+        return True
+    for hit in find_anchors(folded) or []:
+        if hit.get("kind") == "field" and hit.get("key") == "material_name":
+            return True
+    if re.fullmatch(r"[（(][^）)]+[）)]\s*[:：]?", folded):
+        return True
+    return False
+
+
+def _strip_material_name_label_prefix(raw: str, find_anchors: Callable) -> str:
+    text = raw.strip()
+    for sep in ("：", ":"):
+        if sep not in text:
+            continue
+        index = text.rfind(sep)
+        head, tail = text[:index].strip(), text[index + 1 :].strip()
+        if not tail or material_name_value_caption(tail, find_anchors):
+            continue
+        if material_name_value_caption(head, find_anchors) or find_anchors(head):
+            return tail
+    return text
+
+
+def refine_material_name_value(
+    raw: str,
+    source_blocks: list[dict],
+    *,
+    join_line: Callable,
+    find_anchors: Callable,
+    pairing: list[dict] | None = None,
+) -> tuple[str, list[dict]] | None:
+    """去掉品名值里误并入的字段小标题块或冒号前缀。"""
+    if not raw:
+        return None
+    dropped = [
+        block.get("text") or ""
+        for block in source_blocks or []
+        if material_name_value_caption(block.get("text") or "", find_anchors)
+    ]
+    kept = [
+        block
+        for block in source_blocks or []
+        if not material_name_value_caption(block.get("text") or "", find_anchors)
+    ]
+    if kept and len(kept) != len(source_blocks or []):
+        joined, _char_map = join_line(kept)
+        cleaned = _strip_material_name_label_prefix(joined.strip() or raw, find_anchors)
+        if cleaned and cleaned != raw.strip():
+            pairing_note(pairing, "REFINE_DROP_BLOCKS", detail="剔除值区小标题块", removed=" ".join(dropped)[:120])
+            return cleaned, kept
+    cleaned = _strip_material_name_label_prefix(raw, find_anchors)
+    if cleaned != raw.strip():
+        pairing_note(pairing, "REFINE_STRIP_PREFIX", detail="去掉冒号前字段说明", before=raw[:120], after=cleaned[:120])
+        return cleaned, kept or list(source_blocks or [])
+    return None
+
+
+def _row_left_field_stop(left_blocks: list[dict], find_anchors: Callable, *, skip_key: str | None) -> bool:
+    if not left_blocks:
+        return False
+    for hit in find_anchors(_blocks_plain(left_blocks)) or []:
+        if hit.get("kind") not in {"field", "exclude", "boundary"}:
+            continue
+        if skip_key and hit.get("key") == skip_key:
+            continue
+        return True
+    return False
+
+
+def stitch_material_name_value_column(
+    layout: LabelSpatialLayout,
+    raw: str,
+    source_blocks: list[dict],
+    anchor_blocks: list[dict],
+    row_index: int,
+    *,
+    join_line: Callable,
+    find_anchors: Callable,
+    pairing: list[dict] | None = None,
+) -> tuple[str, list[dict]] | None:
+    """品名右列多行：仅向上拼接紧邻一行（上行左列无字段/边界锚词）。"""
+    if not raw or row_index < 0:
+        return None
+    pairing_note(pairing, "STITCH_ATTEMPT", anchor_row=row_index, value_preview=(raw or "")[:80])
+    label_right = max(block.get("_x2", 0.0) for block in anchor_blocks)
+    value_left = min((block.get("_x1", 0.0) for block in source_blocks), default=label_right + layout._median_h)
+    merged = raw.strip()
+    blocks = list(source_blocks)
+    prefix_parts: list[tuple[str, list[dict]]] = []
+
+    if row_index >= 1:
+        upper = layout.rows[row_index - 1]
+        lower = layout.rows[row_index]
+        reject = layout.value_cell_row_above_reason(upper, lower, label_right, source_blocks)
+        if reject:
+            pairing_note(pairing, reject, detail="上一行未通过同值格判定", upper_row=row_index - 1)
+        else:
+            left, _ = split_row_columns(upper, label_right, layout._median_h)
+            if _row_left_field_stop(left, find_anchors, skip_key="material_name"):
+                pairing_note(pairing, "REJECT_LEFT_ANCHOR", detail="上一行左列出现字段/边界锚词", upper_row=row_index - 1)
+            else:
+                picks = _value_column_row_blocks(upper, label_right, layout._median_h, value_left)
+                fragment = _blocks_plain(picks).strip(" ：:;，,")
+                if not fragment:
+                    pairing_note(pairing, "REJECT_NO_UPPER_VALUE", upper_row=row_index - 1)
+                elif find_anchors(fragment) or "配料" in fragment:
+                    pairing_note(pairing, "REJECT_FRAGMENT_ANCHOR", fragment=fragment[:80])
+                elif material_name_value_caption(fragment, find_anchors):
+                    pairing_note(pairing, "REJECT_CAPTION", fragment=fragment[:80])
+                else:
+                    prefix_parts.append((fragment, picks))
+
+    if prefix_parts:
+        merged = f"{prefix_parts[0][0]} {merged}".strip()
+        pairing_note(
+            pairing,
+            "VALUE_CELL_ABOVE",
+            detail="同值格上一行右列前置拼接",
+            upper_row=row_index - 1,
+            fragment=prefix_parts[0][0][:80],
+        )
+        for block in reversed(prefix_parts[0][1]):
+            if block not in blocks:
+                blocks.insert(0, block)
+
+    if merged == raw.strip() and len(blocks) <= len(source_blocks):
+        pairing_note(pairing, "NO_STITCH", detail="未发生纵向拼接")
+        return None
+    return merged, blocks
+
+
+def collect_value_column_continuation(
+    layout: LabelSpatialLayout,
+    key: str,
+    raw: str,
+    source_blocks: list[dict],
+    anchor_blocks: list[dict],
+    row_index: int,
+    *,
+    join_line: Callable,
+    norm_date,
+    norm_batch,
+    classify_weight,
+    norm_name,
+    find_anchors: Callable,
+    max_rows: int = 4,
+    pairing: list[dict] | None = None,
+) -> tuple[str, list[dict]] | None:
+    """右侧值格多行时续接片段；左列出现新字段锚词则停止。"""
+    if not raw or row_index + 1 >= len(layout.rows):
+        return None
+    if key not in {"material_name", "supplier", "batch_no", "production_date", "expiry_date", "net_weight", "shelf_life"}:
+        return None
+    if key == "material_name":
+        return stitch_material_name_value_column(
+            layout,
+            raw,
+            source_blocks,
+            anchor_blocks,
+            row_index,
+            join_line=join_line,
+            find_anchors=find_anchors,
+            pairing=pairing,
+        )
+    if key in {"production_date", "expiry_date"} and norm_date(raw):
+        if not raw.rstrip().endswith(("-", "/", ".", "年", "月")):
+            return None
+    label_right = max(block.get("_x2", 0.0) for block in anchor_blocks)
+    value_left = min(block.get("_x1", 0.0) for block in source_blocks) if source_blocks else label_right
+    merged = raw.strip()
+    blocks = list(source_blocks)
+    for offset in range(1, max_rows):
+        next_index = row_index + offset
+        if next_index >= len(layout.rows):
+            break
+        prev_row = layout.rows[next_index - 1]
+        row = layout.rows[next_index]
+        if not layout.associated(prev_row, row):
+            break
+        left, right = split_row_columns(row, label_right, layout._median_h)
+        if left:
+            stop = False
+            for hit in find_anchors(_blocks_plain(left)) or []:
+                if hit.get("kind") in {"field", "exclude", "boundary"}:
+                    stop = True
+                    break
+            if stop:
+                break
+        picked = [block for block in right if block.get("_x1", 0) >= value_left - layout._median_h * 0.75]
+        if not picked:
+            continue
+        fragment = _blocks_plain(picked).strip(" ：:;，,")
+        if not fragment or find_anchors(fragment):
+            continue
+        candidate = f"{merged} {fragment}".strip() if key in {"material_name", "supplier"} else f"{merged}{fragment}"
+        if not _column_value_ok(
+            key,
+            candidate,
+            norm_date=norm_date,
+            norm_batch=norm_batch,
+            classify_weight=classify_weight,
+            norm_name=norm_name,
+        ):
+            continue
+        merged = candidate
+        for block in picked:
+            if block not in blocks:
+                blocks.append(block)
+    if merged == raw.strip() and len(blocks) <= len(source_blocks):
+        return None
+    return merged, blocks
+
+
+def merge_split_header_row(
+    layout: LabelSpatialLayout,
+    line_blocks: list[dict],
+    next_blocks: list[dict],
+    *,
+    join_line: Callable,
+) -> tuple[str, list, list[dict], list[dict]] | None:
+    """仅合并左右分行的表头碎片，不吞掉右列值块。"""
+    label_edge = row_label_edge(line_blocks, layout._median_h)
+    upper_left, _ = split_row_columns(line_blocks, label_edge, layout._median_h)
+    lower_left, _ = split_row_columns(next_blocks, label_edge, layout._median_h)
+    if upper_left and lower_left and layout.can_stitch_header(
+        upper_left, lower_left, has_anchor=lambda _text: False
+    ):
+        line_blocks = upper_left
+        next_blocks = lower_left
+    elif not layout.can_stitch_header(line_blocks, next_blocks, has_anchor=lambda _text: False):
+        return None
+    upper_text, upper_map = join_line(line_blocks)
+    lower_text, lower_map = join_line(next_blocks)
+    text, char_map = merge_header_lines(upper_text, upper_map, lower_text, lower_map)
+    return text, char_map, list(line_blocks), list(next_blocks)
 
 
 def merge_header_lines(
@@ -211,6 +747,14 @@ def merge_header_lines(
 
 
 def value_needs_continuation(key: str, raw: str, *, norm_date) -> bool:
+    if key == "net_weight":
+        text = (raw or "").strip()
+        if not text:
+            return True
+        if any(ch.isdigit() for ch in text):
+            return True
+        lowered = text.casefold()
+        return any(token in lowered for token in ("kg", "g", "千克", "公斤", "克"))
     if key not in {"production_date", "expiry_date", "batch_no"}:
         return False
     text = (raw or "").strip()
@@ -249,6 +793,15 @@ def collect_value_continuation(
     fragment = next_text.strip(" ：:;，,")
     if not fragment:
         return None
+    if key == "net_weight":
+        merged = f"{raw.strip()} {fragment}".strip()
+        try:
+            from mie.recognition import _classify_weight
+        except ImportError:
+            return None
+        if not _classify_weight(merged)[0]:
+            return None
+        return merged, list(source_blocks) + list(next_row), next_map
     if key in {"production_date", "expiry_date"}:
         merged = f"{raw.strip()}{fragment}"
         if norm_date(merged) is None and norm_date(f"{raw.strip()}-{fragment}") is None:

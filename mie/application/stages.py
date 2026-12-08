@@ -38,6 +38,7 @@ from mie.imaging.labels import (
 )
 from mie.imaging.quality import inspect_image, tiered_eligibility, tiered_work_first
 from mie.adapters.uie import UieUnavailable
+from mie.verification import bind_packages, verify
 from mie.adapters.vlm_prompt import LEGACY_VERSION
 from mie.recognition import (
     _find_anchors,
@@ -56,6 +57,7 @@ from mie.recognition import (
     rules_scope,
     select_uie_prompts,
 )
+from mie.recognition.cold_start import route_is_cold_start, supplement_provisional_ocr
 
 def run_stage(stage_id: str, task: dict, repo, engines, settings, budget_ms: int) -> dict:
     started = time.perf_counter()
@@ -1152,8 +1154,10 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
                 merged,
                 required_keys=list(dict.fromkeys([*FIELD_KEYS, *required, *fallback])),
                 occluded_polygons=_region_outers(label.get("occluded_regions")),
+                supplier_resolution=task["profile_snapshot"]["business"].get("supplier_resolution"),
+                field_rules=verify_rules,
             )
-        plan = _vlm_plan(route, resolved, required, fallback, merged=merged)
+        plan = _vlm_plan(route, resolved, required, fallback, merged=merged, business=task["profile_snapshot"]["business"])
         if plan is None:
             observations.append({
                 "label_id": label["label_id"],
@@ -1241,8 +1245,10 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
                     obs["dispatch_state"] = "SKIPPED"
             continue
         call_box: dict[str, Any] = {}
+        route = (extracted.get(label["label_id"]) or {}).get("route") or {}
+        cold_start = route_is_cold_start(route)
 
-        def runner(label=label, missing=missing, internal=internal, call_box=call_box, vlm_cap_ms=vlm_cap_ms):
+        def runner(label=label, missing=missing, internal=internal, call_box=call_box, vlm_cap_ms=vlm_cap_ms, cold_start=cold_start):
             doc = documents_ocr.get(label["label_id"]) or {}
             encode_started = time.perf_counter()
             roi = load_bgr(repo.asset_path(label["roi_ref"], ".png")) if label.get("roi_ref") else None
@@ -1258,6 +1264,7 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
                 "sha256": label["sha256"],
                 "requested_fields": list(dict.fromkeys([*missing, *internal])),
                 "field_semantics": _task_rules(task),
+                "supplier_resolution": task["profile_snapshot"]["business"].get("supplier_resolution"),
                 "field_diagnostic": bool(task["config"].get("field_diagnostic")),
                 "label_id": label["label_id"],
                 "task_id": task["task_id"],
@@ -1284,6 +1291,7 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
                 ],
                 "prompt_version": prompt_version,
                 **({"acceptance": task["config"].get("vlm_acceptance")} if task["config"].get("vlm_acceptance") in {"legacy", "strict"} else {}),
+                "cold_start": cold_start,
                 "roi_to_raw": label.get("roi_to_raw"),
                 "visible_regions": label.get("visible_regions"),
                 "occluded_regions": label.get("occluded_regions"),
@@ -1314,6 +1322,7 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
         fields, notes = receipt.get("value") or ([], [])
         warnings.extend(notes or [])
         current = next(obs for obs in observations if obs["label_id"] == label["label_id"] and obs.get("selected"))
+        current["cold_start"] = cold_start
         current["prompt_version"] = prompt_version or LEGACY_VERSION
         current["queue_ms"] = receipt.get("queue_ms")
         current["inference_ms"] = receipt.get("inference_ms")
@@ -1431,6 +1440,8 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
                 "engine": "Qwen2.5-VL",
                 "engine_score": None,
                 "role_basis": field.get("role_basis") or "VLM",
+                "trust_tier": field.get("trust_tier"),
+                "requires_human_review": field.get("requires_human_review"),
                 "vlm_origin": True,
                 "polygon_raw": apply_polygon(label["roi_to_raw"], field["polygon_roi"]) if field.get("polygon_roi") else None,
                 "evidence_quote": field.get("evidence_quote"),
@@ -1524,15 +1535,32 @@ def build_finalize_payload(task: dict, repo) -> dict:
     ocr_fallback_on = ((task.get("profile_snapshot") or {}).get("server") or {}).get("ocr_strong_fallback") is True
     required = task["profile_snapshot"]["business"].get("required_supplier_fields") or ["material_name", "batch_no"]
     resolved_by_label = {}
+    label_trust: dict[str, str] = {}
     evidence = []
     verify_rules = _task_rules(task)
     for label in labels:
         if label.get("role") != "supplier":
             continue
+        route = (extracted.get(label["label_id"]) or {}).get("route") or {}
+        cold = route_is_cold_start(route)
+        if cold:
+            label_trust[label["label_id"]] = "cold_start"
         with rules_scope(verify_rules):
             candidates = list((extracted.get(label["label_id"]) or {}).get("candidates") or [])
             candidates.extend([item for item in parseq_reads if item.get("label_id") == label["label_id"]])
             candidates.extend([item for item in vlm_obs if item.get("label_id") == label["label_id"]])
+            if cold:
+                bounds = polygon_bounds(label["polygon_raw"]) if label.get("polygon_raw") else (0, 0, 1, 1)
+                supplement = supplement_provisional_ocr(
+                    candidates,
+                    (documents_ocr.get(label["label_id"]) or {}).get("blocks") or [],
+                    bounds,
+                    list(FIELD_KEYS),
+                )
+                for row in supplement:
+                    row["evidence_ids"] = [f"E-{repo.next_counter(task['task_id'], 'evidence'):04d}"]
+                    row["field_candidate_id"] = f"FC-{repo.next_counter(task['task_id'], 'field')}"
+                candidates.extend(supplement)
             if ocr_fallback_on:
                 candidates.extend(
                     _strong_ocr_fallback(
@@ -1549,6 +1577,8 @@ def build_finalize_payload(task: dict, repo) -> dict:
                 candidates,
                 required_keys=list(dict.fromkeys([*FIELD_KEYS, *required])),
                 occluded_polygons=_region_outers(label.get("occluded_regions")),
+                supplier_resolution=task["profile_snapshot"]["business"].get("supplier_resolution"),
+                field_rules=verify_rules,
             )
         for field in resolved:
             for cand in field.get("candidates") or []:
@@ -1575,7 +1605,22 @@ def build_finalize_payload(task: dict, repo) -> dict:
                 })
     for code in codes:
         code["evidence_id"] = code.get("evidence_id")
-    return {"resolved": resolved_by_label, "evidence": evidence, "codes": codes}
+    business = task["profile_snapshot"]["business"]
+    binding = bind_packages(labels, codes, business)
+    verification = verify(
+        task.get("order_snapshot"),
+        resolved_by_label,
+        binding,
+        business,
+        identification_only=bool(task.get("config", {}).get("qr_only")),
+    )
+    return {
+        "resolved": resolved_by_label,
+        "evidence": evidence,
+        "codes": codes,
+        "label_trust": label_trust,
+        "verification": verification,
+    }
 
 
 def stage_finalize(task, repo, engines, settings, budget_ms: int) -> dict:
@@ -1693,29 +1738,16 @@ def _layout_for_label(label, blocks, doc, repo, engines, layout_info, legacy, mo
     return result
 
 
-def _supplier_vlm_suppressed(resolved: list[dict], merged: list[dict] | None) -> bool:
-    """仅有生产商观测、没有待验供应商线索时，不再为供应商空值调 VLM。"""
-    by_key = {item["key"]: item for item in resolved}
-    supplier = by_key.get("supplier") or {}
-    if supplier.get("status") == "RECOGNIZED" or supplier.get("value"):
-        return False
-    if supplier.get("reason") not in {None, "NOT_FOUND", "FIELD_ROLE_UNCONFIRMED", "NO_VALUE"}:
-        return False
-    pool = merged or []
-    has_supplier_clue = any(
-        item.get("key") == "supplier"
-        and (item.get("value_raw") or item.get("value"))
-        and item.get("role_basis") not in {"FIELD_PREFIX_REJECTED", "DIAGNOSTIC_BACKGROUND"}
-        for item in pool
-    )
-    if has_supplier_clue:
-        return False
-    return any(
-        item.get("key") == "manufacturer"
-        and item.get("value")
-        and str(item.get("role_basis") or "").startswith("OBSERVATION")
-        for item in pool
-    )
+def _supplier_vlm_suppressed(
+    resolved: list[dict],
+    merged: list[dict] | None,
+    *,
+    business: dict | None = None,
+) -> bool:
+    from mie.recognition.supplier_resolution import supplier_resolution_of, supplier_vlm_suppressed
+
+    resolution = supplier_resolution_of(business or {})
+    return supplier_vlm_suppressed(resolved, merged, resolution=resolution)
 
 
 def vlm_targets(resolved: list[dict], *, required: list[str], fallback_fields: list[str]) -> list[str]:
@@ -1727,7 +1759,7 @@ def vlm_targets(resolved: list[dict], *, required: list[str], fallback_fields: l
     by_key = {item["key"]: item for item in resolved}
     wanted = []
     for key in order:
-        if (by_key.get(key) or {}).get("status") == "RECOGNIZED":
+        if (by_key.get(key) or {}).get("status") in {"RECOGNIZED", "PROVISIONAL"}:
             continue
         wanted.append(key)
     return wanted
@@ -2224,6 +2256,7 @@ def _vlm_plan(
     fallback: list[str],
     *,
     merged: list[dict] | None = None,
+    business: dict | None = None,
 ) -> dict | None:
     by_key = {item["key"]: item for item in resolved}
     if merged is not None:
@@ -2241,7 +2274,7 @@ def _vlm_plan(
             if legacy:
                 fields = [key for key in legacy if (by_key.get(key) or {}).get("status") != "RECOGNIZED"]
     fields = [key for key in fields if (by_key.get(key) or {}).get("status") not in {"RECOGNIZED"}]
-    if _supplier_vlm_suppressed(resolved, merged):
+    if _supplier_vlm_suppressed(resolved, merged, business=business):
         fields = [key for key in fields if key != "supplier"]
     if not fields:
         return None
@@ -2345,7 +2378,13 @@ def _revision(repo, task_id: str, stage_id: str) -> int:
 def _evidence_from_candidate(task_id: str, label: dict, cand: dict, status: str) -> dict:
     acceptance = cand.get("acceptance")
     if acceptance not in {"ACCEPTED", "REJECTED", "CONFLICT"}:
-        acceptance = "ACCEPTED" if status == "RECOGNIZED" else "CONFLICT" if status == "CONFLICT" else "REJECTED"
+        acceptance = (
+            "ACCEPTED"
+            if status in {"RECOGNIZED", "PROVISIONAL"}
+            else "CONFLICT"
+            if status == "CONFLICT"
+            else "REJECTED"
+        )
     reason = None if acceptance == "ACCEPTED" else cand.get("reason") or cand.get("role_basis")
     item = {
         "evidence_id": (cand.get("evidence_ids") or [None])[0],

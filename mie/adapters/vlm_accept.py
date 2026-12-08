@@ -8,7 +8,16 @@ import re
 from mie.adapters.vlm_prompt import acceptance_of
 from mie.domain.common import warning
 from mie.imaging.geometry import apply_polygon, point_in_polygon, polygon_area, polygon_bounds, self_intersects
-from mie.recognition import fold_width, norm_batch, norm_date, norm_name, norm_weight, phrase_rows, rules_scope
+from mie.recognition import (
+    PREFIX_BOUNDARY_BEFORE,
+    fold_width,
+    norm_batch,
+    norm_date,
+    norm_name,
+    norm_weight,
+    phrase_rows,
+    rules_scope,
+)
 
 _TOKEN_CHAR = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/-")
 
@@ -23,7 +32,10 @@ def _anchors():
 
 def accept_vlm_fields(fields: list, spec: dict) -> tuple[list[dict], list[dict]]:
     with rules_scope((spec or {}).get("field_semantics")):
-        if acceptance_of(spec) == "strict":
+        mode = acceptance_of(spec)
+        if mode == "cold_start":
+            return _accept_cold_start(fields, spec)
+        if mode == "strict":
             return _accept_strict(fields, spec)
         return _accept_legacy(fields, spec)
 
@@ -504,7 +516,7 @@ def _boundary_before(text: str, index: int) -> bool:
     if index <= 0:
         return True
     prev = text[index - 1]
-    return prev in " \t\r\n;；,，:：\u3000"
+    return prev in PREFIX_BOUNDARY_BEFORE
 
 
 def _block_top(block: dict) -> float:
@@ -528,6 +540,75 @@ def _boxes_overlap(left, right) -> bool:
     except (TypeError, ValueError, IndexError):
         return False
     return ax1 < bx2 and bx1 < ax2 and ay1 < by2 and by1 < ay2
+
+
+def _accept_cold_start(fields: list, spec: dict) -> tuple[list[dict], list[dict]]:
+    """冷启动宽进：值须格式合法且在 OCR 全文或引文中可核对；采纳为暂认定，须人工复核。"""
+    from mie.recognition.cold_start import PROVISIONAL_ROLE, TRUST_PROVISIONAL
+
+    allowed = set(spec.get("requested_fields") or [])
+    blocks = spec.get("ocr_blocks") or []
+    folded_corpus = fold_width("\n".join(block.get("text") or "" for block in blocks))
+    width = float(spec.get("image_width") or 0)
+    height = float(spec.get("image_height") or 0)
+    accepted = []
+    notes = []
+    seen: set[str] = set()
+    for field in fields:
+        if not isinstance(field, dict):
+            notes.append(warning("VLM_FIELD_REJECTED", "字段补读条目不是对象"))
+            continue
+        key = field.get("key")
+        if not isinstance(key, str) or key not in allowed or key in seen:
+            notes.append(warning("VLM_FIELD_REJECTED", f"字段 {key} 不在本次请求或重复"))
+            continue
+        value = str(field.get("value_raw") or "").strip()
+        quote = (field.get("evidence_quote") or "").strip()
+        if not value:
+            notes.append(warning("VLM_FIELD_REJECTED", f"字段 {key} 没有值"))
+            continue
+        if not _format_ok(key, value):
+            notes.append(warning("VLM_FIELD_REJECTED", f"字段 {key} 的值不符合字段格式"))
+            continue
+        in_corpus = fold_width(value) in folded_corpus or _contains_value(key, folded_corpus, value)
+        quote_ok = bool(quote) and _contains_value(key, quote, value)
+        if not in_corpus and not quote_ok:
+            notes.append(
+                warning(
+                    "VLM_FIELD_REJECTED",
+                    f"字段 {key} 的值无法在 OCR 全文中核对",
+                )
+            )
+            continue
+        if quote and not quote_ok:
+            notes.append(warning("VLM_QUOTE_MISMATCH", f"字段 {key} 的引文对不上字段值"))
+            continue
+        quad = _valid_quad(field.get("polygon_roi"), width, height)
+        if quad is not None and not _polygon_inside(quad, width, height):
+            notes.append(warning("VLM_FIELD_REJECTED", f"字段 {key} 的位置超出安全区域"))
+            continue
+        support, located, _diag = _locate_value(blocks, quad, key, value, field.get("block_ids") or [])
+        polygon = quad or _union_quad(located) if located else quad
+        seen.add(key)
+        accepted.append({
+            "key": key,
+            "value_raw": value,
+            "evidence_quote": quote or value,
+            "polygon_roi": polygon,
+            "role_basis": PROVISIONAL_ROLE,
+            "trust_tier": TRUST_PROVISIONAL,
+            "requires_human_review": True,
+            "block_ids": [block.get("block_id") for block in located if block.get("block_id")] if located else [],
+            "provisional_reason": "VLM_COLD_START",
+        })
+        notes.append(
+            warning(
+                "VLM_PROVISIONAL",
+                f"字段 {key} 已暂采纳，须人工复核",
+                detail={"key": key, "code": "NEEDS_HUMAN_REVIEW", "enter_verify": False},
+            )
+        )
+    return accepted, notes
 
 
 def _accept_legacy(fields: list, spec: dict) -> tuple[list[dict], list[dict]]:

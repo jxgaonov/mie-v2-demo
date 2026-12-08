@@ -85,6 +85,7 @@ def validate(data: dict) -> dict:
     if not isinstance(version, str) or not version.strip():
         raise SemanticsError("缺少 rules_version")
     roles = _roles(data.get("roles"))
+    role_owners = _alias_owners(roles)
     body = {
         "schema_version": SCHEMA_VERSION,
         "rules_version": version.strip(),
@@ -94,9 +95,125 @@ def validate(data: dict) -> dict:
         "organization_hints": _strings(data.get("organization_hints") or [], "organization_hints"),
         "name_rejects": _strings(data.get("name_rejects") or [], "name_rejects"),
         "title_context": _strings(data.get("title_context") or [], "title_context"),
+        "printed_roles": _printed_roles(data.get("printed_roles"), role_owners),
+        "header_composition": _header_composition(data.get("header_composition")),
+        "value_decomposition": _value_decomposition(data.get("value_decomposition")),
+        "organization_label_prefixes": _regex_strings(data.get("organization_label_prefixes") or [], "organization_label_prefixes"),
     }
     body["digest"] = digest_of(body)
     return body
+
+
+def _alias_owners(roles: list[dict]) -> dict[str, str]:
+    owners: dict[str, str] = {}
+    for role in roles:
+        for text in role.get("aliases") or []:
+            owners.setdefault(str(text).casefold(), role["key"])
+        for item in role.get("ambiguous_aliases") or []:
+            owners.setdefault(str(item.get("text") or "").casefold(), role["key"])
+    return owners
+
+
+def _printed_roles(raw, role_owners: dict[str, str]) -> list[dict]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise SemanticsError("printed_roles 必须是数组")
+    cleaned = []
+    seen_keys: list[str] = []
+    for role in raw:
+        if not isinstance(role, dict):
+            raise SemanticsError("printed_roles 项必须是对象")
+        key = role.get("key")
+        kind = role.get("kind") or "observation"
+        if not isinstance(key, str) or not key.strip():
+            raise SemanticsError("printed_roles 缺少 key")
+        if kind not in _KINDS:
+            raise SemanticsError(f"printed_roles.{key} 的 kind 无效")
+        if key in seen_keys:
+            raise SemanticsError(f"printed_roles 重复 {key}")
+        seen_keys.append(key)
+        aliases = role.get("aliases")
+        if not isinstance(aliases, list) or not all(isinstance(item, str) and item.strip() for item in aliases):
+            raise SemanticsError(f"printed_roles.{key} 缺少别名")
+        names = [item.strip() for item in aliases]
+        for text in names:
+            folded = text.casefold()
+            owner = role_owners.get(folded)
+            if owner:
+                continue
+        cleaned.append({"key": key.strip(), "kind": kind, "aliases": names})
+    return cleaned
+
+
+def _header_composition(raw) -> list[dict]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise SemanticsError("header_composition 必须是数组")
+    cleaned = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise SemanticsError("header_composition 项必须是对象")
+        primary = item.get("primary_key")
+        if not isinstance(primary, str) or not primary.strip():
+            raise SemanticsError("header_composition 缺少 primary_key")
+        connectors = item.get("connectors")
+        hints = item.get("secondary_hints")
+        if not isinstance(connectors, list) or not connectors:
+            raise SemanticsError(f"header_composition.{primary} 缺少 connectors")
+        if not isinstance(hints, list) or not hints:
+            raise SemanticsError(f"header_composition.{primary} 缺少 secondary_hints")
+        cleaned.append({
+            "primary_key": primary.strip(),
+            "connectors": [str(token).strip() for token in connectors if str(token).strip()],
+            "secondary_hints": [str(token).strip() for token in hints if str(token).strip()],
+        })
+    return cleaned
+
+
+def _value_decomposition(raw) -> dict:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise SemanticsError("value_decomposition 必须是对象")
+    duration = raw.get("duration")
+    if duration is None:
+        return {}
+    if not isinstance(duration, dict):
+        raise SemanticsError("value_decomposition.duration 无效")
+    patterns = duration.get("storage_patterns")
+    if patterns is not None and (
+        not isinstance(patterns, list) or not all(isinstance(item, str) and item.strip() for item in patterns)
+    ):
+        raise SemanticsError("storage_patterns 无效")
+    key = duration.get("tail_observation_key")
+    if key is not None and not isinstance(key, str):
+        raise SemanticsError("tail_observation_key 无效")
+    return {
+        "duration": {
+            "tail_observation_key": (key or "storage_condition").strip() if isinstance(key, str) else "storage_condition",
+            "storage_patterns": [item.strip() for item in (patterns or [])],
+        }
+    }
+
+
+def _regex_strings(raw, label: str) -> list[str]:
+    if not raw:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(item, str) and item.strip() for item in raw):
+        raise SemanticsError(f"{label} 无效")
+    import re
+
+    out = []
+    for item in raw:
+        text = item.strip()
+        try:
+            re.compile(text)
+        except re.error as exc:
+            raise SemanticsError(f"{label} 正则无效: {exc}") from exc
+        out.append(text)
+    return out
 
 
 def _roles(raw) -> list[dict]:

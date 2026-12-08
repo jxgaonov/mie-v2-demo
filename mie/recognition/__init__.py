@@ -48,6 +48,8 @@ _MASS = re.compile(r"(\d+(?:\.\d+)?)\s*(?:千克|公斤|kg|克|g)", re.I)
 _VOLUME = re.compile(r"(\d+(?:\.\d+)?)\s*(?:毫升|ml|升|(?<![A-Za-z])L(?![A-Za-z]))", re.I)
 _COUNT = re.compile(r"(\d+(?:\.\d+)?)\s*(?:袋|包|瓶|盒|支|片|个|听|罐)")
 AMBIGUOUS_CHARS = set("0O1Il8B")
+# 字段锚词左侧合法分隔：空格、标点、冒号，以及清单式标签的方头括号。
+PREFIX_BOUNDARY_BEFORE = " \t\r\n;；,，:：\u3000【」】〔〕"
 _BATCH_ANCHOR = re.compile(r"(?:生产批次号|生产批号|批次号|批号|LOT|Batch)", re.I)
 _FIELD_SCORE = {"ANCHOR_SAME_LINE": 0.86, "ANCHOR_NEXT_LINE": 0.78}
 _NON_NAME_LABELS = ("原产地", "产地", "地址", "规格")
@@ -134,6 +136,10 @@ def normalize_value(key: str, raw: str) -> str | None:
     if key == "net_weight":
         return norm_weight(raw)
     if key in {"material_name", "supplier"}:
+        if key == "supplier":
+            from mie.recognition.supplier_resolution import strip_organization_value
+
+            raw = strip_organization_value(raw)
         value = norm_name(raw)
         return value or None
     return fold_width(raw) or None
@@ -434,8 +440,17 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
     """按最长锚词和几何同行取字段。订单号、毛重只排除对应片段，不丢同块其他字段。"""
     from mie.recognition.spatial import (
         LabelSpatialLayout,
+        collect_value_column_continuation,
         collect_value_continuation,
         merge_header_lines,
+        merge_split_header_row,
+        pick_column_value,
+        attach_layout_pairing,
+        refine_material_name_value,
+        row_label_edge,
+        split_row_columns,
+        stitch_material_name_value_column,
+        pairing_note,
     )
 
     layout = LabelSpatialLayout.from_blocks(blocks, label_bounds=label_bounds)
@@ -452,21 +467,41 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
         header_blocks = list(line["blocks"])
         if index + 1 < len(lines) and index + 1 not in consumed_lines:
             lower = lines[index + 1]["blocks"]
-            if layout.can_stitch_header(line["blocks"], lower, has_anchor=lambda body: bool(_find_anchors(body))):
-                lower_text, lower_map = _join_line(lower)
-                text, char_map = merge_header_lines(text, char_map, lower_text, lower_map)
+            stitched = merge_split_header_row(
+                layout,
+                line["blocks"],
+                lower,
+                join_line=_join_line,
+            )
+            if stitched:
+                header_prefix, header_map, _h1, _h2 = stitched
+                label_edge = row_label_edge(line["blocks"], layout._median_h)
+                _, upper_right = split_row_columns(line["blocks"], label_edge, layout._median_h)
+                _, lower_right = split_row_columns(lower, label_edge, layout._median_h)
+                tail_blocks = sorted(list(upper_right) + list(lower_right), key=lambda item: item["_x1"])
+                if tail_blocks:
+                    tail_text, tail_map = _join_line(tail_blocks)
+                    text = f"{header_prefix} {tail_text}".strip() if tail_text else header_prefix
+                    char_map = list(header_map)
+                    if tail_text and header_prefix:
+                        char_map.append(None)
+                    char_map.extend(tail_map)
+                else:
+                    text, char_map = header_prefix, list(header_map)
                 line_prepared = prepare_match_text(text)
-                header_blocks = header_blocks + list(lower)
+                header_blocks = list(line["blocks"]) + list(lower)
                 consumed_lines.add(index + 1)
         hits = _find_anchors(text, prepared=line_prepared)
         for hit_index, hit in enumerate(hits):
+            anchor_end = _compound_header_end(text, hit)
             value_end = hits[hit_index + 1]["start"] if hit_index + 1 < len(hits) else len(text)
-            raw, value_start = _value_after(text, hit["end"], value_end)
+            raw, value_start = _value_after(text, anchor_end, value_end)
             header_line = text[hit["start"]:]
             basis = "ANCHOR_SAME_LINE"
             source_blocks = header_blocks
             source_map = char_map
             anchor_blocks = _blocks_for_span(header_blocks, char_map, hit["start"], hit["end"])
+            layout_pairing: list[dict] | None = [] if hit["key"] == "material_name" else None
             if hit["kind"] == "boundary":
                 candidates.append(_candidate("background", text.strip(), None, engine, line["blocks"], "DIAGNOSTIC_BACKGROUND", 0, len(text), line["blocks"], char_map))
                 continue
@@ -482,10 +517,32 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
                     join_line=_join_line,
                     value_after=_value_after,
                     find_anchors=_find_anchors,
+                    anchor_char_end=anchor_end,
                 )
                 if row_pick:
                     raw, value_start, source_blocks, source_map = row_pick
                     basis = "ANCHOR_SAME_LINE"
+            if not raw:
+                column_pick = pick_column_value(
+                    layout,
+                    hit["key"],
+                    anchor_blocks,
+                    layout.row_index(anchor_blocks[0].get("block_id") or "") or index,
+                    join_line=_join_line,
+                    norm_date=norm_date,
+                    norm_batch=norm_batch,
+                    classify_weight=_classify_weight,
+                    norm_name=norm_name,
+                    find_anchors=_find_anchors,
+                )
+                if column_pick:
+                    raw, source_blocks = column_pick
+                    _, source_map = _join_line(source_blocks)
+                    joined_text, _ = _join_line(source_blocks)
+                    value_start = joined_text.find(raw)
+                    if value_start < 0:
+                        value_start = 0
+                    basis = "ANCHOR_NEXT_LINE"
             if not raw and index + 1 < len(lines) and index + 1 not in consumed_lines:
                 next_text, next_map = _join_line(lines[index + 1]["blocks"])
                 if layout.associated(line["blocks"], lines[index + 1]["blocks"]) and _can_continue(next_text):
@@ -498,6 +555,15 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
                         source_blocks = lines[index + 1]["blocks"]
                         source_map = next_map
             if raw:
+                if hit["key"] == "material_name" and layout_pairing is not None:
+                    first_code = "ANCHOR_NEXT_LINE" if basis == "ANCHOR_NEXT_LINE" else "SAME_LAYOUT_ROW"
+                    pairing_note(
+                        layout_pairing,
+                        first_code,
+                        detail="锚点命中后首段取值（几何行内）",
+                        basis=basis,
+                        preview=(raw or "")[:80],
+                    )
                 continued = collect_value_continuation(
                     layout,
                     hit["key"],
@@ -519,12 +585,72 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
                         value_start = joined_text.replace(" ", "").find(compact)
                         if value_start < 0:
                             value_start = 0
+                column_more = collect_value_column_continuation(
+                    layout,
+                    hit["key"],
+                    raw,
+                    source_blocks,
+                    anchor_blocks,
+                    layout.row_index((source_blocks[0].get("block_id") or "")) if source_blocks else index,
+                    join_line=_join_line,
+                    norm_date=norm_date,
+                    norm_batch=norm_batch,
+                    classify_weight=_classify_weight,
+                    norm_name=norm_name,
+                    find_anchors=_find_anchors,
+                    pairing=layout_pairing,
+                )
+                if column_more:
+                    raw, source_blocks = column_more
+                    _, source_map = _join_line(source_blocks)
+                    joined_text, _ = _join_line(source_blocks)
+                    value_start = joined_text.find(raw)
+                    if value_start < 0:
+                        compact = raw.replace(" ", "")
+                        value_start = joined_text.replace(" ", "").find(compact)
+                        if value_start < 0:
+                            value_start = 0
             if not raw:
                 candidates.append(_candidate(hit["key"], "", None, engine, anchor_blocks, "VALUE_MISSING", hit["start"], hit["end"], anchor_blocks, char_map))
                 continue
+            if hit["key"] == "material_name":
+                refined = refine_material_name_value(
+                    raw,
+                    source_blocks,
+                    join_line=_join_line,
+                    find_anchors=_find_anchors,
+                    pairing=layout_pairing,
+                )
+                if refined:
+                    raw, source_blocks = refined
+                    _, source_map = _join_line(source_blocks)
+                    joined_text, _ = _join_line(source_blocks)
+                    value_start = joined_text.find(raw.split()[0]) if raw else 0
+                    if value_start < 0:
+                        value_start = 0
             item = _emit(hit, raw, engine, basis, source_blocks, source_map, value_start, anchor_blocks, header_line)
             if item:
+                attach_layout_pairing(item, layout_pairing)
                 candidates.append(item)
+                if hit["key"] == "shelf_life":
+                    parsed = parse_shelf_life(item.get("value_raw") or "")
+                    tail = parsed.get("storage_tail")
+                    if tail:
+                        storage_key = parsed.get("storage_key") or "storage_condition"
+                        tail_obs = _candidate(
+                            storage_key,
+                            item.get("value_raw") or "",
+                            tail,
+                            engine,
+                            source_blocks,
+                            f"OBSERVATION_{storage_key.upper()}",
+                            value_start,
+                            value_start + len(item.get("value_raw") or ""),
+                            source_blocks,
+                            source_map,
+                        )
+                        if tail_obs:
+                            candidates.append(tail_obs)
         if hits:
             continue
         joined = text.strip()
@@ -537,7 +663,32 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
             candidates.append(_candidate("material_name", joined, normalize_value("material_name", joined), engine, line["blocks"], "TITLE_CLUE", start, end, line["blocks"], char_map))
         elif _isolated_word(joined):
             candidates.append(_candidate("material_name", joined, normalize_value("material_name", joined), engine, line["blocks"], "FIELD_ROLE_UNCONFIRMED", start, end, line["blocks"], char_map))
-    return [item for item in candidates if item]
+    return _drop_redundant_title_clues([item for item in candidates if item])
+
+
+def _drop_redundant_title_clues(candidates: list[dict]) -> list[dict]:
+    anchored = [
+        item
+        for item in candidates
+        if item.get("key") == "material_name"
+        and item.get("value")
+        and item.get("role_basis") in _INPUT_BASIS
+    ]
+    if not anchored:
+        return candidates
+    used_ids = {block_id for item in anchored for block_id in (item.get("block_ids") or [])}
+    used_raw = {fold_width(item.get("value_raw") or "") for item in anchored}
+    out = []
+    for item in candidates:
+        if item.get("key") != "material_name" or item.get("role_basis") != "TITLE_CLUE":
+            out.append(item)
+            continue
+        if set(item.get("block_ids") or []) & used_ids:
+            continue
+        if fold_width(item.get("value_raw") or "") in used_raw:
+            continue
+        out.append(item)
+    return out
 
 
 def _group_lines(blocks: list[dict]) -> list[dict]:
@@ -732,7 +883,7 @@ def _boundary_before(text: str, index: int) -> bool:
     if index <= 0:
         return True
     prev = unicodedata.normalize("NFKC", text[index - 1])
-    return prev in " \t\r\n;；,，"
+    return prev in PREFIX_BOUNDARY_BEFORE
 
 
 def _value_after(text: str, start: int, end: int) -> tuple[str, int]:
@@ -1153,6 +1304,7 @@ _INPUT_BASIS = {
     "PARSEQ_REREAD",
     "OCR_REGION_REREAD",
     "LAYOUT_CONTEXT",
+    "PRINTED_ROLE_SUPPLIER",
 }
 
 
@@ -1167,12 +1319,24 @@ def _role_names(role: dict) -> list[str]:
 
 def _compile_phrases(rules: dict) -> list[tuple]:
     rows = []
+    field_phrases: set[str] = set()
+    for role in rules.get("roles") or []:
+        if role.get("kind") != "field":
+            continue
+        for phrase in _role_names(role):
+            field_phrases.add(phrase)
     for role in rules.get("roles") or []:
         for phrase in _role_names(role):
             rows.append((phrase, role["key"], role["kind"]))
     for key, kind, phrases in _SEGMENT_ANCHORS:
         for phrase in phrases:
-            if phrase:
+            if phrase and phrase not in field_phrases:
+                rows.append((phrase, key, kind))
+    for role in rules.get("printed_roles") or []:
+        key = role.get("key")
+        kind = role.get("kind") or "observation"
+        for phrase in role.get("aliases") or []:
+            if phrase and phrase not in field_phrases:
                 rows.append((phrase, key, kind))
     rows.sort(key=lambda item: len(item[0]), reverse=True)
     return rows
@@ -1288,8 +1452,65 @@ def _duration_token(raw: str) -> bool:
     return _duration_match(compact, _policy()) is not None
 
 
+def _storage_tail_matches(leftover: str, rules: dict | None = None) -> bool:
+    if not leftover:
+        return True
+    rules = rules or active_rules()
+    patterns = ((rules.get("value_decomposition") or {}).get("duration") or {}).get("storage_patterns") or []
+    if not patterns:
+        return False
+    folded = fold_width(leftover)
+    compact = re.sub(r"\s+", "", folded)
+    if _duration_match(compact, _policy(rules)):
+        return False
+    for pattern in patterns:
+        try:
+            if re.search(pattern, folded, re.I) or re.search(pattern, compact, re.I):
+                return True
+        except re.error:
+            continue
+    return False
+
+
+def _compound_header_end(text: str, hit: dict, rules: dict | None = None) -> int:
+    """复合表头（如保质期和贮存条件）时，把锚点边界延伸到整段表头之后。"""
+    rules = rules or active_rules()
+    end = hit["end"]
+    for item in rules.get("header_composition") or []:
+        if item.get("primary_key") != hit["key"]:
+            continue
+        tail = text[end : min(len(text), end + 96)]
+        connectors = item.get("connectors") or []
+        hints = item.get("secondary_hints") or []
+        best = 0
+        for conn in connectors:
+            idx = tail.find(conn)
+            if idx < 0:
+                continue
+            after = tail[idx + len(conn) :]
+            for hint in sorted(hints, key=len, reverse=True):
+                hidx = after.find(hint)
+                if hidx < 0 and hint.isascii():
+                    hidx = after.lower().find(hint.lower())
+                if hidx < 0:
+                    continue
+                local = idx + len(conn) + hidx + len(hint)
+                while local < len(tail) and tail[local] not in ":：":
+                    ch = tail[local]
+                    if ch in " \t":
+                        local += 1
+                        continue
+                    if ch.isdigit():
+                        break
+                    local += 1
+                best = max(best, local)
+        if best > 0:
+            end = hit["start"] + best
+    return end
+
+
 def parse_shelf_life(raw: str, rules: dict | None = None) -> dict:
-    """把保质期原文收成整数天、月或年。模糊词、区间和其他起算点不换算。"""
+    """把保质期原文收成整数天、月或年。时长与贮存条件连体时抽时长，残余作贮存线索。"""
     rules = rules or active_rules()
     policy = _policy(rules)
     text = fold_width(raw)
@@ -1314,9 +1535,14 @@ def parse_shelf_life(raw: str, rules: dict | None = None) -> dict:
         return {"status": "rejected", "reason": "AMBIGUOUS_DURATION", "raw": text}
     count, unit, token = found
     leftover = re.sub(r"[：:，,。；;（）()]", "", compact.replace(token, "", 1))
-    if leftover:
+    if leftover and not _storage_tail_matches(leftover, rules):
         return {"status": "rejected", "reason": "AMBIGUOUS_DURATION", "raw": text}
-    return {"status": "ok", "count": count, "unit": unit, "raw": text}
+    result = {"status": "ok", "count": count, "unit": unit, "raw": text, "duration_raw": token}
+    if leftover:
+        tail_key = ((rules.get("value_decomposition") or {}).get("duration") or {}).get("tail_observation_key") or "storage_condition"
+        result["storage_tail"] = leftover
+        result["storage_key"] = tail_key
+    return result
 
 
 def _shift_months(year: int, month: int, day: int, months: int) -> date:
@@ -1686,6 +1912,47 @@ def _append_projection(kept, added, status, sources, scores, gaps):
     return gaps
 
 
+def _enrich_uie_with_layout_stitch(uie_candidates: list[dict], rule_found: list[dict]) -> list[dict]:
+    """UIE 单块跨度不足以覆盖续行时，用规则几何拼接扩展 value_raw 与块证据。"""
+    best: dict[str, dict] = {}
+    for item in rule_found or []:
+        key = item.get("key")
+        if key not in FIELD_KEYS or not item.get("value"):
+            continue
+        if item.get("role_basis") not in _INPUT_BASIS:
+            continue
+        prev = best.get(key)
+        if not prev or len(str(item.get("value_raw") or "")) > len(str(prev.get("value_raw") or "")):
+            best[key] = item
+    enriched = []
+    for cand in uie_candidates or []:
+        row = dict(cand)
+        rule = best.get(row.get("key"))
+        if rule and row.get("role_basis") == "UIE_ROLE_CONFIRMED":
+            uie_raw = str(row.get("value_raw") or "")
+            rule_raw = str(rule.get("value_raw") or "")
+            compact_rule = rule_raw.replace(" ", "")
+            compact_uie = uie_raw.replace(" ", "")
+            rule_ids = {bid for bid in (rule.get("block_ids") or []) if isinstance(bid, str)}
+            uie_ids = {bid for bid in (row.get("block_ids") or []) if isinstance(bid, str)}
+            stitch = (
+                rule_raw
+                and compact_uie
+                and compact_uie in compact_rule
+                and len(rule_raw) > len(uie_raw)
+            )
+            if row.get("key") == "material_name" and uie_ids and rule_ids and uie_ids <= rule_ids and rule_raw != uie_raw:
+                stitch = True
+            if stitch:
+                row["value_raw"] = rule_raw
+                row["value"] = normalize_value(row["key"], rule_raw)
+                row["block_ids"] = list(rule.get("block_ids") or row.get("block_ids") or [])
+                row["polygon_raw"] = rule.get("polygon_raw") or row.get("polygon_raw")
+                row["spans"] = list(rule.get("spans") or row.get("spans") or [])
+        enriched.append(row)
+    return enriched
+
+
 def finish_field_route(
     uie_candidates,
     raw_results,
@@ -1700,6 +1967,7 @@ def finish_field_route(
     found = rule_found if rule_found is not None else extract_fields(blocks, engine="PaddleOCR", label_bounds=bounds)
     found = promote_material_title_candidates(found, bounds)
     observed = _observations_from_found(found)
+    uie_candidates = _enrich_uie_with_layout_stitch(uie_candidates, found)
     kept, sources, gaps, _reason, scores = plan_uie_followup(
         uie_candidates,
         raw_results,

@@ -84,13 +84,13 @@ def material_from_sources(binding: dict, resolved_by_label: dict, profile: dict)
 
 def verify(snapshot: dict | None, resolved_by_label: dict, binding: dict, profile: dict, *, identification_only: bool) -> dict:
     if identification_only:
-        return {
-            "verification_status": "NOT_REQUESTED",
-            "order_verification": None,
-            "package_binding": binding,
-            "material": None,
-            "batch": None,
-        }
+        return _review(
+            None,
+            binding,
+            "IDENTIFICATION_ONLY",
+            material_status="SKIPPED",
+            batch_status="SKIPPED",
+        )
     if snapshot is None or snapshot.get("source") == "UNAVAILABLE" or not snapshot.get("expected"):
         return _review(snapshot, binding, "ORDER_SNAPSHOT_UNAVAILABLE", material_status="REVIEW", batch_status="SKIPPED")
     if binding.get("status") != "CONFIRMED":

@@ -36,8 +36,8 @@ FIELD_DEFINITIONS = {
     "production_date": "生产日期或制造日期，例如 MFG 对应的完整日期。区分包装日期、失效日期以及外观类似日期的批号。",
     "expiry_date": "标签明确印出的失效日期、有效期至或 EXP。保质期如 12 个月属于时长，省略该字段。",
     "net_weight": "明确表示净重的质量值，保留质量单位。净含量只有在标签以质量单位明确表示净含量时才可作为候选。排除毛重、一般称重、容量和件数。最终单位支持取决于现有归一化代码，新增单位须有独立用例。",
-    "supplier": "供应商或供货商角色对应的完整名称。生产商、制造商、委托方或孤立公司名缺少供应商角色证据时省略。",
-    "shelf_life": "标签印出的保质期时长，例如 18 个月、12个月、3 年或 30 天。保留原文，不要换算成失效日期。开封后、到货后等其他起算也要原样填写。",
+    "supplier": "供应商或供货商角色对应的完整名称。若业务允许等价映射，可填写标签上的生产商、进口商或境内代理商名称；不要填地址或电话。",
+    "shelf_life": "标签印出的保质期时长，例如 18 个月、12个月、3 年或 30 天。与贮存条件印在同一格时只填时长部分，不要附带温度或储藏说明。不要换算成失效日期。",
 }
 
 
@@ -54,6 +54,8 @@ def prompt_version_of(spec: dict | None, settings=None) -> str:
 
 
 def acceptance_of(spec: dict | None) -> str:
+    if (spec or {}).get("cold_start"):
+        return "cold_start"
     mode = (spec or {}).get("acceptance")
     if mode in {"legacy", "strict"}:
         return mode
@@ -86,7 +88,13 @@ def _definitions_for(spec: dict, requested: list[str]) -> dict[str, str]:
         if role.get("kind") == "observation":
             bits.append("仅作观察线索，不等同于其他字段采纳。")
         if key == "supplier":
-            bits.append("供应商与生产商、制造商、委托方区分；缺少供应商角色证据时省略。")
+            resolution = (spec or {}).get("supplier_resolution") if isinstance(spec, dict) else None
+            if isinstance(resolution, dict) and resolution.get("promote_observation_to_field"):
+                bits.append("业务配置允许将印刷上的生产商、进口商、代理商等等价填入供应商。")
+            else:
+                bits.append("供应商与生产商、制造商、委托方区分；缺少供应商角色证据时省略。")
+        if key == "shelf_life":
+            bits.append("与贮存条件连体时只填写时长，不包含温度或储藏方式。")
         if key == "net_weight":
             bits.append("只采纳净重/净含量；毛重与一般件数不是净重。")
         out[key] = "".join(bits)

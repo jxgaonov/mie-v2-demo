@@ -5,6 +5,11 @@
   "required_roles_scope": "task",
   "required_supplier_fields": ["material_name", "batch_no"],
   "recognition_fallback_fields": ["material_name", "batch_no", "production_date", "expiry_date", "net_weight", "supplier"],
+  "supplier_resolution": {
+    "accept_printed_roles": ["supplier", "manufacturer", "importer", "domestic_agent"],
+    "promote_observation_to_field": true,
+    "vlm_when_primary_missing": true
+  },
   "required_order_checks": ["material", "batch"],
   "batch_modes": ["COMPARE", "DISCOVER", "NOT_REQUIRED"],
   "protocol_version": "fixture-stk-ppr-1",

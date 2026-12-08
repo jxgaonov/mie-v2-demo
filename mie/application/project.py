@@ -36,14 +36,13 @@ def project_response(task: dict, repo, *, run_mode: str, finalize_payload: dict 
     else:
         recognized, recognition_source = _recognition_payload(repo, task["task_id"])
     resolved = recognized.get("resolved") or {}
+    label_trust = recognized.get("label_trust") or {}
     codes = recognized.get("codes") or []
-    if recognition_source == "finalize":
-        verification_status = "NOT_REQUESTED"
-        order_verification = None
-    else:
-        verification = recognized.get("verification") or {}
-        verification_status = verification.get("verification_status")
-        order_verification = slim_order(verification.get("order_verification"))
+    verification = recognized.get("verification") or {}
+    verification_status = verification.get("verification_status")
+    order_verification = slim_order(verification.get("order_verification"))
+    if recognition_source == "finalize" and verification_status is None:
+        verification_status = "REVIEW"
     documents = {item["label_id"]: item for item in (_payload(repo, task["task_id"], "OCR").get("documents") or [])}
     image_size = {item["raw_image_id"]: (item.get("width"), item.get("height")) for item in images}
     supplier_labels = []
@@ -54,13 +53,19 @@ def project_response(task: dict, repo, *, run_mode: str, finalize_payload: dict 
             fields = {item["key"]: item for item in resolved.get(label["label_id"]) or []}
             blocks = {block.get("block_id"): block for block in (documents.get(label["label_id"]) or {}).get("blocks") or [] if block.get("block_id")}
             width, height = image_size.get(label["raw_image_id"]) or (None, None)
-            info, missing = _supplier_fields(fields, blocks, width, height)
-            supplier_labels.append({
+            trust = label_trust.get(label["label_id"])
+            info, missing = _supplier_fields(fields, blocks, width, height, recognition_trust=trust)
+            row = {
                 "raw_image_id": label["raw_image_id"],
                 "label_id": label["label_id"],
                 "label_info": info,
                 "missing_fields": missing,
-            })
+            }
+            if trust == "cold_start":
+                row["recognition_trust"] = trust
+                row["human_review_required"] = True
+                row["recognition_disclaimer"] = "冷启动识别（未走版式/UIE），结果须人工复核，不得视为与实物标签完全一致。"
+            supplier_labels.append(row)
     tpx = []
     for image in images:
         for source in ("stk", "ppr"):
@@ -90,11 +95,36 @@ def project_response(task: dict, repo, *, run_mode: str, finalize_payload: dict 
             if item.get("role_status") in {"CONFIRMED", "UNCONFIRMED_RETRY"} and item.get("crop_status") == "READY" and _roi_size(item)
         ]
         if not crops:
-            projected_images.append(_image_row(image, qual, confirmed, resolved, task, image.get("width"), image.get("height"), _sheet_label_type(confirmed)))
+            projected_images.append(
+                _image_row(
+                    image,
+                    qual,
+                    confirmed,
+                    resolved,
+                    task,
+                    image.get("width"),
+                    image.get("height"),
+                    _sheet_label_type(confirmed),
+                    label_trust=label_trust,
+                )
+            )
             continue
         for label in crops:
             width, height = _roi_size(label)
-            projected_images.append(_image_row(image, qual, [label], resolved, task, width, height, label.get("role"), label.get("label_id")))
+            projected_images.append(
+                _image_row(
+                    image,
+                    qual,
+                    [label],
+                    resolved,
+                    task,
+                    width,
+                    height,
+                    label.get("role"),
+                    label.get("label_id"),
+                    label_trust=label_trust,
+                )
+            )
     timing_mode = "run_all_wall_clock" if run_mode == "all" else "manual_stage_sum"
     return {
         "task_id": task["task_id"],
@@ -183,14 +213,21 @@ def _label_path(entry: str | None, vlm_fields: list, resolved_by_vlm: list, vlm_
     return "SKIPPED"
 
 
-def _supplier_fields(fields: dict, blocks: dict, width, height) -> tuple[list[dict], list[str]]:
+def _supplier_fields(
+    fields: dict,
+    blocks: dict,
+    width,
+    height,
+    *,
+    recognition_trust: str | None = None,
+) -> tuple[list[dict], list[str]]:
     info = []
     missing = []
     for key in FIELD_KEYS:
         field = fields.get(key) or {}
         status = field.get("status")
         reason = field.get("reason")
-        if status == "RECOGNIZED" and field.get("value") is not None:
+        if status in {"RECOGNIZED", "PROVISIONAL"} and field.get("value") is not None:
             item = {
                 "key": key,
                 "value": field.get("value"),
@@ -198,10 +235,25 @@ def _supplier_fields(fields: dict, blocks: dict, width, height) -> tuple[list[di
                 "source": field.get("source") or "",
                 "text_regions": text_regions_of(field, blocks, width, height),
             }
+            if status == "PROVISIONAL" or field.get("requires_human_review"):
+                item["field_status"] = "PROVISIONAL"
+                item["human_review_required"] = True
+                item["warning"] = "NEEDS_HUMAN_REVIEW"
+            elif recognition_trust == "cold_start":
+                item["field_status"] = "RECOGNIZED"
+                item["human_review_required"] = True
             if field.get("evidence_ids"):
                 item["evidence_ids"] = field["evidence_ids"]
             if field.get("value_raw"):
                 item["value_raw"] = field["value_raw"]
+            adopted = next(
+                (cand for cand in (field.get("candidates") or []) if cand.get("acceptance") == "ACCEPTED"),
+                None,
+            )
+            if adopted and adopted.get("layout_pairing_reason"):
+                item["layout_pairing_reason"] = adopted["layout_pairing_reason"]
+            if adopted and adopted.get("layout_pairing_trace"):
+                item["layout_pairing_trace"] = adopted["layout_pairing_trace"]
             derived = _derivation(field)
             if derived:
                 item["derivation"] = derived
@@ -490,8 +542,8 @@ def _sheet_label_type(labels: list[dict]) -> str | None:
     return None
 
 
-def _image_row(image, quality, labels, resolved, task, width, height, label_type, label_id=None) -> dict:
-    processing, text = _image_status(image, quality, labels, resolved, task)
+def _image_row(image, quality, labels, resolved, task, width, height, label_type, label_id=None, *, label_trust=None) -> dict:
+    processing, text = _image_status(image, quality, labels, resolved, task, label_trust=label_trust)
     row = {
         "image_index": image["image_index"],
         "raw_image_id": image["raw_image_id"],
@@ -507,17 +559,24 @@ def _image_row(image, quality, labels, resolved, task, width, height, label_type
     return row
 
 
-def _image_status(image, quality, labels, resolved, task) -> tuple[str, str]:
+def _image_status(image, quality, labels, resolved, task, *, label_trust: dict | None = None) -> tuple[str, str]:
     if quality.get("quality_status") == "RETAKE":
         return "RETAKE", quality.get("retake_hint") or "需要重拍"
     required = task["profile_snapshot"]["business"].get("required_supplier_fields") or []
     texts = []
     partial = False
+    cold_review = False
     for label in labels:
         if label.get("role") != "supplier":
             continue
+        if (label_trust or {}).get(label["label_id"]) == "cold_start":
+            cold_review = True
+            texts.append("冷启动识别须人工复核")
         for field in resolved.get(label["label_id"]) or []:
-            if field["key"] in required and field.get("status") != "RECOGNIZED":
+            if field["key"] in required and field.get("status") == "PROVISIONAL":
+                cold_review = True
+                partial = True
+            elif field["key"] in required and field.get("status") != "RECOGNIZED":
                 partial = True
                 if field.get("reason") == "BATCH_EVIDENCE_CONFLICT":
                     texts.append(WARNING_TEXT["BATCH_EVIDENCE_CONFLICT"])
@@ -525,6 +584,8 @@ def _image_status(image, quality, labels, resolved, task) -> tuple[str, str]:
                     texts.append(str(field["reason"]))
     if any(label.get("role_status") == "UNCERTAIN" for label in labels):
         return "REVIEW", "；".join(texts) or "标签角色未确认"
+    if cold_review:
+        return "REVIEW", "；".join(dict.fromkeys(texts)) or "冷启动识别须人工复核"
     if partial:
         return "PARTIAL", "；".join(dict.fromkeys(texts))
     return "COMPLETE", ""

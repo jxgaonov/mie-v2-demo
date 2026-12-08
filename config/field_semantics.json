@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "rules_version": "field-semantics-2026-12-08-v3",
+  "rules_version": "field-semantics-2026-12-08-v6",
   "roles": [
     {
       "key": "material_name",
@@ -38,22 +38,87 @@
       "kind": "observation",
       "prompt": "保质期",
       "value_type": "duration",
-      "aliases": ["保质期"]
+      "aliases": [
+        "保质期",
+        "保质期和贮存条件",
+        "保质期及贮存条件",
+        "Shelf-life and Storage condition",
+        "Shelf-life and Storage"
+      ]
     },
     {
       "key": "net_weight",
       "kind": "field",
       "prompt": "净重",
       "value_type": "mass",
-      "aliases": ["净含量", "净重", "Net Content", "Net Weight", "数量", "散装称重"]
+      "aliases": ["每包净重", "每袋净重", "净含量", "净重", "Net Content", "Net Weight"]
     },
     {
       "key": "supplier",
       "kind": "field",
       "prompt": "供应商",
       "value_type": "organization",
-      "aliases": ["供应商", "供货商", "供货单位", "Supplier", "生产单位", "生产商名称", "生产者", "生产商"]
+      "aliases": [
+        "供应商",
+        "供货商",
+        "供货单位",
+        "Supplier",
+        "生产单位",
+        "生产商名称",
+        "生产者",
+        "生产商",
+        "生产者名称",
+        "Manufacturer",
+        "Manufacturer's Name",
+        "Manufacturers Name",
+        "境内代理商",
+        "Importer",
+        "Importer's Name"
+      ]
     }
+  ],
+  "printed_roles": [
+    {
+      "key": "manufacturer",
+      "kind": "observation",
+      "aliases": ["制造商", "Manufacturer", "Manufacturer's Name", "Manufacturers Name"]
+    },
+    {
+      "key": "importer",
+      "kind": "observation",
+      "aliases": ["境内代理商", "Importer", "Importer's Name", "进口商"]
+    }
+  ],
+  "header_composition": [
+    {
+      "primary_key": "shelf_life",
+      "connectors": ["和", "及", "/", "、"],
+      "secondary_hints": ["贮存", "储藏", "存储", "Storage", "storage"]
+    }
+  ],
+  "value_decomposition": {
+    "duration": {
+      "tail_observation_key": "storage_condition",
+      "storage_patterns": [
+        "零下\\d+度",
+        "[−\\-]?\\d+\\s*℃",
+        "[−\\-]?\\d+\\s*°C",
+        "(?i)deep\\s*frozen",
+        "(?i)store\\s*at",
+        "冷藏",
+        "冷冻",
+        "常温",
+        "阴凉",
+        "(?i)frozen",
+        "(?i)refrigerat"
+      ]
+    }
+  },
+  "organization_label_prefixes": [
+    "(?i)manufacturers?\\s*name",
+    "(?i)importers?\\s*name",
+    "生产商名称",
+    "制造商名称"
   ],
   "units": {
     "mass": [

@@ -386,6 +386,17 @@ def _accept(app: FastAPI, caller: str, payload: TaskCreate):
         decoded.append(decode_image(raw, max_bytes=settings.max_image_bytes, max_pixels=settings.max_pixels, image_index=index))
     profile = frozen_profile(payload.config.business_type, settings)
     snapshot = None
+    if payload.order_context is not None:
+        expected = None
+        if payload.order_context.expected is not None:
+            expected = payload.order_context.expected.model_dump()
+        snapshot = {
+            "source": "REQUEST",
+            "order_id": payload.order_context.order_id,
+            "order_line_id": payload.order_context.order_line_id,
+            "snapshot_version": payload.order_context.snapshot_version,
+            "expected": expected,
+        }
     digest_body = {
         "caller": caller,
         "images": [item["sha256"] for item in decoded],
@@ -415,7 +426,7 @@ def _accept(app: FastAPI, caller: str, payload: TaskCreate):
         "qr_only": payload.config.qr_only,
         "vlm_acceptance": payload.config.vlm_acceptance if payload.config.vlm_acceptance in {"legacy", "strict"} else None,
         "field_diagnostic": bool(payload.config.field_diagnostic),
-        "order_requested": False,
+        "order_requested": payload.order_context is not None,
     }
     now = utc_now()
     images = []

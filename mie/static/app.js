@@ -32,15 +32,14 @@ const STATUS = {
 };
 
 const VERIFY = {
-  MATCH: ["一致", "ok"],
+  MATCH: ["通过", "ok"],
   MISMATCH: ["不一致", "err"],
-  REVIEW: ["待复核", "warn"],
+  REVIEW: ["须复核", "warn"],
   CONFLICT: ["证据冲突", "warn"],
   NOT_FOUND: ["未找到", "warn"],
   AMBIGUOUS: ["待确认", "warn"],
   RECOGNIZED: ["已识别", ""],
   SKIPPED: ["已跳过", ""],
-  NOT_REQUESTED: ["未核验", ""],
 };
 
 const BUSINESS = {
@@ -463,8 +462,10 @@ const FIELD_LABEL = {
 
 const OBSERVATION_LABEL = {
   shelf_life: "保质期",
+  storage_condition: "贮存条件",
   weighing: "称重",
   manufacturer: "生产商",
+  importer: "进口商",
   origin: "产地",
   gross_weight: "毛重",
   order_no: "订单号",
@@ -477,6 +478,7 @@ const FIELD_REASON = {
   FIELD_OCCLUDED: "字段被遮挡",
   BELOW_THRESHOLD: "置信度不足",
   NOT_FOUND: "未找到",
+  NEEDS_HUMAN_REVIEW: "须人工复核，不得视为与标签完全一致",
   NO_VALUE: "没有值",
   FIELD_PREFIX_REJECTED: "前缀已拒绝",
   TITLE_CLUE: "仅有标题线索",
@@ -498,6 +500,29 @@ const FIELD_REASON = {
   UIE_GAP: "UIE 需要补证",
 };
 
+const LAYOUT_PAIRING_REASON = {
+  SAME_LAYOUT_ROW: "仅锚点几何行取值，未纵向拼接",
+  ANCHOR_NEXT_LINE: "锚点在下一几何行续读",
+  VALUE_CELL_ABOVE: "同值格上一行右列已前置拼接",
+  NO_STITCH: "尝试纵向拼接但未改变取值",
+  REJECT_GAP_TOO_LARGE: "上一行间距过大，非同格换行",
+  REJECT_X_MISALIGN: "上一行值区横向未对齐",
+  REJECT_LEFT_ANCHOR: "上一行左列有新字段锚词，停止拼接",
+  REJECT_CAPTION: "上一行为值区小标题，已拒绝拼接",
+  REJECT_FRAGMENT_ANCHOR: "上行片段含字段锚词，已拒绝",
+  REJECT_NO_UPPER_VALUE: "上一行右列无可用片段",
+  REJECT_NO_ROW: "缺少可比较的上下行",
+  REJECT_ROW_OVERLAP: "上下行框重叠异常",
+  REFINE_DROP_BLOCKS: "已剔除误并入的小标题块",
+  REFINE_STRIP_PREFIX: "已去掉冒号前的说明文字",
+  STITCH_ATTEMPT: "已检查值格纵向拼接",
+};
+
+function layoutPairingText(code) {
+  if (!code) return "";
+  return LAYOUT_PAIRING_REASON[code] || code;
+}
+
 const DECISION_LABEL = { ACCEPTED: "采纳", REJECTED: "拒绝", CONFLICT: "冲突" };
 
 const ROUTE_TEXT = {
@@ -516,6 +541,7 @@ const ROUTE_TEXT = {
   VLM_PREFIX_UNRECOGNIZED: "前缀未识别",
   VLM_LINE_BIND_FAILED: "同行绑定失败",
   VLM_ROLE_MISMATCH: "字段角色不符",
+  VLM_PROVISIONAL: "暂采纳，须人工复核",
   VLM_BLOCK_ID_INVALID: "OCR 块编号无效",
   VLM_QUEUE_TIMEOUT: "排队超时，未发起补证",
   VLM_CONNECT_FAILED: "补证服务连接失败",
@@ -615,6 +641,12 @@ function fieldBlocks() {
   const shown = groups.map((entry) => ({ entry, fields: displayFields(entry) }));
   const all = shown.flatMap((item) => item.fields);
   const read = all.filter((item) => item.value != null && item.value !== "").length;
+  const coldBanner = shown.some((item) => item.entry.human_review_required || item.entry.recognition_trust === "cold_start")
+    ? `<span class="note warn">${esc(
+        shown.find((item) => item.entry.recognition_disclaimer)?.entry.recognition_disclaimer ||
+          "冷启动识别结果须人工复核，不得视为与实物标签完全一致。",
+      )}</span>`
+    : "";
   const multi = groups.length > 1;
 
   const list = (entry, items) =>
@@ -624,18 +656,24 @@ function fieldBlocks() {
         const conf = field.confidence != null ? `${Math.round(field.confidence * 100)}%` : "";
         const source = has ? field.source || "" : "";
         const emptyText = field.warning === "NOT_FOUND" ? "未找到" : "未识别";
+        const reviewTag = field.human_review_required || field.field_status === "PROVISIONAL" ? " · 待复核" : "";
         const reason = field.warning && field.warning !== "NOT_FOUND" ? FIELD_REASON[field.warning] || field.warning : "";
+        const layoutWhy = field.layout_pairing_reason
+          ? `<li class="fwarn">布局配对 · ${esc(layoutPairingText(field.layout_pairing_reason))}</li>`
+          : "";
         return `<li class="fld${has ? "" : " miss"}">
           <span class="fk">${FIELD_LABEL[field.key] || field.key}</span>
           <span class="fv">${has ? esc(field.value) : emptyText}</span>
-          <span class="fc">${esc([source, conf].filter(Boolean).join(" "))}</span>
-        </li>${reason ? `<li class="fwarn">${esc(reason)}</li>` : ""}${decisionLines(entry.label_id, field)}`;
+          <span class="fc">${esc([source, conf].filter(Boolean).join(" ") + reviewTag)}</span>
+        </li>${layoutWhy}${reason ? `<li class="fwarn">${esc(reason)}</li>` : ""}${decisionLines(entry.label_id, field)}`;
       })
       .join("")}</ul>`;
 
-  const body = multi
-    ? shown.map((item) => `<div class="fgroup">${esc(item.entry.label_id || "标签")}</div>${list(item.entry, item.fields)}`).join("")
-    : list(shown[0].entry, shown[0].fields);
+  const body =
+    coldBanner +
+    (multi
+      ? shown.map((item) => `<div class="fgroup">${esc(item.entry.label_id || "标签")}</div>${list(item.entry, item.fields)}`).join("")
+      : list(shown[0].entry, shown[0].fields));
 
   const extracted = state.stages.find((item) => item.stage_id === "EXTRACT")?.outputs?.labels || [];
   const notes = extracted.flatMap((entry) =>
@@ -687,8 +725,8 @@ function summaryBlocks() {
     ...clientTimingRows(),
   ])}</section>`);
 
-  if (order.order_id || order.material || order.batch) {
-    const verify = task.verification_status ? VERIFY[task.verification_status] : null;
+  if (task.verification_status || order.order_id || order.material || order.batch) {
+    const verify = task.verification_status ? (VERIFY[task.verification_status] || [task.verification_status, ""]) : null;
     const extra = [];
     if (order.order_id) extra.push(["订单", `${order.order_id} · ${order.order_line_id ?? "\u2014"}`]);
     const material = order.material;
@@ -696,7 +734,7 @@ function summaryBlocks() {
     if (material?.status) extra.push(["物料", `${(VERIFY[material.status] || [material.status])[0]}${material.observed ? ` · ${material.observed}` : ""}`, (VERIFY[material.status] || [])[1]]);
     if (batch?.status) extra.push(["批次", `${(VERIFY[batch.status] || [batch.status])[0]}${batch.observed ? ` · ${batch.observed}` : ""}`, (VERIFY[batch.status] || [])[1]]);
     blocks.push(`<section class="sec"><h2>核验结论</h2>${rows([
-      ["结论", verify ? verify[0] : "未核验", verify ? verify[1] : ""],
+      ["结论", verify ? verify[0] : "\u2014", verify ? verify[1] : ""],
       ...extra,
     ])}</section>`);
   }
@@ -847,12 +885,37 @@ function layoutRows() {
       ? "不适用"
       : `${reasonText(parseq.reason)} · 重读 ${(parseq.outputs?.reads || []).length} 条 · 调度 ${(parseq.dispatches || []).map((item) => item.state || item.reason || "—").join("、") || "无"}`;
   const trace = labels.flatMap((item) => (item.route || {}).field_trace || []);
+  const layoutTrace = labels.flatMap((item) => {
+    const extract = state.stages.find((row) => row.stage_id === "EXTRACT")?.outputs?.labels || [];
+    const row = extract.find((entry) => entry.label_id === item.label_id);
+    return (row?.candidates || [])
+      .filter((cand) => cand.key === "material_name" && cand.layout_pairing_trace)
+      .flatMap((cand) =>
+        (cand.layout_pairing_trace || []).map((step) => ({
+          label_id: item.label_id,
+          value_raw: cand.value_raw,
+          ...step,
+        })),
+      );
+  });
   const traceHtml = trace.length
     ? `<h2 class="sub">字段归因</h2><table class="tbl"><thead><tr><th>字段</th><th>层</th><th>原因</th></tr></thead><tbody>${trace
         .map((row) => `<tr><td>${esc(FIELD_LABEL[row.key] || row.key)}</td><td>${esc(row.layer || "—")}</td><td>${esc(row.reason || "—")}</td></tr>`)
         .join("")}</tbody></table>`
     : "";
-  return `<section class="sec"><h2>文字分流</h2>${body}<h2 class="sub">局部重读</h2><div class="note">${esc(parseqText)}</div>${traceHtml}</section>`;
+  const layoutTraceHtml = layoutTrace.length
+    ? `<h2 class="sub">品名布局配对</h2><table class="tbl"><thead><tr><th>标签</th><th>步骤</th><th>说明</th><th>片段</th></tr></thead><tbody>${layoutTrace
+        .map(
+          (row) => `<tr>
+          <td>${esc((row.label_id || "").slice(0, 8))}</td>
+          <td>${esc(layoutPairingText(row.code) || row.code || "—")}</td>
+          <td>${esc(row.detail || "—")}</td>
+          <td>${esc(row.fragment || row.preview || row.removed || row.after || "—")}</td>
+        </tr>`,
+        )
+        .join("")}</tbody></table>`
+    : "";
+  return `<section class="sec"><h2>文字分流</h2>${body}<h2 class="sub">局部重读</h2><div class="note">${esc(parseqText)}</div>${traceHtml}${layoutTraceHtml}</section>`;
 }
 
 function renderSummary() {
