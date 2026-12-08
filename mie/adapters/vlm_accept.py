@@ -100,7 +100,7 @@ def _judge_one(field: dict, spec: dict, key: str, width: float, height: float):
         visible, position_code = _raw_position(quad, spec)
         if not visible:
             return None, warning(position_code, f"字段 {key} 的位置落在不可见或遮挡区域")
-    support, located = _locate_value(spec.get("ocr_blocks") or [], quad, key, value, block_ids)
+    support, located, _diag = _locate_value(spec.get("ocr_blocks") or [], quad, key, value, block_ids)
     if support == "invalid_ids":
         if quad is not None:
             layout = _layout_value(spec, key, value)
@@ -244,11 +244,11 @@ def _locate_value(blocks: list, quad, key: str, value: str, block_ids: list[str]
         contains_value=_contains_value,
         boxes_overlap=_boxes_overlap,
     )
-    return support, located
+    return support, located, _diag
 
 
 def _bind_role(spec: dict, key: str, value: str, value_blocks: list, layout: str | None):
-    from mie.recognition import _associated, _group_lines
+    from mie.recognition import _group_lines, _spatial_associated
     from mie.recognition.field_binding import bind_field_role
 
     return bind_field_role(
@@ -260,7 +260,7 @@ def _bind_role(spec: dict, key: str, value: str, value_blocks: list, layout: str
         local_role=local_role,
         group_lines=_group_lines,
         line_text=_line_text,
-        associated=_associated,
+        associated=_spatial_associated,
         nearest_anchor=_nearest_anchor,
         value_spans=_value_spans,
         fold_width=fold_width,

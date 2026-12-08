@@ -1899,7 +1899,7 @@ def _confirm_reread_text(
     key = clue.get("key")
     polygon = clue.get("polygon_roi")
     block_ids = [item for item in (clue.get("block_ids") or []) if isinstance(item, str)]
-    support, located = _locate_value(blocks, polygon, key, raw, block_ids)
+    support, located, _diag = _locate_value(blocks, polygon, key, raw, block_ids)
     spec = {"ocr_blocks": blocks, "candidates": []}
     role = None
     binding = None
@@ -2009,18 +2009,41 @@ def _contains_reread_value(block: dict, key: str, raw: str) -> bool:
 
 
 def _first_read_role_for_clue(blocks: list, key: str, raw: str, polygon):
-    from mie.adapters.vlm_accept import _bind_role, _boxes_overlap, _locate_value
+    """用复读已证实的 ROI 位置，在首读块上找重叠区域并绑定前缀角色；不要求首读含完整值。"""
+    from mie.adapters.vlm_accept import _bind_role, _boxes_overlap, _line_text
 
-    support, located, _diag = _locate_value(blocks, polygon, key, raw, [])
-    if support not in {"value", "invalid_ids"}:
+    if not polygon or not blocks:
         return None, None, None
-    value_blocks = located or []
-    if not value_blocks and polygon:
-        value_blocks = [block for block in blocks if block.get("polygon_roi") and _boxes_overlap(polygon, block["polygon_roi"])]
+    value_blocks = [
+        block
+        for block in blocks
+        if block.get("polygon_roi") and _boxes_overlap(polygon, block["polygon_roi"])
+    ]
     if not value_blocks:
         return None, None, None
+    anchor_right = max(point[0] for block in value_blocks for point in (block.get("polygon_roi") or []))
+    prefix_blocks = [
+        block
+        for block in blocks
+        if block.get("polygon_roi")
+        and max(point[0] for point in block["polygon_roi"]) <= anchor_right + 2
+        and block not in value_blocks
+    ]
+    window = sorted(prefix_blocks + value_blocks, key=lambda item: min(point[0] for point in item.get("polygon_roi") or [[0]]))
     spec = {"ocr_blocks": blocks, "candidates": []}
-    return _bind_role(spec, key, raw, value_blocks, None)
+    role, code, binding = _bind_role(spec, key, raw, value_blocks, None)
+    if role:
+        return role, code, binding
+    from mie.recognition import _find_anchors
+
+    merged = _line_text(window)
+    if any(hit.get("key") == key for hit in _find_anchors(merged)):
+        partial = "".join(block.get("text") or "" for block in value_blocks)
+        role, code, binding = _bind_role(spec, key, partial or raw, value_blocks, None)
+        if role:
+            return role, code, binding
+        return key, None, {"near": window, "text": merged}
+    return None, None, binding
 
 
 def _task_rules(task: dict | None) -> dict | None:

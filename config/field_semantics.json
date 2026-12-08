@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "rules_version": "field-semantics-2026-12-08-v2",
+  "rules_version": "field-semantics-2026-12-08-v3",
   "roles": [
     {
       "key": "material_name",
@@ -28,7 +28,7 @@
       "kind": "field",
       "prompt": "有效期",
       "value_type": "date",
-      "aliases": ["有效期至", "失效日期", "到期日期", "EXP", "保质期到期日"],
+      "aliases": ["有效期至", "失效日期", "到期日期", "到期日", "EXP", "保质期到期日"],
       "ambiguous_aliases": [
         {"text": "有效期", "when": "date", "else_key": "shelf_life", "else_when": "duration"}
       ]
@@ -52,7 +52,7 @@
       "kind": "field",
       "prompt": "供应商",
       "value_type": "organization",
-      "aliases": ["供应商", "供货商", "供货单位", "Supplier", "生产单位", "生产商名称", "生产者"]
+      "aliases": ["供应商", "供货商", "供货单位", "Supplier", "生产单位", "生产商名称", "生产者", "生产商"]
     }
   ],
   "units": {

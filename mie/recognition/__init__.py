@@ -32,6 +32,11 @@ ANCHOR_SPECS = [
     ("standard", "boundary", ["执行标准", "产品标准"]),
     ("ingredients", "boundary", ["配料表", "配料"]),
 ]
+_SEGMENT_ANCHORS = [
+    (key, kind, phrases)
+    for key, kind, phrases in ANCHOR_SPECS
+    if kind in {"exclude", "boundary", "observation"} and key not in FIELD_KEYS
+]
 _PHRASES = sorted(
     ((phrase, key, kind) for key, kind, phrases in ANCHOR_SPECS for phrase in phrases),
     key=lambda item: len(item[0]),
@@ -368,6 +373,26 @@ def candidates_from_uie(
         finite = isinstance(probability, (int, float)) and not isinstance(probability, bool)
         score = float(probability) if finite else 0.0
         role = _confirm_span_role(key, content, start, end, anchors=content_anchors)
+        if role != "UIE_ROLE_CONFIRMED":
+            from mie.adapters import vlm_accept
+            from mie.recognition.field_binding import bind_field_role
+
+            bound, _code, _binding = bind_field_role(
+                blocks,
+                key,
+                raw,
+                involved,
+                layout_value=None,
+                local_role=vlm_accept.local_role,
+                group_lines=_group_lines,
+                line_text=vlm_accept._line_text,
+                associated=_spatial_associated,
+                nearest_anchor=vlm_accept._nearest_anchor,
+                value_spans=vlm_accept._value_spans,
+                fold_width=fold_width,
+            )
+            if bound:
+                role = "UIE_ROLE_CONFIRMED"
         value = normalize_value(key, raw)
         reject = None
         if key == "expiry_date" and value is None and _duration_token(raw):
@@ -407,22 +432,41 @@ def candidates_from_uie(
 
 def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dict]:
     """按最长锚词和几何同行取字段。订单号、毛重只排除对应片段，不丢同块其他字段。"""
-    lines = _group_lines(blocks)
+    from mie.recognition.spatial import (
+        LabelSpatialLayout,
+        collect_value_continuation,
+        merge_header_lines,
+    )
+
+    layout = LabelSpatialLayout.from_blocks(blocks, label_bounds=label_bounds)
+    lines = layout.as_display_lines()
     candidates = []
     x1, y1, x2, y2 = label_bounds
     height = max(1.0, y2 - y1)
+    consumed_lines: set[int] = set()
     for index, line in enumerate(lines):
+        if index in consumed_lines:
+            continue
         text, char_map = _join_line(line["blocks"])
         line_prepared = prepare_match_text(text)
+        header_blocks = list(line["blocks"])
+        if index + 1 < len(lines) and index + 1 not in consumed_lines:
+            lower = lines[index + 1]["blocks"]
+            if layout.can_stitch_header(line["blocks"], lower, has_anchor=lambda body: bool(_find_anchors(body))):
+                lower_text, lower_map = _join_line(lower)
+                text, char_map = merge_header_lines(text, char_map, lower_text, lower_map)
+                line_prepared = prepare_match_text(text)
+                header_blocks = header_blocks + list(lower)
+                consumed_lines.add(index + 1)
         hits = _find_anchors(text, prepared=line_prepared)
         for hit_index, hit in enumerate(hits):
             value_end = hits[hit_index + 1]["start"] if hit_index + 1 < len(hits) else len(text)
             raw, value_start = _value_after(text, hit["end"], value_end)
             header_line = text[hit["start"]:]
             basis = "ANCHOR_SAME_LINE"
-            source_blocks = line["blocks"]
+            source_blocks = header_blocks
             source_map = char_map
-            anchor_blocks = _blocks_for_span(line["blocks"], char_map, hit["start"], hit["end"])
+            anchor_blocks = _blocks_for_span(header_blocks, char_map, hit["start"], hit["end"])
             if hit["kind"] == "boundary":
                 candidates.append(_candidate("background", text.strip(), None, engine, line["blocks"], "DIAGNOSTIC_BACKGROUND", 0, len(text), line["blocks"], char_map))
                 continue
@@ -432,9 +476,19 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
                 continue
             if hit["key"] == "net_weight" and _lone_mass_unit(raw):
                 raw = ""
-            if not raw and index + 1 < len(lines):
+            if not raw:
+                row_pick = layout.value_after_anchor_in_row(
+                    anchor_blocks,
+                    join_line=_join_line,
+                    value_after=_value_after,
+                    find_anchors=_find_anchors,
+                )
+                if row_pick:
+                    raw, value_start, source_blocks, source_map = row_pick
+                    basis = "ANCHOR_SAME_LINE"
+            if not raw and index + 1 < len(lines) and index + 1 not in consumed_lines:
                 next_text, next_map = _join_line(lines[index + 1]["blocks"])
-                if _associated(line, lines[index + 1]) and _can_continue(next_text):
+                if layout.associated(line["blocks"], lines[index + 1]["blocks"]) and _can_continue(next_text):
                     located = next_text.strip(" ：:;")
                     found_at = next_text.find(located) if located else -1
                     if found_at >= 0 and located:
@@ -443,6 +497,28 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
                         basis = "ANCHOR_NEXT_LINE"
                         source_blocks = lines[index + 1]["blocks"]
                         source_map = next_map
+            if raw:
+                continued = collect_value_continuation(
+                    layout,
+                    hit["key"],
+                    raw,
+                    source_blocks,
+                    layout.row_index((source_blocks[0].get("block_id") or "")) or index,
+                    join_line=_join_line,
+                    norm_date=norm_date,
+                    can_continue=_can_continue,
+                    find_anchors=_find_anchors,
+                )
+                if continued:
+                    raw, source_blocks, _extra_map = continued
+                    _, source_map = _join_line(source_blocks)
+                    joined_text, _ = _join_line(source_blocks)
+                    value_start = joined_text.find(raw)
+                    if value_start < 0:
+                        compact = raw.replace(" ", "")
+                        value_start = joined_text.replace(" ", "").find(compact)
+                        if value_start < 0:
+                            value_start = 0
             if not raw:
                 candidates.append(_candidate(hit["key"], "", None, engine, anchor_blocks, "VALUE_MISSING", hit["start"], hit["end"], anchor_blocks, char_map))
                 continue
@@ -522,6 +598,17 @@ def _near_line(current: dict, nxt: dict) -> bool:
     top = min(item["_y1"] for item in nxt["blocks"])
     height = max(item["_h"] for item in current["blocks"])
     return 0 <= top - bottom <= height * 1.3
+
+
+def _spatial_associated(current: dict, nxt: dict) -> bool:
+    upper = current.get("blocks") if isinstance(current, dict) and "blocks" in current else current
+    lower = nxt.get("blocks") if isinstance(nxt, dict) and "blocks" in nxt else nxt
+    if not isinstance(upper, list) or not isinstance(lower, list):
+        return _associated(current, nxt)
+    from mie.recognition.spatial import LabelSpatialLayout
+
+    layout = LabelSpatialLayout.from_blocks(upper + lower)
+    return layout.associated(upper, lower)
 
 
 def _associated(current: dict, nxt: dict) -> bool:
@@ -1083,6 +1170,10 @@ def _compile_phrases(rules: dict) -> list[tuple]:
     for role in rules.get("roles") or []:
         for phrase in _role_names(role):
             rows.append((phrase, role["key"], role["kind"]))
+    for key, kind, phrases in _SEGMENT_ANCHORS:
+        for phrase in phrases:
+            if phrase:
+                rows.append((phrase, key, kind))
     rows.sort(key=lambda item: len(item[0]), reverse=True)
     return rows
 
@@ -1205,6 +1296,8 @@ def parse_shelf_life(raw: str, rules: dict | None = None) -> dict:
     compact = re.sub(r"\s+", "", text)
     if not compact:
         return {"status": "rejected", "reason": "AMBIGUOUS_DURATION", "raw": text}
+    if norm_date(text) or norm_date(compact):
+        return {"status": "rejected", "reason": "CALENDAR_NOT_DURATION", "raw": text}
     found = _duration_match(compact, policy)
     for token in sorted(policy.get("other_starts") or [], key=len, reverse=True):
         if token and token in compact:
