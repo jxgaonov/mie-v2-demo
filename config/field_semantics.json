@@ -1,0 +1,156 @@
+{
+  "schema_version": 1,
+  "rules_version": "field-semantics-2026-12-07",
+  "roles": [
+    {
+      "key": "material_name",
+      "kind": "field",
+      "prompt": "产品名称",
+      "value_type": "name",
+      "aliases": ["产品名称", "物料名称", "产品名", "品名", "Material"]
+    },
+    {
+      "key": "batch_no",
+      "kind": "field",
+      "prompt": "批次号",
+      "value_type": "batch",
+      "aliases": ["生产批次号", "生产批号", "批次号", "批号", "LOT", "Batch"]
+    },
+    {
+      "key": "production_date",
+      "kind": "field",
+      "prompt": "生产日期",
+      "value_type": "date",
+      "aliases": ["生产日期", "制造日期", "MFG"]
+    },
+    {
+      "key": "expiry_date",
+      "kind": "field",
+      "prompt": "有效期",
+      "value_type": "date",
+      "aliases": ["有效期至", "失效日期", "到期日期", "EXP"],
+      "ambiguous_aliases": [
+        {"text": "有效期", "when": "date", "else_key": "shelf_life", "else_when": "duration"}
+      ]
+    },
+    {
+      "key": "shelf_life",
+      "kind": "observation",
+      "prompt": "保质期",
+      "value_type": "duration",
+      "aliases": ["保质期"]
+    },
+    {
+      "key": "origin",
+      "kind": "observation",
+      "prompt": "产地",
+      "value_type": "text",
+      "aliases": ["原产地", "产地"]
+    },
+    {
+      "key": "net_weight",
+      "kind": "field",
+      "prompt": "净重",
+      "value_type": "mass",
+      "aliases": ["净含量", "净重", "Net Content", "Net Weight"]
+    },
+    {
+      "key": "gross_weight",
+      "kind": "exclude",
+      "prompt": "毛重",
+      "value_type": "mass",
+      "aliases": ["毛重", "Gross Weight", "Gross"]
+    },
+    {
+      "key": "weighing",
+      "kind": "observation",
+      "prompt": "称重",
+      "value_type": "mass",
+      "aliases": ["散装称重", "称重"]
+    },
+    {
+      "key": "supplier",
+      "kind": "field",
+      "prompt": "供应商",
+      "value_type": "organization",
+      "aliases": ["供应商", "供货商", "Supplier"]
+    },
+    {
+      "key": "manufacturer",
+      "kind": "observation",
+      "prompt": "生产商",
+      "value_type": "organization",
+      "aliases": ["生产商", "制造商", "生产者"]
+    },
+    {
+      "key": "order_no",
+      "kind": "exclude",
+      "prompt": "订单号",
+      "value_type": "code",
+      "aliases": ["订单号", "Order No.", "Order No"]
+    },
+    {
+      "key": "phone",
+      "kind": "boundary",
+      "prompt": "电话",
+      "value_type": "text",
+      "aliases": ["联系电话", "电话", "Tel"]
+    },
+    {
+      "key": "address",
+      "kind": "boundary",
+      "prompt": "地址",
+      "value_type": "text",
+      "aliases": ["公司地址", "地址"]
+    },
+    {
+      "key": "license",
+      "kind": "boundary",
+      "prompt": "许可证",
+      "value_type": "text",
+      "aliases": ["生产许可证", "许可证编号", "许可证"]
+    },
+    {
+      "key": "standard",
+      "kind": "boundary",
+      "prompt": "执行标准",
+      "value_type": "text",
+      "aliases": ["执行标准", "产品标准"]
+    },
+    {
+      "key": "ingredients",
+      "kind": "boundary",
+      "prompt": "配料",
+      "value_type": "text",
+      "aliases": ["配料表", "配料"]
+    }
+  ],
+  "units": {
+    "mass": [
+      {"text": "千克", "canonical": "kg"},
+      {"text": "kg", "canonical": "kg"},
+      {"text": "克", "canonical": "g"},
+      {"text": "g", "canonical": "g"}
+    ],
+    "volume": ["毫升", "ml", "mL", "升", "L"],
+    "count": ["袋", "包", "瓶", "盒", "支", "片", "个", "听", "罐"]
+  },
+  "organization_hints": ["有限公司", "有限责任公司", "股份有限公司"],
+  "name_rejects": ["原产地", "产地", "地址", "规格"],
+  "title_context": ["净含量", "净重", "规格", "LOT", "批号", "供应商", "生产日期"],
+  "date_policy": {
+    "confirmed": false,
+    "endpoint": "inclusive",
+    "subtract_day": false,
+    "month_end": "clip",
+    "default_start": "production_date",
+    "other_starts": ["开封后", "到货后", "启封后", "开封"],
+    "duration_units": [
+      {"text": "个月", "unit": "month"},
+      {"text": "月", "unit": "month"},
+      {"text": "天", "unit": "day"},
+      {"text": "日", "unit": "day"},
+      {"text": "年", "unit": "year"}
+    ]
+  }
+}

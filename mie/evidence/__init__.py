@@ -17,15 +17,25 @@ _INELIGIBLE_ROLE = {
     "FIELD_PREFIX_REJECTED": "FIELD_PREFIX_REJECTED",
     "VALUE_MISSING": "VALUE_MISSING",
     "FORMAT_INVALID": "FORMAT_INVALID",
+    "UNIT_MISSING": "UNIT_MISSING",
+    "DATE_POLICY_UNCONFIRMED": "DATE_POLICY_UNCONFIRMED",
+    "START_UNCONFIRMED": "START_UNCONFIRMED",
+    "PRODUCTION_DATE_CONFLICT": "PRODUCTION_DATE_CONFLICT",
+    "AMBIGUOUS_DURATION": "AMBIGUOUS_DURATION",
     "DIAGNOSTIC_BACKGROUND": "DIAGNOSTIC_BACKGROUND",
     "VLM_UNVERIFIED": "VLM_UNVERIFIED",
 }
 _REASON_PRIORITY = (
     "VALUE_MISSING",
     "FORMAT_INVALID",
+    "UNIT_MISSING",
     "FIELD_OCCLUDED",
     "BELOW_THRESHOLD",
     "FIELD_ROLE_UNCONFIRMED",
+    "DATE_POLICY_UNCONFIRMED",
+    "START_UNCONFIRMED",
+    "PRODUCTION_DATE_CONFLICT",
+    "AMBIGUOUS_DURATION",
     "TITLE_CLUE",
     "FIELD_PREFIX_REJECTED",
     "VLM_UNVERIFIED",
@@ -71,6 +81,8 @@ def resolve_fields(candidates: list[dict], *, required_keys: list[str], occluded
             })
             continue
         conflict = "BATCH_EVIDENCE_CONFLICT" if key == "batch_no" else "FIELD_CONFLICT"
+        if key == "expiry_date" and any(item.get("role_basis") == "EXPIRY_COMPUTED" for item in accepted):
+            conflict = "EXPIRY_DATE_CONFLICT"
         resolved.append({
             "key": key,
             "status": "CONFLICT",
@@ -121,7 +133,12 @@ def _publish(item: dict, acceptance: str) -> dict:
     elif acceptance == "REJECTED":
         published["reason"] = item.get("_reject")
     else:
-        published["reason"] = "BATCH_EVIDENCE_CONFLICT" if item.get("key") == "batch_no" else "FIELD_CONFLICT"
+        if item.get("key") == "batch_no":
+            published["reason"] = "BATCH_EVIDENCE_CONFLICT"
+        elif item.get("key") == "expiry_date" and item.get("role_basis") == "EXPIRY_COMPUTED":
+            published["reason"] = "EXPIRY_DATE_CONFLICT"
+        else:
+            published["reason"] = "FIELD_CONFLICT"
     return published
 
 

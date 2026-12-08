@@ -6,6 +6,7 @@ from pathlib import Path
 from mie.adapters.layout import layout_snapshot
 from mie.config import Settings
 from mie.domain.common import FIELD_KEYS
+from mie.semantics import snapshot as semantics_snapshot
 
 
 def _read_json(path: Path) -> dict:
@@ -51,6 +52,7 @@ def frozen_profile(business_type: str, settings) -> dict:
     quality = _read_json(settings.quality_profile)
     geometry = _read_json(settings.geometry_profile)
     layout = layout_snapshot(settings)
+    semantics = semantics_snapshot()
     return {
         "profile_version": business.get("policy_version"),
         "pipeline_versions": {
@@ -58,7 +60,9 @@ def frozen_profile(business_type: str, settings) -> dict:
             "geometry": geometry["version"],
             "layout": layout.get("release_id"),
             "detector": settings.detector_manifest.name,
+            "field_semantics": semantics.get("rules_version"),
         },
+        "field_semantics": semantics,
         "business": business,
         "quality_profile": quality,
         "geometry_profile": geometry,

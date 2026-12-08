@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import threading
 import time
 from typing import Any, Callable
@@ -42,6 +43,7 @@ class Detector:
         self.fault: dict | None = None
         self.calls = 0
         self._lock = threading.Lock()
+        self._intra_op_threads = None
         if settings.engine_mode != "fixture":
             self._try_load()
 
@@ -84,7 +86,13 @@ class Detector:
         try:
             import onnxruntime as ort
 
-            self._session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+            options = detector_session_options()
+            self._intra_op_threads = int(options.intra_op_num_threads)
+            self._session = ort.InferenceSession(
+                str(onnx_path),
+                sess_options=options,
+                providers=["CPUExecutionProvider"],
+            )
             self._check_session(manifest)
         except DetectorFault as exc:
             self._session = None
@@ -135,6 +143,7 @@ class Detector:
         self.calls += 1
         timings = _blank_detect_timings()
         timings["provider"] = self._provider()
+        timings["intra_op_threads"] = self._intra_op_threads
         if self._manifest.get("input_size"):
             timings["input_size"] = int(self._manifest["input_size"])
         if self.fault:
@@ -441,6 +450,7 @@ class EngineBundle:
         self.settings = settings
         self.catalog = FixtureCatalog()
         self.detector = Detector(settings, self.catalog)
+        self.work_images = WorkImageCache()
         self.codes = CodeReader(self.catalog)
         self.ocr = OcrEngine(self.catalog, settings)
         self.parseq = ParseqEngine(self.catalog, settings)
@@ -934,14 +944,56 @@ def _enhance_code_window(crop: np.ndarray) -> np.ndarray:
     return cv2.cvtColor(equalized, cv2.COLOR_GRAY2BGR)
 
 
+def detector_thread_count() -> int:
+    """单张检测用有限的 CPU 线程，避免占满核心后和同进程的其他计算抢时间。"""
+    return max(1, min(4, os.cpu_count() or 1))
+
+
+def detector_session_options():
+    import onnxruntime as ort
+
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    options.intra_op_num_threads = detector_thread_count()
+    options.inter_op_num_threads = 1
+    options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    return options
+
+
+class WorkImageCache:
+    """只保留当前任务的工作图。换任务或进程重启后，检测改从磁盘解码。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._task_id: str | None = None
+        self._images: dict[str, np.ndarray] = {}
+
+    def put(self, task_id: str, asset_id: str, image: np.ndarray) -> None:
+        kept = np.array(image, copy=True)
+        kept.setflags(write=False)
+        with self._lock:
+            if task_id != self._task_id:
+                self._images = {}
+                self._task_id = task_id
+            self._images[asset_id] = kept
+
+    def get(self, task_id: str, asset_id: str) -> np.ndarray | None:
+        with self._lock:
+            if task_id != self._task_id:
+                return None
+            return self._images.get(asset_id)
+
+
 def _blank_detect_timings() -> dict:
     return {
         "work_read_ms": None,
+        "work_read_branch": None,
         "preprocess_ms": None,
         "inference_lock_wait_ms": None,
         "session_run_ms": None,
         "postprocess_ms": None,
         "provider": None,
+        "intra_op_threads": None,
         "input_size": None,
         "candidate_count": 0,
         "skipped_reason": None,

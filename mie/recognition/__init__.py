@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import calendar
+import contextlib
+import contextvars
 import re
 import unicodedata
+from datetime import date, timedelta
 from typing import Any
 
 from mie.domain.common import FIELD_KEYS
@@ -45,6 +48,33 @@ _FIELD_SCORE = {"ANCHOR_SAME_LINE": 0.86, "ANCHOR_NEXT_LINE": 0.78}
 _NON_NAME_LABELS = ("原产地", "产地", "地址", "规格")
 
 
+_RULES: contextvars.ContextVar = contextvars.ContextVar("mie_field_rules", default=None)
+_INSTALLED = {"digest": None}
+
+
+def active_rules() -> dict:
+    """当前任务快照优先，否则用进程里已经校验过的配置。"""
+    found = _RULES.get()
+    if isinstance(found, dict) and found.get("roles"):
+        return found
+    from mie.semantics import current
+
+    return current()
+
+
+@contextlib.contextmanager
+def rules_scope(rules: dict | None):
+    """把这一次抽取、补证和换算固定在任务收图时的规则上。"""
+    if not isinstance(rules, dict) or not rules.get("roles"):
+        yield None
+        return
+    token = _RULES.set(rules)
+    try:
+        yield rules
+    finally:
+        _RULES.reset(token)
+
+
 def fold_width(text: str) -> str:
     return unicodedata.normalize("NFKC", text or "").strip()
 
@@ -70,15 +100,19 @@ def norm_date(value: str) -> str | None:
 
 
 def norm_weight(value: str) -> str | None:
+    """只接受配置里的质量单位，并换成约定的 kg/g 写法。"""
     text = fold_width(value).replace(" ", "")
-    text = text.replace("千克", "kg").replace("克", "g")
-    match = re.search(r"([0-9]+(?:\.[0-9]+)?)(kg|g)", text, re.I)
+    units = sorted(active_rules()["units"]["mass"], key=lambda item: len(item["text"]), reverse=True)
+    pattern = "(?:" + "|".join(re.escape(item["text"]) for item in units) + ")"
+    match = re.search(rf"([0-9]+(?:\.[0-9]+)?)({pattern})", text, re.I)
     if not match:
         return None
     number = match.group(1)
     if number.endswith(".0"):
         number = number[:-2]
-    return f"{number}{match.group(2).lower()}"
+    token = match.group(2)
+    canonical = next((item["canonical"] for item in units if item["text"].lower() == token.lower()), token.lower())
+    return f"{number}{canonical}"
 
 
 def norm_name(value: str) -> str:
@@ -297,6 +331,7 @@ def serialize_ocr(blocks: list[dict]) -> tuple[str, list]:
 
 
 def candidates_from_uie(content: str, char_map: list, results: list[dict], blocks: list[dict]) -> list[dict]:
+    """UIE 先证明文字能回溯，再由锚词位置确认角色。高分本身不能确认角色。"""
     by_id = {block["block_id"]: block for block in blocks if block.get("block_id")}
     found = []
     for item in results or []:
@@ -311,9 +346,30 @@ def candidates_from_uie(content: str, char_map: list, results: list[dict], block
         involved = [by_id[span["block_id"]] for span in spans if span["block_id"] in by_id]
         if not spans or not involved:
             continue
-        value = normalize_value(key, raw)
         probability = item.get("probability")
-        score = float(probability) if isinstance(probability, (int, float)) and not isinstance(probability, bool) else 0.0
+        finite = isinstance(probability, (int, float)) and not isinstance(probability, bool)
+        score = float(probability) if finite else 0.0
+        role = _confirm_span_role(key, content, start, end)
+        value = normalize_value(key, raw)
+        reject = None
+        if key == "expiry_date" and value is None and _duration_token(raw):
+            key = "shelf_life"
+            value = fold_width(raw)
+            role = "OBSERVATION_SHELF_LIFE"
+        elif key == "net_weight":
+            judged, reason = _classify_weight(raw, _header_before(content, start))
+            value = judged
+            if reason:
+                reject = reason
+        elif key in {"production_date", "expiry_date", "batch_no"} and raw and not value:
+            reject = "FORMAT_INVALID"
+        elif key == "supplier" and _hint_only(raw):
+            value = None
+            reject = "FIELD_ROLE_UNCONFIRMED"
+        if role == "UIE_SPAN" and reject is None:
+            reject = "FIELD_ROLE_UNCONFIRMED"
+        if not finite and reject is None:
+            reject = "UIE_SCORE_MISSING"
         found.append({
             "key": key,
             "value_raw": raw,
@@ -321,7 +377,8 @@ def candidates_from_uie(content: str, char_map: list, results: list[dict], block
             "engine": "uie",
             "ocr_score": min(float(block.get("confidence") or 0) for block in involved),
             "engine_score": score,
-            "role_basis": "UIE_SPAN",
+            "role_basis": role,
+            "reject_reason": reject,
             "polygon_raw": involved[0].get("polygon_raw"),
             "block_ids": [block["block_id"] for block in involved],
             "spans": spans,
@@ -342,6 +399,7 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
         for hit_index, hit in enumerate(hits):
             value_end = hits[hit_index + 1]["start"] if hit_index + 1 < len(hits) else len(text)
             raw, value_start = _value_after(text, hit["end"], value_end)
+            header_line = text[hit["start"]:]
             basis = "ANCHOR_SAME_LINE"
             source_blocks = line["blocks"]
             source_map = char_map
@@ -353,6 +411,8 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
                 if raw:
                     candidates.append(_candidate(hit["key"], raw, fold_width(raw), engine, source_blocks, f"OBSERVATION_{hit['key'].upper()}", value_start, value_start + len(raw), source_blocks, source_map))
                 continue
+            if hit["key"] == "net_weight" and _lone_mass_unit(raw):
+                raw = ""
             if not raw and index + 1 < len(lines):
                 next_text, next_map = _join_line(lines[index + 1]["blocks"])
                 if _associated(line, lines[index + 1]) and _can_continue(next_text):
@@ -367,7 +427,7 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
             if not raw:
                 candidates.append(_candidate(hit["key"], "", None, engine, anchor_blocks, "VALUE_MISSING", hit["start"], hit["end"], anchor_blocks, char_map))
                 continue
-            item = _emit(hit, raw, engine, basis, source_blocks, source_map, value_start, anchor_blocks)
+            item = _emit(hit, raw, engine, basis, source_blocks, source_map, value_start, anchor_blocks, header_line)
             if item:
                 candidates.append(item)
         if hits:
@@ -537,7 +597,7 @@ def _consume_phrase(pieces: list[tuple], start: int, target: list[str]) -> int |
 def _find_anchors(text: str) -> list[dict]:
     occupied = [False] * len(text)
     found = []
-    for phrase, key, kind in _PHRASES:
+    for phrase, key, kind in _phrases_for():
         for start, end in find_gapped_phrase(text, phrase):
             if start < 0 or end > len(text) or start >= end:
                 continue
@@ -573,18 +633,20 @@ def _value_after(text: str, start: int, end: int) -> tuple[str, int]:
     return raw, cursor + (offset if offset >= 0 else 0)
 
 
-def _emit(hit: dict, raw: str, engine: str, basis: str, blocks: list[dict], char_map: list, value_start: int, anchor_blocks: list[dict] | None = None) -> dict | None:
+def _emit(hit: dict, raw: str, engine: str, basis: str, blocks: list[dict], char_map: list, value_start: int, anchor_blocks: list[dict] | None = None, header: str = "") -> dict | None:
     key = hit["key"]
     kind = hit["kind"]
     if kind == "observation":
         return _candidate(key, raw, fold_width(raw), engine, blocks, f"OBSERVATION_{key.upper()}", value_start, value_start + len(raw), blocks, char_map, anchor_blocks)
-    if key == "expiry_date" and norm_date(raw) is None and _DURATION.search(fold_width(raw)):
+    if key == "expiry_date" and norm_date(raw) is None and _duration_token(raw):
         return _candidate("shelf_life", raw, fold_width(raw), engine, blocks, "OBSERVATION_SHELF_LIFE", value_start, value_start + len(raw), blocks, char_map, anchor_blocks)
     if key == "net_weight":
-        value, reason = _classify_weight(raw)
+        value, reason = _classify_weight(raw, header)
         if reason:
             return _candidate(key, raw, None, engine, blocks, reason, value_start, value_start + len(raw), blocks, char_map, anchor_blocks)
         return _candidate(key, raw, value, engine, blocks, basis, value_start, value_start + len(raw), blocks, char_map, anchor_blocks)
+    if key == "supplier" and _hint_only(raw):
+        return _candidate(key, raw, None, engine, blocks, "FIELD_ROLE_UNCONFIRMED", value_start, value_start + len(raw), blocks, char_map, anchor_blocks)
     span_end = None
     if key == "batch_no":
         token = _BATCH_TOKEN.search(raw)
@@ -601,14 +663,20 @@ def _emit(hit: dict, raw: str, engine: str, basis: str, blocks: list[dict], char
     return _candidate(key, raw, value, engine, blocks, basis, value_start, span_end, blocks, char_map, anchor_blocks)
 
 
-def _classify_weight(raw: str) -> tuple[str | None, str | None]:
-    """净含量只在唯一的质量单位成立时采纳。体积、计数或并列重量保持歧义。"""
+def _classify_weight(raw: str, header: str = "") -> tuple[str | None, str | None]:
+    """净重先确认是唯一的质量量，再换算。表头里的单位可以补到纯数字上。"""
     text = fold_width(raw)
-    masses = list(_MASS.finditer(text))
-    if len(masses) == 1 and not _VOLUME.search(text) and not _COUNT.search(text):
-        value = norm_weight(masses[0].group(0))
-        if value:
-            return value, None
+    if _has_quantity(text, "volume") or _has_quantity(text, "count"):
+        return None, "FORMAT_INVALID"
+    direct = _one_mass_reading(text)
+    if direct:
+        return direct, None
+    compact = re.sub(r"\s+", "", text)
+    if re.fullmatch(r"\d+(?:\.\d+)?", compact or ""):
+        combined = _one_mass_reading(fold_width(header) + " " + text)
+        if combined:
+            return combined, None
+        return None, "UNIT_MISSING"
     if not text.strip():
         return None, "VALUE_MISSING"
     return None, "FORMAT_INVALID"
@@ -622,7 +690,7 @@ def _looks_like_title(text: str, blocks: list[dict]) -> bool:
     if _find_anchors(text) or _non_name_line(text):
         return False
     joined = "\n".join(block.get("text") or "" for block in blocks)
-    has_context = any(token in joined for token in ("净含量", "净重", "规格", "LOT", "批号", "供应商", "生产日期"))
+    has_context = any(token in joined for token in (active_rules().get("title_context") or []))
     return has_context and len(text) >= 2
 
 
@@ -633,7 +701,7 @@ def _non_name_line(text: str) -> bool:
     if ":" in folded or "：" in folded:
         return True
     compact = re.sub(r"\s+", "", folded)
-    return any(compact.startswith(label) for label in _NON_NAME_LABELS)
+    return any(compact.startswith(label) for label in (active_rules().get("name_rejects") or []))
 
 
 def _raw_span(text: str, raw: str) -> tuple[int, int]:
@@ -712,7 +780,7 @@ def batch_reread_needed(blocks: list[dict], candidates: list[dict]) -> list[dict
                 lines.append(item)
         return lines
     for block in blocks:
-        if _BATCH_ANCHOR.search(block.get("text") or ""):
+        if _batch_anchor_re().search(block.get("text") or ""):
             lines.append({
                 "key": "batch_no",
                 "value_raw": "",
@@ -736,7 +804,9 @@ def accept_batch_text(raw: str) -> bool:
 def uie_adoptable(cand: dict) -> bool:
     if cand.get("key") not in FIELD_KEYS or not cand.get("value"):
         return False
-    if cand.get("role_basis") != "UIE_SPAN":
+    if cand.get("reject_reason"):
+        return False
+    if cand.get("role_basis") != "UIE_ROLE_CONFIRMED":
         return False
     try:
         if float(cand.get("engine_score") or 0) < 0.75:
@@ -752,12 +822,16 @@ def plan_uie_followup(
     candidates: list[dict],
     raw_results: list[dict] | None,
     targets: list[str],
+    ocr_candidates: list[dict] | None = None,
 ) -> tuple[list[dict], list[dict], list[str], str | None, list[dict]]:
-    """留下概率达到 0.75 且位置有效的 UIE 字段。其余目标字段合成一次补证。"""
+    """留下角色和分数都过关的 UIE 字段。缺口先用同标签的可靠 OCR 补上，其余再补证。"""
     raw_results = list(raw_results or [])
     grouped: dict[str, list[dict]] = {}
     for cand in candidates or []:
         grouped.setdefault(cand.get("key"), []).append(cand)
+    ocr_grouped: dict[str, list[dict]] = {}
+    for cand in ocr_candidates or []:
+        ocr_grouped.setdefault(cand.get("key"), []).append(cand)
     wanted = [key for key in targets if key in FIELD_KEYS]
     kept: list[dict] = []
     sources = []
@@ -782,7 +856,13 @@ def plan_uie_followup(
         if key not in wanted:
             sources.append({"key": key, "source": "NONE", "fallback_reason": None})
             continue
-        reason = _score_gap_reason(key, raw_results, items, empty)
+        reason = _score_gap_reason(key, raw_results, items, empty, grouped)
+        filled = _single_reliable_ocr(ocr_grouped.get(key) or [])
+        if filled and reason != "FIELD_CONFLICT":
+            kept.extend(filled)
+            scores.append({"key": key, "probability": _best_probability(items), "status": "OCR", "reason": reason})
+            sources.append({"key": key, "source": "OCR", "fallback_reason": None})
+            continue
         gaps.append(key)
         reasons.append(reason)
         scores.append({"key": key, "probability": _best_probability(items), "status": "FAIL", "reason": reason})
@@ -800,11 +880,11 @@ def _best_probability(items: list[dict]):
     return max(scores) if scores else None
 
 
-def _score_gap_reason(key: str, raw_results: list[dict], parsed: list[dict], empty: bool) -> str:
+def _score_gap_reason(key: str, raw_results: list[dict], parsed: list[dict], empty: bool, grouped: dict | None = None) -> str:
     raw = [item for item in raw_results if item.get("key") == key]
     if raw and all(not isinstance(item.get("probability"), (int, float)) or isinstance(item.get("probability"), bool) for item in raw):
         return "UIE_SCORE_MISSING"
-    return _uie_gap_reason(key, raw_results, parsed, empty)
+    return _uie_gap_reason(key, raw_results, parsed, empty, grouped or {})
 
 
 def _aggregate_vlm_reason(reasons: list[str]) -> str:
@@ -816,13 +896,20 @@ def _aggregate_vlm_reason(reasons: list[str]) -> str:
     return "UIE_GAP"
 
 
-def _uie_gap_reason(key: str, raw_results: list[dict], parsed: list[dict], empty: bool) -> str:
+def _uie_gap_reason(key: str, raw_results: list[dict], parsed: list[dict], empty: bool, grouped: dict | None = None) -> str:
     if empty:
         return "UIE_EMPTY"
     raw = [item for item in raw_results if item.get("key") == key]
     if not raw:
         return "UIE_FIELD_MISSING"
     if not parsed:
+        texts = {item.get("text") for item in raw}
+        moved = [
+            item for item in (grouped or {}).get("shelf_life") or []
+            if item.get("value_raw") in texts and item.get("role_basis") == "OBSERVATION_SHELF_LIFE"
+        ]
+        if key == "expiry_date" and moved:
+            return "UIE_FIELD_MISSING"
         return "UIE_OFFSET_INVALID"
     scores = []
     ocr_scores = []
@@ -839,6 +926,9 @@ def _uie_gap_reason(key: str, raw_results: list[dict], parsed: list[dict], empty
         return "BELOW_THRESHOLD"
     if ocr_scores and max(ocr_scores) < 0.75:
         return "BELOW_THRESHOLD"
+    for code in ("UNIT_MISSING", "FORMAT_INVALID", "FIELD_ROLE_UNCONFIRMED", "UIE_SCORE_MISSING"):
+        if any(item.get("reject_reason") == code for item in parsed):
+            return code
     return "FIELD_ROLE_UNCONFIRMED"
 
 
@@ -902,3 +992,518 @@ def line_image_box(polygon: list, pad: int = 4) -> tuple[int, int, int, int] | N
     xs = [p[0] for p in polygon]
     ys = [p[1] for p in polygon]
     return int(min(xs) - pad), int(min(ys) - pad), int(max(xs) + pad), int(max(ys) + pad)
+
+
+_INPUT_BASIS = {
+    "ANCHOR_SAME_LINE",
+    "ANCHOR_NEXT_LINE",
+    "UIE_ROLE_CONFIRMED",
+    "PARSEQ_REREAD",
+    "OCR_REGION_REREAD",
+    "LAYOUT_CONTEXT",
+}
+
+
+def _role_names(role: dict) -> list[str]:
+    names = list(role.get("aliases") or [])
+    for item in role.get("ambiguous_aliases") or []:
+        text = item.get("text")
+        if text and text not in names:
+            names.append(text)
+    return names
+
+
+def _compile_phrases(rules: dict) -> list[tuple]:
+    rows = []
+    for role in rules.get("roles") or []:
+        for phrase in _role_names(role):
+            rows.append((phrase, role["key"], role["kind"]))
+    rows.sort(key=lambda item: len(item[0]), reverse=True)
+    return rows
+
+
+def _phrases_for(rules: dict | None = None) -> list[tuple]:
+    rules = rules or active_rules()
+    digest = rules.get("digest")
+    if digest and digest == _INSTALLED.get("digest"):
+        return _PHRASES
+    return _compile_phrases(rules)
+
+
+def phrase_rows() -> list[tuple]:
+    return list(_phrases_for())
+
+
+def _install(rules: dict) -> None:
+    ANCHOR_SPECS[:] = [(role["key"], role["kind"], _role_names(role)) for role in rules["roles"]]
+    _PHRASES[:] = _compile_phrases(rules)
+    _INSTALLED["digest"] = rules.get("digest")
+
+
+def _unit_alt(texts: list[str]) -> str:
+    parts = []
+    for text in sorted(texts, key=len, reverse=True):
+        escaped = re.escape(text)
+        if re.fullmatch(r"[A-Za-z]", text):
+            parts.append(f"(?<![A-Za-z]){escaped}(?![A-Za-z])")
+        else:
+            parts.append(escaped)
+    return "(?:" + "|".join(parts) + ")" if parts else "(?!)"
+
+
+def _mass_units() -> list[dict]:
+    return list(active_rules()["units"]["mass"])
+
+
+def _mass_pattern():
+    units = sorted(_mass_units(), key=lambda item: len(item["text"]), reverse=True)
+    body = "|".join(re.escape(item["text"]) for item in units)
+    return re.compile(rf"(\d+(?:\.\d+)?)\s*(?:{body})", re.I)
+
+
+def _has_quantity(text: str, kind: str) -> bool:
+    units = active_rules()["units"].get(kind) or []
+    if not text or not units:
+        return False
+    pattern = re.compile(rf"(\d+(?:\.\d+)?)\s*{_unit_alt(list(units))}", re.I)
+    return pattern.search(fold_width(text)) is not None
+
+
+def _single_mass_unit(text: str) -> str | None:
+    folded = fold_width(text)
+    units = sorted(_mass_units(), key=lambda item: len(item["text"]), reverse=True)
+    found = []
+    for match in re.finditer(_unit_alt([item["text"] for item in units]), folded, re.I):
+        token = match.group(0)
+        for item in units:
+            if item["text"].lower() == token.lower():
+                found.append(item["canonical"])
+                break
+    if len(set(found)) == 1:
+        return found[0]
+    return None
+
+
+def _one_mass_reading(text: str) -> str | None:
+    folded = fold_width(text)
+    if not folded or _has_quantity(folded, "volume") or _has_quantity(folded, "count"):
+        return None
+    masses = list(_mass_pattern().finditer(folded))
+    numbers = re.findall(r"\d+(?:\.\d+)?", folded)
+    if len(masses) == 1 and len(numbers) == 1:
+        return norm_weight(masses[0].group(0))
+    if not masses and len(numbers) == 1:
+        unit = _single_mass_unit(folded)
+        if unit:
+            return norm_weight(numbers[0] + unit)
+    return None
+
+
+def _lone_mass_unit(raw: str) -> str | None:
+    text = re.sub(r"[\s:：()（）]", "", fold_width(raw))
+    if not text:
+        return None
+    for item in _mass_units():
+        if text.lower() == item["text"].lower():
+            return item["canonical"]
+    return None
+
+
+def _hint_only(raw: str) -> bool:
+    text = fold_width(raw)
+    return bool(text) and text in set(active_rules().get("organization_hints") or [])
+
+
+def _policy(rules: dict | None = None) -> dict:
+    return (rules or active_rules()).get("date_policy") or {}
+
+
+def _duration_match(compact: str, policy: dict):
+    units = sorted(policy.get("duration_units") or [], key=lambda item: len(item["text"]), reverse=True)
+    for item in units:
+        match = re.search(rf"(\d+){re.escape(item['text'])}", compact)
+        if match:
+            return int(match.group(1)), item["unit"], match.group(0)
+    return None
+
+
+def _duration_token(raw: str) -> bool:
+    compact = re.sub(r"\s+", "", fold_width(raw))
+    return _duration_match(compact, _policy()) is not None
+
+
+def parse_shelf_life(raw: str, rules: dict | None = None) -> dict:
+    """把保质期原文收成整数天、月或年。模糊词、区间和其他起算点不换算。"""
+    rules = rules or active_rules()
+    policy = _policy(rules)
+    text = fold_width(raw)
+    compact = re.sub(r"\s+", "", text)
+    if not compact:
+        return {"status": "rejected", "reason": "AMBIGUOUS_DURATION", "raw": text}
+    found = _duration_match(compact, policy)
+    for token in sorted(policy.get("other_starts") or [], key=len, reverse=True):
+        if token and token in compact:
+            return {
+                "status": "rejected",
+                "reason": "START_UNCONFIRMED",
+                "raw": text,
+                "count": found[0] if found else None,
+                "unit": found[1] if found else None,
+            }
+    if re.search(r"约|左右|以上|以下|~|～|至", compact):
+        return {"status": "rejected", "reason": "AMBIGUOUS_DURATION", "raw": text}
+    if not found:
+        return {"status": "rejected", "reason": "AMBIGUOUS_DURATION", "raw": text}
+    count, unit, token = found
+    leftover = re.sub(r"[：:，,。；;（）()]", "", compact.replace(token, "", 1))
+    if leftover:
+        return {"status": "rejected", "reason": "AMBIGUOUS_DURATION", "raw": text}
+    return {"status": "ok", "count": count, "unit": unit, "raw": text}
+
+
+def _shift_months(year: int, month: int, day: int, months: int) -> date:
+    index = year * 12 + (month - 1) + months
+    year, month_index = divmod(index, 12)
+    month = month_index + 1
+    last = calendar.monthrange(year, month)[1]
+    return date(year, month, min(day, last))
+
+
+def add_period(iso_date: str, count: int, unit: str, policy: dict) -> str | None:
+    """按配置的端点口径做日历加法。目标月没有同一日时取月末。"""
+    parsed = norm_date(iso_date)
+    if not parsed or not isinstance(count, int) or count < 0:
+        return None
+    year, month, day = (int(part) for part in parsed.split("-"))
+    if unit == "day":
+        base = date(year, month, day) + timedelta(days=count)
+    elif unit == "month":
+        base = _shift_months(year, month, day, count)
+    elif unit == "year":
+        base = _shift_months(year, month, day, count * 12)
+    else:
+        return None
+    if policy.get("subtract_day"):
+        base -= timedelta(days=1)
+    return base.isoformat()
+
+
+def _confirm_span_role(key: str, content: str, start: int, end: int) -> str:
+    """值必须落在同字段锚词后面，并且没有跨进下一个字段。"""
+    anchors = _find_anchors(content)
+    line_start = content.rfind("\n", 0, start) + 1
+    same = [item for item in anchors if line_start <= item["start"] and item["end"] <= start]
+    owner = max(same, key=lambda item: item["start"]) if same else None
+    if owner is None and line_start:
+        prev_end = line_start - 1
+        prev_start = content.rfind("\n", 0, prev_end) + 1 if prev_end > 0 else 0
+        previous = [item for item in anchors if prev_start <= item["start"] < line_start]
+        if previous and not any(line_start <= item["start"] < start for item in anchors):
+            owner = max(previous, key=lambda item: item["start"])
+    if owner is None or any(start < item["start"] < end for item in anchors):
+        return "UIE_SPAN"
+    if owner["key"] == key and owner["kind"] == "field":
+        return "UIE_ROLE_CONFIRMED"
+    return "UIE_SPAN"
+
+
+def _header_before(content: str, start: int) -> str:
+    line_start = content.rfind("\n", 0, start) + 1
+    prefix = content[line_start:start]
+    if _find_anchors(prefix) or _single_mass_unit(prefix):
+        return prefix
+    if not line_start:
+        return prefix
+    prev_end = line_start - 1
+    prev_start = content.rfind("\n", 0, prev_end) + 1 if prev_end > 0 else 0
+    return content[prev_start:prev_end]
+
+
+def _batch_anchor_re():
+    role = next(item for item in active_rules()["roles"] if item["key"] == "batch_no")
+    parts = [re.escape(alias) for alias in role["aliases"] if alias]
+    return re.compile("(?:" + "|".join(parts) + ")", re.I)
+
+
+def mentions_role(text: str, key: str) -> bool:
+    folded = fold_width(text).casefold()
+    role = next((item for item in active_rules()["roles"] if item["key"] == key), None)
+    if not role:
+        return False
+    return any(name and name.casefold() in folded for name in _role_names(role))
+
+
+def select_uie_prompts(blocks: list[dict]) -> list[dict]:
+    """每个字段只带一个提示词。只命中一个别名时用那个别名，多个或没有时回到标准词。"""
+    content, _char_map = serialize_ocr(blocks)
+    by_key = {role["key"]: role for role in active_rules()["roles"]}
+    prompts = []
+    for key in FIELD_KEYS:
+        role = by_key[key]
+        hits = [alias for alias in _role_names(role) if find_gapped_phrase(content, alias)]
+        distinct = list(dict.fromkeys(hits))
+        text = distinct[0] if len(distinct) == 1 else role["prompt"]
+        prompts.append({"key": key, "text": text})
+    return prompts
+
+
+def _single_reliable_ocr(items: list[dict]) -> list[dict]:
+    usable = []
+    for item in items:
+        if item.get("role_basis") not in {"ANCHOR_SAME_LINE", "ANCHOR_NEXT_LINE"} or not item.get("value"):
+            continue
+        try:
+            if float(item.get("ocr_score") or 0) < 0.75:
+                continue
+        except (TypeError, ValueError):
+            continue
+        usable.append(item)
+    if len({item.get("value") for item in usable}) != 1:
+        return []
+    return usable
+
+
+def reliable_rule_candidates(blocks: list[dict], label_bounds, engine: str = "PaddleOCR") -> list[dict]:
+    found = extract_fields(blocks, engine=engine, label_bounds=label_bounds or (0, 0, 1, 1))
+    grouped: dict[str, list[dict]] = {}
+    for cand in found:
+        grouped.setdefault(cand.get("key"), []).append(cand)
+    kept = []
+    for key in FIELD_KEYS:
+        for item in _single_reliable_ocr(grouped.get(key) or []):
+            copied = dict(item)
+            copied["source_kind"] = "OCR_RULE"
+            kept.append(copied)
+    return kept
+
+
+def observation_candidates(blocks: list[dict], label_bounds, engine: str = "PaddleOCR") -> list[dict]:
+    found = extract_fields(blocks, engine=engine, label_bounds=label_bounds or (0, 0, 1, 1))
+    return [
+        dict(item)
+        for item in found
+        if str(item.get("role_basis") or "").startswith("OBSERVATION") and item.get("value_raw")
+    ]
+
+
+def _usable_value(cand: dict, key: str) -> bool:
+    return cand.get("key") == key and bool(cand.get("value")) and cand.get("role_basis") in _INPUT_BASIS
+
+
+def _is_shelf(cand: dict) -> bool:
+    return cand.get("key") == "shelf_life" and bool(cand.get("value_raw") or cand.get("value"))
+
+
+def _score_of(*items) -> float:
+    scores = []
+    for item in items:
+        for attr in ("ocr_score", "engine_score"):
+            try:
+                number = float(item.get(attr))
+            except (TypeError, ValueError):
+                continue
+            if number > 0:
+                scores.append(number)
+    return min(scores) if scores else 0.75
+
+
+def _computed_candidate(value: str, production: dict, shelf: dict, derivation: dict, adoptable: bool) -> dict:
+    score = _score_of(production, shelf)
+    blocks = []
+    evidence = []
+    for item in (production, shelf):
+        for block_id in item.get("block_ids") or []:
+            if block_id not in blocks:
+                blocks.append(block_id)
+        for evid in item.get("evidence_ids") or []:
+            if evid not in evidence:
+                evidence.append(evid)
+    return {
+        "key": "expiry_date",
+        "value_raw": value,
+        "value": value if adoptable else None,
+        "engine": "rule-kie",
+        "engine_score": score,
+        "ocr_score": score,
+        "role_basis": "EXPIRY_COMPUTED" if adoptable else "DATE_POLICY_UNCONFIRMED",
+        "polygon_raw": production.get("polygon_raw") or shelf.get("polygon_raw"),
+        "block_ids": blocks,
+        "spans": list(production.get("spans") or []) + list(shelf.get("spans") or []),
+        "evidence_ids": evidence,
+        "derivation": derivation,
+        "source_kind": "COMPUTED",
+    }
+
+
+def _pending_expiry(reason: str, source: dict | None, parsed: dict | None = None) -> dict:
+    basis = reason if reason in {"START_UNCONFIRMED", "DATE_POLICY_UNCONFIRMED", "PRODUCTION_DATE_CONFLICT"} else "DATE_POLICY_UNCONFIRMED"
+    return {
+        "key": "expiry_date",
+        "value_raw": (source or {}).get("value_raw"),
+        "value": None,
+        "engine": "rule-kie",
+        "engine_score": 0,
+        "ocr_score": 0,
+        "role_basis": basis,
+        "reject_reason": reason,
+        "polygon_raw": (source or {}).get("polygon_raw"),
+        "block_ids": list((source or {}).get("block_ids") or []),
+        "derivation": {"reason": reason, "shelf_life_raw": (parsed or {}).get("raw"), "rules_version": active_rules().get("rules_version")},
+        "source_kind": "COMPUTED",
+    }
+
+
+def project_expiry(candidates: list[dict], rules: dict | None = None) -> tuple[dict | None, str]:
+    """用同一标签上的生产日期和保质期推算失效日期。口径未确认时只留线索。"""
+    rules = rules or active_rules()
+    policy = _policy(rules)
+    productions = [item for item in candidates if _usable_value(item, "production_date")]
+    directs = [item for item in candidates if _usable_value(item, "expiry_date")]
+    shelves = []
+    for cand in candidates:
+        if not _is_shelf(cand):
+            continue
+        shelves.append((cand, parse_shelf_life(cand.get("value_raw") or cand.get("value") or "", rules)))
+    prod_values = {item["value"] for item in productions}
+    if len(prod_values) > 1:
+        return _pending_expiry("PRODUCTION_DATE_CONFLICT", productions[0]), "clue"
+    ready = [(cand, parsed) for cand, parsed in shelves if parsed.get("status") == "ok"]
+    blocked = [parsed for _cand, parsed in shelves if parsed.get("reason") == "START_UNCONFIRMED"]
+    if blocked and not ready:
+        return _pending_expiry("START_UNCONFIRMED", shelves[0][0], shelves[0][1]), "clue"
+    kinds = {(parsed["count"], parsed["unit"]) for _cand, parsed in ready}
+    if len(prod_values) != 1 or len(kinds) != 1:
+        return None, "none"
+    if policy.get("default_start") != "production_date":
+        return _pending_expiry("START_UNCONFIRMED", ready[0][0], ready[0][1]), "clue"
+    count, unit = next(iter(kinds))
+    computed = add_period(next(iter(prod_values)), count, unit, policy)
+    if not computed:
+        return None, "none"
+    production = productions[0]
+    shelf = ready[0][0]
+    derivation = {
+        "method": "calendar_add",
+        "endpoint": policy.get("endpoint"),
+        "subtract_day": bool(policy.get("subtract_day")),
+        "production_date": production.get("value"),
+        "shelf_life_raw": shelf.get("value_raw"),
+        "count": count,
+        "unit": unit,
+        "computed": computed,
+        "rules_version": rules.get("rules_version"),
+        "rules_digest": rules.get("digest"),
+    }
+    direct_values = {item["value"] for item in directs}
+    if direct_values and computed not in direct_values:
+        if policy.get("confirmed"):
+            return _computed_candidate(computed, production, shelf, derivation, True), "conflict"
+        return _computed_candidate(computed, production, shelf, derivation, False), "clue"
+    if direct_values:
+        return _computed_candidate(computed, production, shelf, derivation, True), "support"
+    if not policy.get("confirmed"):
+        return _computed_candidate(computed, production, shelf, derivation, False), "clue"
+    return _computed_candidate(computed, production, shelf, derivation, True), "adopted"
+
+
+def _mark_source(sources: list[dict], scores: list[dict], key: str, source: str, status: str, reason, fallback) -> None:
+    for item in sources:
+        if item.get("key") == key:
+            item["source"] = source
+            item["fallback_reason"] = fallback
+    for item in scores:
+        if item.get("key") == key:
+            item["status"] = status
+            item["reason"] = reason
+            return
+    scores.append({"key": key, "probability": None, "status": status, "reason": reason})
+
+
+def _gap_reason(sources: list[dict], gaps: list[str]) -> str | None:
+    by_key = {item.get("key"): item for item in sources}
+    reasons = [(by_key.get(key) or {}).get("fallback_reason") for key in gaps]
+    reasons = [item for item in reasons if item]
+    if not gaps:
+        return None
+    return _aggregate_vlm_reason(reasons) if reasons else "UIE_GAP"
+
+
+def _ready_shelf(candidates: list[dict]) -> bool:
+    return any(_is_shelf(item) and parse_shelf_life(item.get("value_raw") or "").get("status") == "ok" for item in candidates)
+
+
+def _append_projection(kept, added, status, sources, scores, gaps):
+    if not added:
+        return gaps
+    kept.append(added)
+    if status == "adopted":
+        gaps = [key for key in gaps if key != "expiry_date"]
+        _mark_source(sources, scores, "expiry_date", "COMPUTED", "PASS", None, None)
+    elif status == "conflict":
+        if "expiry_date" not in gaps:
+            gaps.append("expiry_date")
+        _mark_source(sources, scores, "expiry_date", "NONE", "FAIL", "EXPIRY_DATE_CONFLICT", "EXPIRY_DATE_CONFLICT")
+    return gaps
+
+
+def finish_field_route(uie_candidates, raw_results, targets, blocks, label_bounds):
+    """UIE 候选、可靠 OCR 和保质期换算合成这一轮字段。"""
+    observed = observation_candidates(blocks, label_bounds)
+    kept, sources, gaps, _reason, scores = plan_uie_followup(
+        uie_candidates,
+        raw_results,
+        targets,
+        reliable_rule_candidates(blocks, label_bounds),
+    )
+    added, status = project_expiry(list(kept) + observed)
+    gaps = _append_projection(kept, added, status, sources, scores, gaps)
+    internal = ["shelf_life"] if "expiry_date" in gaps and not _ready_shelf(list(kept) + observed) else []
+    seen = {(item.get("key"), item.get("value_raw"), item.get("role_basis")) for item in kept}
+    for item in observed:
+        mark = (item.get("key"), item.get("value_raw"), item.get("role_basis"))
+        if mark not in seen:
+            kept.append(item)
+    return kept, sources, gaps, _gap_reason(sources, gaps), scores, internal
+
+
+def finish_vlm_entry(targets, blocks, label_bounds):
+    """未进 UIE 时，先收可靠 OCR，再决定这一次补证还缺什么。"""
+    observed = observation_candidates(blocks, label_bounds)
+    kept = reliable_rule_candidates(blocks, label_bounds)
+    have = {item["key"] for item in kept if item.get("value")}
+    gaps = [key for key in targets if key not in have]
+    sources = []
+    for key in FIELD_KEYS:
+        if key in have:
+            sources.append({"key": key, "source": "OCR", "fallback_reason": None})
+        else:
+            sources.append({"key": key, "source": "NONE", "fallback_reason": "GATE_FAILED" if key in gaps else None})
+    added, status = project_expiry(list(kept) + observed)
+    gaps = _append_projection(kept, added, status, sources, [], gaps)
+    internal = ["shelf_life"] if "expiry_date" in gaps and not _ready_shelf(list(kept) + observed) else []
+    for item in observed:
+        mark = (item.get("key"), item.get("value_raw"), item.get("role_basis"))
+        if mark not in {(row.get("key"), row.get("value_raw"), row.get("role_basis")) for row in kept}:
+            kept.append(item)
+    return kept, gaps, internal, sources
+
+
+def rebuild_expiry(candidates: list[dict], rules: dict | None = None) -> list[dict]:
+    """每次裁定都从本轮候选重算，不沿用上一次推算。"""
+    rules = rules or active_rules()
+    dropped = {"EXPIRY_COMPUTED", "DATE_POLICY_UNCONFIRMED", "START_UNCONFIRMED", "PRODUCTION_DATE_CONFLICT"}
+    base = [item for item in candidates if item.get("role_basis") not in dropped and item.get("source_kind") != "COMPUTED"]
+    added, _status = project_expiry(base, rules)
+    if added:
+        base.append(added)
+    return base
+
+
+def _install_current() -> None:
+    from mie.semantics import current, subscribe
+
+    subscribe(_install)
+    _install(current())
+
+
+_install_current()

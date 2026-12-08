@@ -69,6 +69,9 @@ class ReviewIn(BaseModel):
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     settings.ensure_dirs()
+    from mie.semantics import reload as reload_semantics
+
+    reload_semantics(settings.field_semantics)
     db = Database(settings.db_path)
     db.migrate()
     app = FastAPI(title="MIE 2.0 Demo", default_response_class=_UTF8JSON)
@@ -109,7 +112,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "parseq": engines.parseq.backend,
             "parseq_base_url": settings.parseq_base_url,
             "stages": STAGE_CATALOG,
+            "field_semantics": _semantics_status(),
         }
+
+    @app.post("/v1/admin/field-semantics/reload")
+    def reload_field_semantics():
+        from mie.semantics import SemanticsError, reload
+
+        try:
+            loaded = reload(app.state.settings.field_semantics)
+        except SemanticsError as exc:
+            raise ApiError(400, "FIELD_SEMANTICS_INVALID", str(exc)) from exc
+        return loaded
 
     @app.post("/v1/tasks")
     async def create_task(request: Request):
@@ -488,6 +502,21 @@ def _original_bytes(value: str) -> bytes:
 
 def _suffix(mime: str) -> str:
     return ".png" if mime == "image/png" else ".jpg"
+
+
+def _semantics_status() -> dict:
+    from mie.semantics import SemanticsError, current
+
+    try:
+        rules = current()
+    except SemanticsError as exc:
+        return {"status": "INVALID", "reason": str(exc)}
+    return {
+        "status": "OK",
+        "schema_version": rules.get("schema_version"),
+        "rules_version": rules.get("rules_version"),
+        "digest": rules.get("digest"),
+    }
 
 
 def _vlm_ready(settings) -> str:

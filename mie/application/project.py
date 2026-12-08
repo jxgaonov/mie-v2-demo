@@ -179,6 +179,11 @@ def _supplier_fields(fields: dict, blocks: dict, width, height) -> tuple[list[di
             }
             if field.get("evidence_ids"):
                 item["evidence_ids"] = field["evidence_ids"]
+            if field.get("value_raw"):
+                item["value_raw"] = field["value_raw"]
+            derived = _derivation(field)
+            if derived:
+                item["derivation"] = derived
             info.append(item)
             continue
         if reason and reason != "NOT_FOUND":
@@ -187,6 +192,13 @@ def _supplier_fields(fields: dict, blocks: dict, width, height) -> tuple[list[di
             continue
         missing.append(key)
     return info, missing
+
+
+def _derivation(field: dict) -> dict | None:
+    for cand in field.get("candidates") or []:
+        if cand.get("derivation"):
+            return cand["derivation"]
+    return None
 
 
 def text_regions_of(field: dict, blocks: dict, width, height) -> list:

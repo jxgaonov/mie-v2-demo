@@ -85,6 +85,7 @@ class Settings:
     ocr_signature: str = ""
     uie_base_url: str = ""
     parseq_base_url: str = ""
+    field_semantics: Path = field(default_factory=lambda: PROJECT_ROOT / "config" / "field_semantics.json")
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -142,6 +143,7 @@ class Settings:
             ocr_signature=os.environ.get("MIE_OCR_SIGNATURE", ""),
             uie_base_url=os.environ.get("MIE_UIE_BASE_URL", ""),
             parseq_base_url=os.environ.get("MIE_PARSEQ_BASE_URL", ""),
+            field_semantics=Path(os.environ.get("MIE_FIELD_SEMANTICS", PROJECT_ROOT / "config" / "field_semantics.json")),
         )
 
     def detector_pair(self) -> tuple[Path, Path]:

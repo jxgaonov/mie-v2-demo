@@ -8,20 +8,24 @@ import re
 from mie.adapters.vlm_prompt import acceptance_of
 from mie.domain.common import warning
 from mie.imaging.geometry import apply_polygon, point_in_polygon, polygon_area, polygon_bounds, self_intersects
-from mie.recognition import ANCHOR_SPECS, fold_width, norm_batch, norm_date, norm_name, norm_weight
+from mie.recognition import fold_width, norm_batch, norm_date, norm_name, norm_weight, phrase_rows, rules_scope
 
 _TOKEN_CHAR = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/-")
-_ANCHORS = sorted(
-    ((fold_width(phrase), key, kind) for key, kind, phrases in ANCHOR_SPECS for phrase in phrases),
-    key=lambda item: len(item[0]),
-    reverse=True,
-)
+
+
+def _anchors():
+    return sorted(
+        ((fold_width(phrase), key, kind) for phrase, key, kind in phrase_rows()),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
 
 
 def accept_vlm_fields(fields: list, spec: dict) -> tuple[list[dict], list[dict]]:
-    if acceptance_of(spec) == "strict":
-        return _accept_strict(fields, spec)
-    return _accept_legacy(fields, spec)
+    with rules_scope((spec or {}).get("field_semantics")):
+        if acceptance_of(spec) == "strict":
+            return _accept_strict(fields, spec)
+        return _accept_legacy(fields, spec)
 
 
 def local_role(key: str, text: str, value: str, *, layout_value: str | None = None) -> str | None:
@@ -286,6 +290,11 @@ def _format_ok(key: str, value: str) -> bool:
         return norm_date(value) is not None
     if key == "net_weight":
         return norm_weight(value) is not None
+    if key == "shelf_life":
+        from mie.recognition import parse_shelf_life
+
+        parsed = parse_shelf_life(value)
+        return parsed.get("count") is not None
     if key in {"material_name", "supplier"}:
         return bool(norm_name(value))
     return bool(fold_width(value))
@@ -470,9 +479,9 @@ def _layout_value(spec: dict, key: str, value: str) -> str | None:
 
 def _role_at(key: str, folded: str, start: int) -> str | None:
     same, previous = _nearest_anchor(folded, start)
-    if same and same[0] == key and same[1] == "field":
+    if same and same[0] == key and same[1] in {"field", "observation"}:
         return "ANCHOR_SAME_LINE"
-    if same is None and previous and previous[0] == key and previous[1] == "field":
+    if same is None and previous and previous[0] == key and previous[1] in {"field", "observation"}:
         return "ANCHOR_NEXT_LINE"
     return None
 
@@ -491,7 +500,7 @@ def _rightmost(segment: str, offset: int):
 
     occupied = [False] * (len(segment) + 1)
     found = []
-    for phrase, key, kind in _ANCHORS:
+    for phrase, key, kind in _anchors():
         if not phrase:
             continue
         for start, end in find_gapped_phrase(segment, phrase):

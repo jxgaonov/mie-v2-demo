@@ -26,14 +26,10 @@ CLASS_PROFILES = {
         "accept": {"supplier": "supplier", "stk": "tpx", "ppr": "tpx", "tpx": "tpx"},
     },
 }
-FIELD_PROMPTS = {
-    "material_name": "产品名称",
-    "batch_no": "批次号",
-    "production_date": "生产日期",
-    "expiry_date": "有效期",
-    "net_weight": "净重",
-    "supplier": "供应商",
-}
+def _field_prompt(key: str) -> str:
+    from mie.semantics import standard_prompt
+
+    return standard_prompt(key)
 _SKIP_FIELD = {"UNREADABLE", "ABSENT", "ROLE_UNCERTAIN", "NOT_ANNOTATED", "AMBIGUOUS"}
 _LAYOUT_SUPPORT = {"SUPPORTED": 1, "UNSUPPORTED": 0}
 _STRUCTURE_REVIEW = {"VISIBLE_COMPLETE": 1, "INCOMPLETE": 0, "OCR_GAP": 0, "TRUNCATED": 0}
@@ -640,7 +636,7 @@ def _uie_rows(sample: dict, ocr_index: dict | None = None) -> list[dict]:
                 continue
             rows.append({
                 "content": content,
-                "prompt": FIELD_PROMPTS[key],
+                "prompt": _field_prompt(key),
                 "result_list": [{"text": value, "start": start, "end": end}],
                 "sample_id": sample.get("sample_id"),
                 "instance_id": inst.get("instance_id"),

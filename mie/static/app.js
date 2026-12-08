@@ -437,6 +437,18 @@ const FIELD_REASON = {
   BATCH_EVIDENCE_CONFLICT: "批次读数冲突",
   DIAGNOSTIC_BACKGROUND: "背景行",
   VLM_UNVERIFIED: "补读尚未验证",
+  UNIT_MISSING: "单位缺失",
+  DATE_POLICY_UNCONFIRMED: "日期口径未确认",
+  START_UNCONFIRMED: "起算条件不明",
+  PRODUCTION_DATE_CONFLICT: "生产日期冲突",
+  AMBIGUOUS_DURATION: "保质期无法换算",
+  EXPIRY_DATE_CONFLICT: "直读与推算冲突",
+  UIE_EMPTY: "UIE 无返回",
+  UIE_FIELD_MISSING: "UIE 缺字段",
+  UIE_OFFSET_INVALID: "原文位置对不上",
+  UIE_SCORE_MISSING: "UIE 分数缺失",
+  UIE_LOW_SCORE: "UIE 分数不足",
+  UIE_GAP: "UIE 需要补证",
 };
 
 const DECISION_LABEL = { ACCEPTED: "采纳", REJECTED: "拒绝", CONFLICT: "冲突" };
@@ -511,18 +523,31 @@ function fieldDecisions(labelId, field) {
   const match = (resolved[labelId] || []).find((item) => item.key === field.key);
   return (match?.candidates || [])
     .filter((item) => item.acceptance)
-    .map((item) => ({ value_raw: item.value_raw, acceptance: item.acceptance, reason: item.reason }));
+    .map((item) => ({
+      value_raw: item.value_raw,
+      acceptance: item.acceptance,
+      reason: item.reason,
+      source: item.engine || item.source,
+      role_basis: item.role_basis,
+      derivation: item.derivation,
+    }));
 }
 
 function decisionLines(labelId, field) {
   const decisions = fieldDecisions(labelId, field);
-  const notable = decisions.some((item) => item.acceptance && item.acceptance !== "ACCEPTED");
-  if (!notable) return "";
-  return decisions
+  if (!decisions.length && !(field.derivation && field.derivation.computed)) return "";
+  const calcOnly = !decisions.length
+    ? `<li class="fwarn">${esc(`推算 ${field.derivation.production_date || ""} + ${field.derivation.shelf_life_raw || ""} → ${field.derivation.computed}`)}</li>`
+    : "";
+  return calcOnly + decisions
     .map((item) => {
       const label = DECISION_LABEL[item.acceptance] || item.acceptance || "";
-      const why = item.acceptance === "ACCEPTED" || !item.reason ? "" : ` · ${item.reason}`;
-      return `<li class="fwarn">${esc(item.value_raw || "—")} · ${esc(label + why)}</li>`;
+      const why = item.reason ? ` · ${reasonText(item.reason)}` : "";
+      const via = [item.source, item.role_basis].filter(Boolean).join(" / ");
+      const calc = item.derivation && item.derivation.computed
+        ? ` · 推算 ${item.derivation.production_date || ""} + ${item.derivation.shelf_life_raw || ""} → ${item.derivation.computed}`
+        : "";
+      return `<li class="fwarn">${esc(item.value_raw || "—")} · ${esc(label)}${via ? ` · ${esc(via)}` : ""}${esc(why)}${esc(calc)}</li>`;
     })
     .join("");
 }
@@ -754,6 +779,7 @@ function layoutRows() {
       const localOcr = plan?.local_ocr_ms == null ? "—" : `${plan.local_ocr_ms} ms`;
       return `<h2 class="sub">${esc(item.raw_image_id || "")} · ${esc(item.label_id || "")}</h2>${rows([
         ["路径", ENTRY_LABEL[route.entry] || route.entry || "—"],
+        ["规则", esc(route.rules_version || "—")],
         ["提示词", esc(plan?.prompt_version || "—")],
         ["触发", reasonText(trigger)],
         ["请求字段", supplement],

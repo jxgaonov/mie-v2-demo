@@ -37,6 +37,7 @@ FIELD_DEFINITIONS = {
     "expiry_date": "标签明确印出的失效日期、有效期至或 EXP。保质期如 12 个月属于时长，省略该字段。",
     "net_weight": "明确表示净重的质量值，保留质量单位。净含量只有在标签以质量单位明确表示净含量时才可作为候选。排除毛重、一般称重、容量和件数。最终单位支持取决于现有归一化代码，新增单位须有独立用例。",
     "supplier": "供应商或供货商角色对应的完整名称。生产商、制造商、委托方或孤立公司名缺少供应商角色证据时省略。",
+    "shelf_life": "标签印出的保质期时长，例如 18 个月、12个月、3 年或 30 天。保留原文，不要换算成失效日期。开封后、到货后等其他起算也要原样填写。",
 }
 
 
@@ -63,7 +64,7 @@ def acceptance_of(spec: dict | None) -> str:
 
 def build_vlm_prompt(spec: dict) -> dict:
     version = prompt_version_of(spec)
-    requested = [key for key in spec.get("requested_fields") or [] if key in FIELD_DEFINITIONS]
+    requested = [key for key in spec.get("requested_fields") or [] if key in FIELD_DEFINITIONS or key == "shelf_life"]
     if version == LEGACY_VERSION:
         return {
             "prompt_version": version,
