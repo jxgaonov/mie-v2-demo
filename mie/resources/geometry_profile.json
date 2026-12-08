@@ -16,5 +16,15 @@
   "quad_area_ratio_max": 2.0,
   "quad_overlap_min": 0.7,
   "neutral_bgr": [114, 114, 114],
-  "min_safe_pixels": 64
+  "min_safe_pixels": 64,
+  "supplier_fragment_merge_enabled": true,
+  "supplier_fragment_iou_min": 0.15,
+  "supplier_fragment_contain_min": 0.85,
+  "supplier_fragment_overlap_min": 0.6,
+  "supplier_fragment_gap_px": 48,
+  "supplier_fragment_gap_height_ratio": 0.08,
+  "supplier_fragment_companion_overlap_min": 0.35,
+  "supplier_fragment_companion_height_ratio_max": 0.25,
+  "supplier_fragment_companion_gap_px": 400,
+  "supplier_fragment_companion_gap_ratio": 0.35
 }

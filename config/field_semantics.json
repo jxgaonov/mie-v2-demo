@@ -28,7 +28,7 @@
       "kind": "field",
       "prompt": "有效期",
       "value_type": "date",
-      "aliases": ["有效期至", "失效日期", "到期日期", "到期日", "EXP", "保质期到期日"],
+      "aliases": ["有效期至", "失效日期", "到期日期", "到期日", "EXP", "有效期", "保质期到期日"],
       "ambiguous_aliases": [
         {"text": "有效期", "when": "date", "else_key": "shelf_life", "else_when": "duration"}
       ]
@@ -39,7 +39,7 @@
       "prompt": "保质期",
       "value_type": "duration",
       "aliases": [
-        "保质期",
+        "保质期",        
         "保质期和贮存条件",
         "保质期及贮存条件",
         "Shelf-life and Storage condition",

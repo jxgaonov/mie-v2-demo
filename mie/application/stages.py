@@ -29,12 +29,16 @@ from mie.imaging.labels import (
     code_owner,
     code_retry_decision,
     mask_regions,
+    merge_supplier_fragments,
     occlusion_sets,
     rasterize_visible_mask,
     protocol_of,
     refine_boundary,
+    remap_code_owner_candidates,
     search_window,
+    supplier_full_image_fallback_allowed,
     warp_safe_roi,
+    warp_supplier_full_image,
 )
 from mie.imaging.quality import inspect_image, tiered_eligibility, tiered_work_first
 from mie.adapters.uie import UieUnavailable
@@ -432,7 +436,7 @@ def stage_crop(task, repo, engines, settings, budget_ms: int) -> dict:
     for image_result in detected.get("images") or []:
         candidates = image_result.get("candidates") or []
         skip_reason = image_result.get("skipped") or (None if candidates else "NO_CANDIDATES")
-        if skip_reason:
+        if skip_reason in {"RETAKE", "NO_WORK_IMAGE"}:
             image_timings.append(_crop_image_timing(image_result["raw_image_id"], skip_reason=skip_reason))
             continue
         span = time.perf_counter()
@@ -441,42 +445,60 @@ def stage_crop(task, repo, engines, settings, budget_ms: int) -> dict:
         bgr = load_bgr(repo.asset_path(raw_image["normalized_ref"], ".png"))
         raw_load_ms = elapsed_ms(loaded)
         sha = image_result.get("sha256") or raw_image["sha256"]
-        class_names = canonical_class_names(image_result.get("class_names") or _class_names(engines))
+        business = task["profile_snapshot"]["business"]
+        quality_status = quality.get(raw_image["raw_image_id"], {}).get("quality_status")
 
-        def read_window(cand, enhance, _bgr=bgr, _sha=sha, _image=raw_image):
-            window = search_window(cand["polygon_raw"], _image["width"], _image["height"], geometry)
-            if window is None:
-                return [], None, None
-            started = time.perf_counter()
-            reads = engines.codes.read(_bgr, _sha, window, enhance=enhance)
-            for read in reads:
-                read["read_pass"] = "retry" if enhance else "first"
-            return reads, window, elapsed_ms(started)
+        if skip_reason == "NO_CANDIDATES":
+            class_names = []
+            decided = []
+            image_codes = []
+            code_assign_ms = 0.0
+            masks = {}
+            occlusion_ms = 0.0
+        else:
+            class_names = canonical_class_names(image_result.get("class_names") or _class_names(engines))
 
-        resolved = time.perf_counter()
-        image_codes, decided = resolve_image_codes(
-            candidates,
-            read_window,
-            geometry,
-            protocols,
-            class_names=class_names,
-            protocol_version=protocol_version,
-            raw_image_id=raw_image["raw_image_id"],
-            image_index=raw_image["image_index"],
-            sha256=sha,
-            remaining_ms=lambda: budget_ms - (time.perf_counter() - stage_started) * 1000,
-        )
-        resolve_span = elapsed_ms(resolved)
+            def read_window(cand, enhance, _bgr=bgr, _sha=sha, _image=raw_image):
+                window = search_window(cand["polygon_raw"], _image["width"], _image["height"], geometry)
+                if window is None:
+                    return [], None, None
+                started = time.perf_counter()
+                reads = engines.codes.read(_bgr, _sha, window, enhance=enhance)
+                for read in reads:
+                    read["read_pass"] = "retry" if enhance else "first"
+                return reads, window, elapsed_ms(started)
+
+            resolved = time.perf_counter()
+            image_codes, decided = resolve_image_codes(
+                candidates,
+                read_window,
+                geometry,
+                protocols,
+                class_names=class_names,
+                protocol_version=protocol_version,
+                raw_image_id=raw_image["raw_image_id"],
+                image_index=raw_image["image_index"],
+                sha256=sha,
+                remaining_ms=lambda: budget_ms - (time.perf_counter() - stage_started) * 1000,
+            )
+            resolve_span = elapsed_ms(resolved)
+            read_total = _sum_ms(
+                value
+                for cand in decided
+                for value in ((cand.get("timings_ms") or {}).get("code_read_ms"), (cand.get("timings_ms") or {}).get("code_retry_ms"))
+            )
+            code_assign_ms = round(max(0.0, resolve_span - read_total), 3)
+            decided, supplier_remap = merge_supplier_fragments(
+                decided,
+                image_codes,
+                geometry,
+                image_height=int(raw_image["height"]),
+            )
+            remap_code_owner_candidates(image_codes, supplier_remap)
+            occluded = time.perf_counter()
+            masks = occlusion_sets(decided)
+            occlusion_ms = elapsed_ms(occluded)
         observations.extend(image_codes)
-        read_total = _sum_ms(
-            value
-            for cand in decided
-            for value in ((cand.get("timings_ms") or {}).get("code_read_ms"), (cand.get("timings_ms") or {}).get("code_retry_ms"))
-        )
-        code_assign_ms = round(max(0.0, resolve_span - read_total), 3)
-        occluded = time.perf_counter()
-        masks = occlusion_sets(decided)
-        occlusion_ms = elapsed_ms(occluded)
         for cand in decided:
             cand_timings = dict(cand.get("timings_ms") or {})
             cand_timings["scan_backend"] = scan_backend
@@ -521,6 +543,24 @@ def stage_crop(task, repo, engines, settings, budget_ms: int) -> dict:
                 traced = time.perf_counter()
                 visible = mask_regions(local["mask"], local["origin"])
                 regions_ms = elapsed_ms(traced)
+            supplier_crop_fallback = False
+            supplier_crop_fallback_reason = None
+            if warped.get("crop_status") != "READY" and cand.get("role") == "supplier":
+                if supplier_full_image_fallback_allowed(decided, task["profile_snapshot"]["business"]):
+                    supplier_crop_fallback_reason = warped.get("reason") or refined.get("geometry_reason") or "WINDOW_EMPTY"
+                    fb_started = time.perf_counter()
+                    fb = warp_supplier_full_image(bgr, int(raw_image["width"]), int(raw_image["height"]), geometry)
+                    cand_timings["crop_full_image_fallback_ms"] = elapsed_ms(fb_started)
+                    if fb.get("crop_status") == "READY":
+                        supplier_crop_fallback = True
+                        warped = fb
+                        polygon = fb["polygon_raw"]
+                        visible = fb.get("visible_regions") or []
+                        refined = {
+                            **refined,
+                            "geometry_source": fb.get("geometry_source") or "FULL_IMAGE",
+                            "geometry_reason": fb.get("geometry_reason") or "SUPPLIER_CROP_FALLBACK",
+                        }
             cand_timings.update({
                 "boundary_refine_ms": boundary_ms,
                 "mask_build_ms": mask_ms,
@@ -528,8 +568,12 @@ def stage_crop(task, repo, engines, settings, budget_ms: int) -> dict:
                 "visible_regions_ms": regions_ms,
                 "crop_method": warped.get("geometry_method"),
             })
+            role_evidence = list(cand.get("role_evidence") or [])
+            if supplier_crop_fallback and "FULL_IMAGE_FALLBACK" not in role_evidence:
+                role_evidence.append("FULL_IMAGE_FALLBACK")
             label = {
                 **cand,
+                "role_evidence": role_evidence,
                 "polygon_raw": polygon,
                 "geometry_source": refined.get("geometry_source") or "SAFE_RECT",
                 "geometry_reason": refined.get("geometry_reason"),
@@ -543,6 +587,9 @@ def stage_crop(task, repo, engines, settings, budget_ms: int) -> dict:
                 "ambiguous_regions": [{"outer": region, "holes": []} for region in extra["ambiguous"]],
                 "timings_ms": cand_timings,
             }
+            if supplier_crop_fallback:
+                label["supplier_crop_fallback"] = True
+                label["supplier_crop_fallback_reason"] = supplier_crop_fallback_reason
             if warped.get("crop_status") == "READY":
                 roi_stored = {}
                 mask_stored = {}
@@ -556,6 +603,18 @@ def stage_crop(task, repo, engines, settings, budget_ms: int) -> dict:
             else:
                 _blank_asset_timings(cand_timings)
             pending.append(label)
+        _append_supplier_full_image_if_needed(
+            pending,
+            bgr=bgr,
+            raw_image=raw_image,
+            decided=decided,
+            geometry=geometry,
+            business=business,
+            quality_status=quality_status,
+            task=task,
+            repo=repo,
+            scan_backend=scan_backend,
+        )
         image_timings.append(_crop_image_timing(
             raw_image["raw_image_id"],
             raw_load_ms=raw_load_ms,
@@ -764,7 +823,91 @@ _CROP_FAIL_TEXT = {
     "NO_CONTOUR": "没有找到外轮廓",
     "LOW_EDGE_SUPPORT": "边缘支撑不足",
     "QUAD_REJECTED": "轮廓未通过几何检查",
+    "NO_SUPPLIER_ROI": "未得到可用供应商标签",
 }
+
+
+def _image_has_ready_supplier(pending: list[dict], raw_image_id: str) -> bool:
+    return any(
+        item.get("raw_image_id") == raw_image_id
+        and item.get("role") == "supplier"
+        and item.get("crop_status") == "READY"
+        for item in pending
+    )
+
+
+def _append_supplier_full_image_if_needed(
+    pending: list[dict],
+    *,
+    bgr,
+    raw_image: dict,
+    decided: list[dict],
+    geometry: dict,
+    business: dict,
+    quality_status: str | None,
+    task: dict,
+    repo,
+    scan_backend: str,
+) -> None:
+    raw_image_id = raw_image["raw_image_id"]
+    if _image_has_ready_supplier(pending, raw_image_id):
+        return
+    if quality_status == "RETAKE":
+        return
+    if not supplier_full_image_fallback_allowed(decided, business):
+        return
+    fb_started = time.perf_counter()
+    fb = warp_supplier_full_image(bgr, int(raw_image["width"]), int(raw_image["height"]), geometry)
+    fb_ms = elapsed_ms(fb_started)
+    if fb.get("crop_status") != "READY":
+        return
+    cand_timings = {
+        "scan_backend": scan_backend,
+        "crop_full_image_fallback_ms": fb_ms,
+        "boundary_refine_ms": None,
+        "mask_build_ms": None,
+        "crop_warp_ms": fb_ms,
+        "visible_regions_ms": None,
+        "crop_method": fb.get("geometry_method"),
+    }
+    label = {
+        "candidate_id": f"C-{raw_image['image_index']}-supplier-full",
+        "role": "supplier",
+        "role_hint": "supplier",
+        "role_status": "CONFIRMED",
+        "role_evidence": ["FULL_IMAGE_FALLBACK", "NO_SUPPLIER_ROI"],
+        "score": 1.0,
+        "polygon_raw": fb["polygon_raw"],
+        "geometry_quality": "FULL_IMAGE",
+        "class_name": "supplier_full_image",
+        "raw_image_id": raw_image_id,
+        "image_index": raw_image["image_index"],
+        "sha256": raw_image["sha256"],
+        "quality_status": quality_status,
+        "geometry_source": fb.get("geometry_source") or "FULL_IMAGE",
+        "geometry_reason": fb.get("geometry_reason") or "SUPPLIER_CROP_FALLBACK",
+        "geometry_method": fb.get("geometry_method"),
+        "crop_status": "READY",
+        "crop_reason": None,
+        "mapping_error_px": fb.get("mapping_error_px"),
+        "visible_regions": fb.get("visible_regions") or [],
+        "occluded_regions": [],
+        "ambiguous_regions": [],
+        "supplier_crop_fallback": True,
+        "supplier_full_image_synthetic": True,
+        "supplier_crop_fallback_reason": "NO_SUPPLIER_ROI",
+        "timings_ms": cand_timings,
+    }
+    roi_stored = {}
+    mask_stored = {}
+    label["roi_ref"] = repo.store_image(fb["image"], task["caller_id"], roi_stored)
+    label["safe_mask_ref"] = repo.store_image(fb["mask"], task["caller_id"], mask_stored)
+    label["roi_size_px"] = fb["roi_size_px"]
+    label["raw_to_roi"] = fb["raw_to_roi"]
+    label["roi_to_raw"] = fb["roi_to_raw"]
+    _copy_asset_timings(cand_timings, roi_stored, "roi")
+    _copy_asset_timings(cand_timings, mask_stored, "mask")
+    pending.append(label)
 
 
 def _crop_warnings(labels: list[dict], unassigned: list[dict]) -> list[dict]:
@@ -781,7 +924,21 @@ def _crop_warnings(labels: list[dict], unassigned: list[dict]) -> list[dict]:
             candidate_id=item.get("candidate_id"),
         ))
     for item in labels:
-        if item.get("crop_status") != "READY":
+        if item.get("supplier_crop_fallback") and item.get("crop_status") == "READY":
+            prior = item.get("supplier_crop_fallback_reason") or "UNKNOWN"
+            detail = _CROP_FAIL_TEXT.get(prior, prior)
+            if item.get("supplier_full_image_synthetic"):
+                text = f"未得到可用供应商标签（{detail}），已改用整图识别"
+            else:
+                text = f"供应商标签裁剪失败（{detail}），已改用整图识别"
+            warnings.append(warning(
+                "SUPPLIER_FULL_IMAGE_FALLBACK",
+                text,
+                raw_image_id=item.get("raw_image_id"),
+                candidate_id=item.get("candidate_id"),
+                label_id=item.get("label_id"),
+            ))
+        elif item.get("crop_status") != "READY":
             reason = item.get("crop_reason") or item.get("geometry_reason") or "WINDOW_EMPTY"
             detail = _CROP_FAIL_TEXT.get(reason, reason)
             warnings.append(warning(
@@ -791,7 +948,7 @@ def _crop_warnings(labels: list[dict], unassigned: list[dict]) -> list[dict]:
                 candidate_id=item.get("candidate_id"),
                 label_id=item.get("label_id"),
             ))
-        elif item.get("geometry_reason"):
+        elif item.get("geometry_reason") and not item.get("supplier_crop_fallback"):
             warnings.append(warning(
                 item["geometry_reason"],
                 "沿边拟合未通过，已用检测框裁剪",

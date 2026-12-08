@@ -64,7 +64,6 @@ def project_response(task: dict, repo, *, run_mode: str, finalize_payload: dict 
             if trust == "cold_start":
                 row["recognition_trust"] = trust
                 row["human_review_required"] = True
-                row["recognition_disclaimer"] = "冷启动识别（未走版式/UIE），结果须人工复核，不得视为与实物标签完全一致。"
             supplier_labels.append(row)
     tpx = []
     for image in images:

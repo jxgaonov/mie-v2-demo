@@ -236,8 +236,14 @@ function cropCaption(item) {
     }[why] || why;
     return text ? `无法生成标签图 · ${text}` : "无法生成标签图";
   }
+  if (item.supplier_crop_fallback && item.crop_status === "READY") {
+    return "标签裁剪失败，已改用整图识别";
+  }
   if (item.geometry_reason && item.geometry_source === "SAFE_RECT" && item.crop_status === "READY") {
     return "检测框裁剪，可继续识别";
+  }
+  if (item.geometry_source === "FULL_IMAGE" && item.crop_status === "READY") {
+    return "整图识别";
   }
   if (!modern && item.geometry_source === "SAFE_RECT") return "回退";
   return "";
@@ -575,6 +581,7 @@ const ROUTE_TEXT = {
   EMPTY_OCR: "没有可用 OCR 文本",
   LARGE_OCCLUSION: "遮挡过大",
   ROI_UNAVAILABLE: "没有安全取证区域",
+  SUPPLIER_FULL_IMAGE_FALLBACK: "供应商标签已改用整图识别",
   IMAGE_RETAKE: "需要重拍",
   ACCEPTED: "已返回可核对字段",
   NONE: "无需补证",
@@ -641,12 +648,6 @@ function fieldBlocks() {
   const shown = groups.map((entry) => ({ entry, fields: displayFields(entry) }));
   const all = shown.flatMap((item) => item.fields);
   const read = all.filter((item) => item.value != null && item.value !== "").length;
-  const coldBanner = shown.some((item) => item.entry.human_review_required || item.entry.recognition_trust === "cold_start")
-    ? `<span class="note warn">${esc(
-        shown.find((item) => item.entry.recognition_disclaimer)?.entry.recognition_disclaimer ||
-          "冷启动识别结果须人工复核，不得视为与实物标签完全一致。",
-      )}</span>`
-    : "";
   const multi = groups.length > 1;
 
   const list = (entry, items) =>
@@ -670,7 +671,6 @@ function fieldBlocks() {
       .join("")}</ul>`;
 
   const body =
-    coldBanner +
     (multi
       ? shown.map((item) => `<div class="fgroup">${esc(item.entry.label_id || "标签")}</div>${list(item.entry, item.fields)}`).join("")
       : list(shown[0].entry, shown[0].fields));

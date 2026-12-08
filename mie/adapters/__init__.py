@@ -12,7 +12,7 @@ import numpy as np
 
 from mie.domain.common import elapsed_ms, new_id, sha256_bytes, utc_now, warning
 from mie.imaging.geometry import apply_polygon, invert_affine, letterbox_params, work_matrix
-from mie.imaging.labels import canonical_class_names, canonical_role
+from mie.imaging.labels import canonical_class_names, canonical_role, merge_supplier_detection_boxes
 
 
 class FixtureCatalog:
@@ -157,9 +157,22 @@ class Detector:
         except DetectorFault as exc:
             timings["skipped_reason"] = exc.code
             return [], [warning(exc.code, exc.message)], timings
+        if found:
+            found = merge_supplier_detection_boxes(found, self._geometry_profile(), image_height=int(raw_size[1]))
         timings["candidate_count"] = len(found)
         timings["provider"] = self._provider()
         return found, [], timings
+
+    def _geometry_profile(self) -> dict:
+        cached = getattr(self, "_geometry_cache", None)
+        if cached is not None:
+            return cached
+        try:
+            cached = json.loads(self.settings.geometry_profile.read_text(encoding="utf-8"))
+        except Exception:
+            cached = {}
+        self._geometry_cache = cached
+        return cached
 
     def _provider(self) -> str:
         session = self._session

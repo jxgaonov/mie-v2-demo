@@ -19,7 +19,10 @@ from mie.imaging.geometry import (
     quad_from_box,
     roundtrip_error,
     scale_matrix,
+    supplier_fragment_merge_enabled,
+    supplier_fragments_related,
     translate_matrix,
+    union_bounds_quad,
 )
 
 # 插值需要邻域像素。局部窗口比标签外接框多留这一圈，窗口外仍用中性背景。
@@ -444,6 +447,47 @@ def warp_safe_roi(
     }
 
 
+def supplier_full_image_polygon(width: int, height: int) -> list[list[float]]:
+    return quad_from_box(0, 0, float(max(0, width - 1)), float(max(0, height - 1)))
+
+
+def supplier_full_image_fallback_enabled(business: dict) -> bool:
+    value = business.get("supplier_full_image_fallback", True)
+    if value is False:
+        return False
+    if isinstance(value, str) and value.strip().lower() in {"0", "false", "no", "off"}:
+        return False
+    return True
+
+
+def supplier_full_image_fallback_allowed(decided: list[dict], business: dict) -> bool:
+    """同图已有确认的内部码标签时不整图兜底，避免多标合影误识别。"""
+    if not supplier_full_image_fallback_enabled(business):
+        return False
+    for cand in decided:
+        if cand.get("role_status") == "CONFIRMED" and cand.get("role") in {"stk", "ppr"}:
+            return False
+    return True
+
+
+def warp_supplier_full_image(raw_bgr: np.ndarray, width: int, height: int, profile: dict) -> dict:
+    """供应商标签常规裁剪失败时，用整图生成安全 ROI。"""
+    polygon = supplier_full_image_polygon(width, height)
+    local = rasterize_visible_mask(width, height, polygon, [], [])
+    if local is None:
+        return {"crop_status": "UNAVAILABLE", "reason": "WINDOW_EMPTY"}
+    warped = warp_safe_roi(raw_bgr, polygon, local["mask"], profile, mask_origin=local["origin"])
+    if warped.get("crop_status") != "READY":
+        return warped
+    return {
+        **warped,
+        "polygon_raw": polygon,
+        "visible_regions": mask_regions(local["mask"], local["origin"]),
+        "geometry_source": "FULL_IMAGE",
+        "geometry_reason": "SUPPLIER_CROP_FALLBACK",
+    }
+
+
 def _sample_local(raw_bgr, visible_mask, polygon, mask_origin, margin: int):
     height, width = raw_bgr.shape[:2]
     sample = label_sample_window(polygon, width, height, margin)
@@ -682,6 +726,170 @@ def _with_role(cand: dict, role: str, status: str, evidence: list[str]) -> dict:
     out["role_status"] = status
     out["role_evidence"] = evidence
     return out
+
+
+def merge_supplier_detection_boxes(
+    candidates: list[dict],
+    profile: dict | None,
+    *,
+    image_height: int | None = None,
+) -> list[dict]:
+    """检测出口：合并同图内应视为一张标的 supplier 碎片框。"""
+    if not candidates or not supplier_fragment_merge_enabled(profile):
+        return candidates
+    suppliers: list[dict] = []
+    others: list[dict] = []
+    for cand in candidates:
+        hint = cand.get("role_hint")
+        if not hint:
+            hint = canonical_role(str(cand.get("class_name") or ""))
+        if hint == "supplier":
+            suppliers.append(cand)
+        else:
+            others.append(cand)
+    if len(suppliers) <= 1:
+        return candidates
+    merged, _remap = _merge_supplier_candidates(
+        suppliers,
+        profile,
+        tag_role_evidence=False,
+        image_height=image_height,
+    )
+    return others + merged
+
+
+def merge_supplier_fragments(
+    decided: list[dict],
+    codes: list[dict],
+    profile: dict | None,
+    *,
+    image_height: int | None = None,
+) -> tuple[list[dict], dict[str, str]]:
+    """CROP 前：在角色已确认后再合并 supplier，并返回被吸收候选 ID 的映射。"""
+    if not decided or not supplier_fragment_merge_enabled(profile):
+        return decided, {}
+    eligible: list[dict] = []
+    for cand in decided:
+        if cand.get("role") != "supplier" or cand.get("role_status") != "CONFIRMED":
+            continue
+        cid = cand.get("candidate_id") or ""
+        if _supplier_has_exclusive_internal_code(cid, codes):
+            continue
+        eligible.append(cand)
+    if len(eligible) <= 1:
+        return decided, {}
+    merged, remap = _merge_supplier_candidates(
+        eligible,
+        profile,
+        tag_role_evidence=True,
+        image_height=image_height,
+    )
+    merged_by_id = {item["candidate_id"]: item for item in merged if item.get("candidate_id")}
+    absorbed = set(remap.keys())
+    out: list[dict] = []
+    for cand in decided:
+        cid = cand.get("candidate_id")
+        if cid in absorbed:
+            continue
+        if cid in merged_by_id:
+            out.append(merged_by_id[cid])
+        else:
+            out.append(cand)
+    return out, remap
+
+
+def remap_code_owner_candidates(codes: list[dict], candidate_remap: dict[str, str]) -> None:
+    if not candidate_remap:
+        return
+    for code in codes:
+        owner = code.get("owner_candidate_id")
+        if owner in candidate_remap:
+            code["owner_candidate_id"] = candidate_remap[owner]
+        conflict = code.get("conflict_candidate_ids") or []
+        if conflict:
+            code["conflict_candidate_ids"] = [candidate_remap.get(item, item) for item in conflict]
+
+
+def _supplier_has_exclusive_internal_code(candidate_id: str, codes: list[dict]) -> bool:
+    if not candidate_id:
+        return False
+    for code in codes:
+        if code.get("owner_candidate_id") != candidate_id or code.get("owner_status") != "BOUND":
+            continue
+        if code.get("protocol_status") == "VALID" and code.get("protocol_role") in {"stk", "ppr"}:
+            return True
+    return False
+
+
+def _merge_supplier_candidates(
+    items: list[dict],
+    profile: dict | None,
+    *,
+    tag_role_evidence: bool,
+    image_height: int | None = None,
+) -> tuple[list[dict], dict[str, str]]:
+    count = len(items)
+    parent = list(range(count))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(left: int, right: int) -> None:
+        root_l, root_r = find(left), find(right)
+        if root_l != root_r:
+            parent[root_r] = root_l
+
+    for i in range(count):
+        for j in range(i + 1, count):
+            if supplier_fragments_related(
+                items[i]["polygon_raw"],
+                items[j]["polygon_raw"],
+                profile,
+                image_height=image_height,
+            ):
+                union(i, j)
+
+    groups: dict[int, list[int]] = {}
+    for index in range(count):
+        groups.setdefault(find(index), []).append(index)
+
+    merged: list[dict] = []
+    remap: dict[str, str] = {}
+    for indices in groups.values():
+        group = [items[i] for i in indices]
+        if len(group) == 1:
+            merged.append(group[0])
+            continue
+        primary = max(group, key=lambda row: float(row.get("score") or 0))
+        primary_id = primary.get("candidate_id")
+        row = dict(primary)
+        row["polygon_raw"] = union_bounds_quad([item["polygon_raw"] for item in group])
+        work_polys = [item["polygon_work"] for item in group if item.get("polygon_work")]
+        if work_polys:
+            row["polygon_work"] = union_bounds_quad(work_polys)
+        row["score"] = max(float(item.get("score") or 0) for item in group)
+        absorbed_ids = [
+            item.get("candidate_id")
+            for item in group
+            if item.get("candidate_id") and item.get("candidate_id") != primary_id
+        ]
+        if absorbed_ids:
+            row["supplier_fragment_merged_ids"] = absorbed_ids
+        if tag_role_evidence:
+            evidence = list(row.get("role_evidence") or [])
+            if "SUPPLIER_FRAGMENT_MERGE" not in evidence:
+                evidence.append("SUPPLIER_FRAGMENT_MERGE")
+            row["role_evidence"] = evidence
+        if primary_id:
+            for item in group:
+                cid = item.get("candidate_id")
+                if cid and cid != primary_id:
+                    remap[cid] = primary_id
+        merged.append(row)
+    return merged, remap
 
 
 def occlusion_sets(labels: list[dict]) -> dict[str, dict]:

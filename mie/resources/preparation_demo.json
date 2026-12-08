@@ -4,6 +4,7 @@
   "required_roles": ["supplier", "stk", "ppr"],
   "required_roles_scope": "task",
   "required_supplier_fields": ["material_name", "batch_no"],
+  "supplier_full_image_fallback": true,
   "recognition_fallback_fields": ["material_name", "batch_no", "production_date", "expiry_date", "net_weight", "supplier"],
   "supplier_resolution": {
     "accept_printed_roles": ["supplier", "manufacturer", "importer", "domestic_agent"],

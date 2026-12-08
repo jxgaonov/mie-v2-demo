@@ -313,3 +313,111 @@ def roundtrip_error(matrix: Matrix, points: Sequence[Point]) -> float:
         back = apply_point(inv, q[0], q[1])
         worst = max(worst, math.hypot(back[0] - p[0], back[1] - p[1]))
     return worst
+
+
+def supplier_fragment_merge_enabled(profile: dict | None) -> bool:
+    if not profile:
+        return True
+    value = profile.get("supplier_fragment_merge_enabled", True)
+    if isinstance(value, str):
+        return value.strip().lower() not in {"0", "false", "no", "off"}
+    return bool(value)
+
+
+def supplier_fragments_related(
+    poly_a: Sequence[Point],
+    poly_b: Sequence[Point],
+    profile: dict | None,
+    *,
+    image_height: int | None = None,
+) -> bool:
+    """判断两个 supplier 框是否应视为同一张物理标签的碎片。"""
+    if not supplier_fragment_merge_enabled(profile):
+        return False
+    profile = profile or {}
+    if iou_quad(poly_a, poly_b) >= float(profile.get("supplier_fragment_iou_min", 0.15)):
+        return True
+    contain_min = float(profile.get("supplier_fragment_contain_min", 0.85))
+    ax1, ay1, ax2, ay2 = polygon_bounds(poly_a)
+    bx1, by1, bx2, by2 = polygon_bounds(poly_b)
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    if area_a > 0 and area_b > 0:
+        if area_a <= area_b and coverage(poly_a, poly_b) >= contain_min:
+            return True
+        if area_b < area_a and coverage(poly_b, poly_a) >= contain_min:
+            return True
+    overlap_min = float(profile.get("supplier_fragment_overlap_min", 0.6))
+    gap_px = float(profile.get("supplier_fragment_gap_px", 48))
+    gap_ratio = float(profile.get("supplier_fragment_gap_height_ratio", 0.08))
+    w_a, h_a = ax2 - ax1, ay2 - ay1
+    w_b, h_b = bx2 - bx1, by2 - by1
+    h_ov = max(0.0, min(ay2, by2) - max(ay1, by1))
+    w_ov = max(0.0, min(ax2, bx2) - max(ax1, bx1))
+    w_overlap_ratio = w_ov / min(w_a, w_b) if min(w_a, w_b) > 0 else 0.0
+    h_overlap_ratio = h_ov / min(h_a, h_b) if min(h_a, h_b) > 0 else 0.0
+    avg_h = (h_a + h_b) / 2.0
+    max_gap = max(gap_px, gap_ratio * avg_h)
+    if w_overlap_ratio >= overlap_min:
+        if ay2 <= by1:
+            gap = by1 - ay2
+        elif by2 <= ay1:
+            gap = ay1 - by2
+        else:
+            gap = 0.0
+        tall = max(h_a, h_b)
+        short = min(h_a, h_b)
+        height_ratio = (short / tall) if tall > 0 else 1.0
+        if height_ratio <= float(profile.get("supplier_fragment_companion_height_ratio_max", 0.25)):
+            sep_limit = float(profile.get("supplier_fragment_companion_gap_px", 400))
+            img_h = image_height or int(profile.get("_image_height") or 0)
+            if img_h > 0:
+                sep_limit = max(
+                    sep_limit,
+                    float(profile.get("supplier_fragment_companion_gap_ratio", 0.35)) * img_h,
+                )
+            return gap <= sep_limit
+        return gap <= max_gap
+    if h_overlap_ratio >= overlap_min:
+        if ax2 <= bx1:
+            gap = bx1 - ax2
+        elif bx2 <= ax1:
+            gap = ax1 - bx2
+        else:
+            gap = 0.0
+        return gap <= max_gap
+    # 宽扁误检条（如 1247×135）与下方主标：水平重叠够、高度悬殊、垂向距离仍在同图容差内
+    companion_overlap = float(profile.get("supplier_fragment_companion_overlap_min", 0.35))
+    companion_height_max = float(profile.get("supplier_fragment_companion_height_ratio_max", 0.25))
+    if w_overlap_ratio >= companion_overlap:
+        tall = max(h_a, h_b)
+        short = min(h_a, h_b)
+        if tall > 0 and (short / tall) <= companion_height_max:
+            if ay2 <= by1:
+                sep = by1 - ay2
+            elif by2 <= ay1:
+                sep = ay1 - by2
+            else:
+                sep = 0.0
+            sep_limit = float(profile.get("supplier_fragment_companion_gap_px", 400))
+            img_h = image_height or int(profile.get("_image_height") or 0)
+            if img_h > 0:
+                sep_limit = max(
+                    sep_limit,
+                    float(profile.get("supplier_fragment_companion_gap_ratio", 0.35)) * img_h,
+                )
+            if sep <= sep_limit:
+                return True
+    return False
+
+
+def union_bounds_quad(polygons: Sequence[Sequence[Point]]) -> list[list[float]]:
+    xs: list[float] = []
+    ys: list[float] = []
+    for poly in polygons:
+        x1, y1, x2, y2 = polygon_bounds(poly)
+        xs.extend((x1, x2))
+        ys.extend((y1, y2))
+    if not xs:
+        return quad_from_box(0, 0, 0, 0)
+    return quad_from_box(min(xs), min(ys), max(xs), max(ys))
