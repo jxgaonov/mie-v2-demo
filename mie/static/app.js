@@ -316,7 +316,6 @@ function draw() {
   const originY = (canvas.height - h) / 2;
   ctx.drawImage(bitmap, originX, originY, w, h);
   paintPolys(ctx, payload, image, scale, originX, originY);
-  paintFields(ctx, image, scale, originX, originY);
 }
 
 function drawCrop(ctx, canvas) {
@@ -338,10 +337,13 @@ function drawCrop(ctx, canvas) {
   const scale = Math.min(canvas.width / bitmap.width, canvas.height / bitmap.height);
   const w = bitmap.width * scale;
   const h = bitmap.height * scale;
-  ctx.drawImage(bitmap, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
+  const originX = (canvas.width - w) / 2;
+  const originY = (canvas.height - h) / 2;
+  ctx.drawImage(bitmap, originX, originY, w, h);
   ctx.strokeStyle = "#c9d0d8";
   ctx.lineWidth = 1;
-  ctx.strokeRect((canvas.width - w) / 2 + 0.5, (canvas.height - h) / 2 + 0.5, w - 1, h - 1);
+  ctx.strokeRect(originX + 0.5, originY + 0.5, w - 1, h - 1);
+  paintCropFields(ctx, label, bitmap.width, bitmap.height, scale, originX, originY);
 }
 
 function paintPolys(ctx, payload, image, scale = 1, originX = 0, originY = 0) {
@@ -379,28 +381,74 @@ function paintPolys(ctx, payload, image, scale = 1, originX = 0, originY = 0) {
   });
 }
 
-function paintFields(ctx, image, scale, originX, originY) {
-  const labels = (state.task?.supplier_label || []).filter((item) => item.raw_image_id === image?.raw_image_id);
+function applyHomography(matrix, x, y) {
+  if (!matrix || matrix.length !== 9) return null;
+  const z = matrix[6] * x + matrix[7] * y + matrix[8];
+  if (!Number.isFinite(z) || Math.abs(z) < 1e-12) return null;
+  const rx = (matrix[0] * x + matrix[1] * y + matrix[2]) / z;
+  const ry = (matrix[3] * x + matrix[4] * y + matrix[5]) / z;
+  if (!Number.isFinite(rx) || !Number.isFinite(ry)) return null;
+  return [rx, ry];
+}
+
+function transformQuad(matrix, quad) {
+  const out = [];
+  for (const point of quad) {
+    const mapped = applyHomography(matrix, point[0], point[1]);
+    if (!mapped) return null;
+    out.push(mapped);
+  }
+  return out;
+}
+
+function quadOnBitmap(quad, width, height) {
+  if (!quad || quad.length < 4 || !width || !height) return false;
+  const cx = quad.reduce((sum, point) => sum + point[0], 0) / quad.length;
+  const cy = quad.reduce((sum, point) => sum + point[1], 0) / quad.length;
+  return cx >= -2 && cy >= -2 && cx <= width + 2 && cy <= height + 2;
+}
+
+function paintFieldQuads(ctx, quads, labelText, scale, originX, originY, color = "#0b6b4f") {
   ctx.lineWidth = 2;
   ctx.font = "12px Segoe UI";
-  labels.forEach((label) => {
-    (label.label_info || []).forEach((field) => {
-      (field.text_regions || []).forEach((quad) => {
-        if (!quad || quad.length < 4) return;
-        ctx.strokeStyle = "#0b6b4f";
-        ctx.beginPath();
-        quad.forEach((point, index) => {
-          const x = originX + point[0] * scale;
-          const y = originY + point[1] * scale;
-          if (index === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        });
-        ctx.closePath();
-        ctx.stroke();
-        ctx.fillStyle = "#0b6b4f";
-        ctx.fillText(FIELD_LABEL[field.key] || field.key, originX + quad[0][0] * scale, Math.max(12, originY + quad[0][1] * scale - 4));
-      });
+  quads.forEach((quad) => {
+    if (!quad || quad.length < 4) return;
+    ctx.strokeStyle = color;
+    ctx.beginPath();
+    quad.forEach((point, index) => {
+      const x = originX + point[0] * scale;
+      const y = originY + point[1] * scale;
+      if (index === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
     });
+    ctx.closePath();
+    ctx.stroke();
+    ctx.fillStyle = color;
+    ctx.fillText(labelText, originX + quad[0][0] * scale, Math.max(12, originY + quad[0][1] * scale - 4));
+  });
+}
+
+function supplierFieldRows(labelId, rawImageId) {
+  return (state.task?.supplier_label || []).find(
+    (entry) => entry.label_id === labelId && (!rawImageId || entry.raw_image_id === rawImageId),
+  );
+}
+
+function paintCropFields(ctx, label, bitmapWidth, bitmapHeight, scale, originX, originY) {
+  if (!label?.label_id || (label.role !== "supplier" && label.role_hint !== "supplier")) return;
+  const row = supplierFieldRows(label.label_id, label.raw_image_id);
+  if (!row) return;
+  const matrix = label.raw_to_roi;
+  (row.label_info || []).forEach((field) => {
+    const name = FIELD_LABEL[field.key] || field.key;
+    const tag = field.derivation?.computed ? "推算依据" : name;
+    const color = field.derivation?.computed ? "#6b4c0b" : "#0b6b4f";
+    const quads = [];
+    (field.text_regions || []).forEach((quad) => {
+      const mapped = matrix ? transformQuad(matrix, quad) : quad;
+      if (mapped && quadOnBitmap(mapped, bitmapWidth, bitmapHeight)) quads.push(mapped);
+    });
+    paintFieldQuads(ctx, quads, tag, scale, originX, originY, color);
   });
 }
 
@@ -1017,13 +1065,12 @@ $("run-all").addEventListener("click", () => {
   state.clientTiming = { stageId: "FINALIZE", click: performance.now(), statusMs: null, roiMs: null };
   flash("正在执行全流程");
   api(`/v1/tasks/${state.taskId}/run-all`, { method: "POST" })
-    .then(() => {
+    .then(async () => {
       if (!state.taskId) return;
       state.stage = "FINALIZE";
-      return refresh();
-    })
-    .then(() => {
+      await refresh();
       const busy = state.snapshot?.active_run || state.stages.some((item) => item.status === "RUNNING");
+      if (!busy) focusStage("FINALIZE");
       if (!busy) flash("");
     })
     .catch((error) => flash(error.message, true));

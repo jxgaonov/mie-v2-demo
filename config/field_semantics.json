@@ -14,7 +14,7 @@
       "kind": "field",
       "prompt": "批次号",
       "value_type": "batch",
-      "aliases": ["生产批次号", "生产批号", "生产批次", "批次号", "批号", "LOT", "Batch"]
+      "aliases": ["生产批次号", "生产批号", "生产批次", "批次号", "批号", "LOT", "Batch", "产品批号"]
     },
     {
       "key": "production_date",
@@ -52,7 +52,7 @@
       "kind": "field",
       "prompt": "净重",
       "value_type": "mass",
-      "aliases": ["净含量", "净重", "Net Content", "Net Weight"]
+      "aliases": ["净含量", "净重", "Net Content", "Net Weight", "数量"]
     },
     {
       "key": "gross_weight",
@@ -73,7 +73,7 @@
       "kind": "field",
       "prompt": "供应商",
       "value_type": "organization",
-      "aliases": ["供应商", "供货商", "供货单位", "Supplier"]
+      "aliases": ["供应商", "供货商", "供货单位", "Supplier", "生产单位", "生产商名称"]
     },
     {
       "key": "manufacturer",

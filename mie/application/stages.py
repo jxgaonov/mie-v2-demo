@@ -1045,29 +1045,34 @@ def stage_parseq(task, repo, engines, settings, budget_ms: int) -> dict:
             line["label_id"] = item["label_id"]
             line["raw_image_id"] = item["raw_image_id"]
             line["sha256"] = label.get("sha256") if label else None
-            grouped.setdefault(item["raw_image_id"], []).append(line)
+            line["ocr_stage_revision"] = (documents.get(item["label_id"]) or {}).get("stage_revision")
+            grouped.setdefault(item["label_id"], []).append(line)
     if not grouped:
         return {"status": "SKIPPED", "reason": "NO_ELIGIBLE_LINES", "warnings": [], "payload": {"reads": []}, "dispatches": []}
     reads = []
     dispatches = []
     warnings = []
-    for raw_image_id, lines in grouped.items():
+    revision = _revision(repo, task["task_id"], "PARSEQ")
+    for label_id, lines in grouped.items():
+        raw_image_id = lines[0]["raw_image_id"]
         sha = lines[0].get("sha256")
-        label = labels.get(lines[0].get("label_id"))
-        prepared = _attach_reread_crops(repo, label, lines, (documents.get(lines[0].get("label_id")) or {}).get("blocks") or [])
+        label = labels.get(label_id)
+        prepared = _attach_reread_crops(repo, label, lines, (documents.get(label_id) or {}).get("blocks") or [])
 
         def runner(sha=sha, prepared=prepared):
             return engines.parseq.read_lines(sha, prepared)
 
         remaining_ms = max(0, int((deadline - time.perf_counter()) * 1000))
+        ocr_rev = lines[0].get("ocr_stage_revision") or "0"
         receipt = engines.ocr_sched.submit(
             {
-                "dispatch_key": f"{task['task_id']}:{_revision(repo, task['task_id'], 'PARSEQ')}:{raw_image_id}:BATCH_REREAD",
+                "dispatch_key": f"{task['task_id']}:{revision}:{label_id}:{ocr_rev}:BATCH_REREAD",
                 "kind": "BATCH_REREAD",
                 "task_id": task["task_id"],
                 "raw_image_id": raw_image_id,
+                "label_id": label_id,
                 "stage_id": "PARSEQ",
-                "stage_revision": _revision(repo, task["task_id"], "PARSEQ"),
+                "stage_revision": revision,
                 "run_attempt": task.get("run_attempt") or 0,
                 "device": "cpu",
                 "remaining_ms": remaining_ms,
@@ -1080,7 +1085,7 @@ def stage_parseq(task, repo, engines, settings, budget_ms: int) -> dict:
         value, notes = receipt.get("value") or ([], [])
         warnings.extend(notes or [])
         if receipt.get("reason") and not value:
-            warnings.append(warning(receipt["reason"], "批次重读未执行", raw_image_id=raw_image_id))
+            warnings.append(warning(receipt["reason"], "批次重读未执行", raw_image_id=raw_image_id, label_id=label_id))
             continue
         for line in value or []:
             raw = line.get("text") or ""
@@ -1117,9 +1122,7 @@ def stage_parseq(task, repo, engines, settings, budget_ms: int) -> dict:
 
 def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
     started = time.perf_counter()
-    hard_ms = int(getattr(settings, "vlm_hard_limit_ms", 2000) or 2000)
-    stage_cap = min(max(0, budget_ms), hard_ms) if budget_ms else hard_ms
-    deadline = started + stage_cap / 1000
+    deadline = started + max(0, budget_ms) / 1000
     server = (task.get("profile_snapshot") or {}).get("server") or {}
     prompt_version = server["prompt_version"] if "prompt_version" in server else None
     if task["config"].get("qr_only"):
@@ -1671,6 +1674,31 @@ def _layout_for_label(label, blocks, doc, repo, engines, layout_info, legacy, mo
     return result
 
 
+def _supplier_vlm_suppressed(resolved: list[dict], merged: list[dict] | None) -> bool:
+    """仅有生产商观测、没有待验供应商线索时，不再为供应商空值调 VLM。"""
+    by_key = {item["key"]: item for item in resolved}
+    supplier = by_key.get("supplier") or {}
+    if supplier.get("status") == "RECOGNIZED" or supplier.get("value"):
+        return False
+    if supplier.get("reason") not in {None, "NOT_FOUND", "FIELD_ROLE_UNCONFIRMED", "NO_VALUE"}:
+        return False
+    pool = merged or []
+    has_supplier_clue = any(
+        item.get("key") == "supplier"
+        and (item.get("value_raw") or item.get("value"))
+        and item.get("role_basis") not in {"FIELD_PREFIX_REJECTED", "DIAGNOSTIC_BACKGROUND"}
+        for item in pool
+    )
+    if has_supplier_clue:
+        return False
+    return any(
+        item.get("key") == "manufacturer"
+        and item.get("value")
+        and str(item.get("role_basis") or "").startswith("OBSERVATION")
+        for item in pool
+    )
+
+
 def vlm_targets(resolved: list[dict], *, required: list[str], fallback_fields: list[str]) -> list[str]:
     """已有合格单值的字段不再补读。必核缺项排在其余配置字段前面。冲突仍可补证。"""
     order = []
@@ -1813,15 +1841,23 @@ def promote_vlm_clue(roi, roi_to_raw, clue: dict, ocr, sha: str) -> dict | None:
 
 
 def _confirm_reread_text(text: str, blocks: list, clue: dict, roi_to_raw, backend: str) -> dict | None:
-    from mie.adapters.vlm_accept import local_role
+    from mie.adapters.vlm_accept import _bind_role, _locate_value, local_role
 
     raw = clue.get("value_raw") or ""
-    role = local_role(clue.get("key"), text, raw)
-    value = normalize_value(clue.get("key"), raw) if role else None
+    key = clue.get("key")
+    polygon = clue.get("polygon_roi")
+    block_ids = [item for item in (clue.get("block_ids") or []) if isinstance(item, str)]
+    support, located = _locate_value(blocks, polygon, key, raw, block_ids)
+    spec = {"ocr_blocks": blocks, "candidates": []}
+    role = None
+    if support == "value" and located:
+        role, _code, _binding = _bind_role(spec, key, raw, located, None)
+    if not role:
+        role = local_role(key, text, raw)
+    value = normalize_value(key, raw) if role else None
     if not role or not value:
         return None
     score = min((float(block.get("confidence") or 0) for block in blocks), default=0.0)
-    polygon = clue.get("polygon_roi")
     return {
         "label_id": clue.get("label_id"),
         "key": clue.get("key"),
@@ -2102,6 +2138,8 @@ def _vlm_plan(
             if legacy:
                 fields = [key for key in legacy if (by_key.get(key) or {}).get("status") != "RECOGNIZED"]
     fields = [key for key in fields if (by_key.get(key) or {}).get("status") not in {"RECOGNIZED"}]
+    if _supplier_vlm_suppressed(resolved, merged):
+        fields = [key for key in fields if key != "supplier"]
     if not fields:
         return None
     internal = [key for key in (route.get("vlm_internal") or []) if key == "shelf_life"]

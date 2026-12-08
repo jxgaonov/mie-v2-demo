@@ -22,12 +22,25 @@ def locate_field_value(
         missing = [item for item in listed if item not in by_id]
         chosen = [by_id[item] for item in listed if item in by_id]
         joined = "".join(block.get("text") or "" for block in chosen)
-        if missing or not chosen or not contains_value(key, joined, value):
-            diag = "VLM_BLOCK_ID_INVALID" if missing or not chosen else "VLM_BLOCK_ID_VALUE_MISMATCH"
-            fallback, fb_blocks = _locate_by_quad(blocks, quad, key, value, contains_value, boxes_overlap)
-            if fallback == "value":
-                return fallback, fb_blocks, diag
+        if missing or not chosen:
+            diag = "VLM_BLOCK_ID_INVALID"
+            if quad is not None:
+                fallback, fb_blocks = _locate_by_quad(blocks, quad, key, value, contains_value, boxes_overlap)
+                if fallback == "value":
+                    return fallback, fb_blocks, diag
             return "invalid_ids", chosen, diag
+        if not contains_value(key, joined, value):
+            diag = "VLM_BLOCK_ID_VALUE_MISMATCH"
+            if quad is not None:
+                fallback, fb_blocks = _locate_by_quad(blocks, quad, key, value, contains_value, boxes_overlap)
+                if fallback == "value" and not _blocks_overlap_any(chosen, quad, boxes_overlap):
+                    return fallback, fb_blocks, diag
+            return "invalid_ids", chosen, diag
+        if quad is not None and not _blocks_overlap_any(chosen, quad, boxes_overlap):
+            fallback, fb_blocks = _locate_by_quad(blocks, quad, key, value, contains_value, boxes_overlap)
+            if fallback == "value" and _blocks_overlap_any(fb_blocks, quad, boxes_overlap):
+                return fallback, fb_blocks, "VLM_EVIDENCE_CONFLICT"
+            return "elsewhere", chosen, "VLM_EVIDENCE_CONFLICT"
         return "value", chosen, None
     if quad is None:
         return "absent", [], None
@@ -40,13 +53,18 @@ def _locate_by_quad(blocks, quad, key, value, contains_value, boxes_overlap) -> 
     holders = [block for block in blocks if contains_value(key, block.get("text") or "", value)]
     overlapped_holders = [block for block in holders if block in overlapping]
     if overlapped_holders:
-        if _unique_value_match(holders, key, value, contains_value):
+        if len(overlapped_holders) == 1 or _unique_value_match(overlapped_holders, key, value, contains_value):
             return "value", overlapped_holders
         return "elsewhere", overlapped_holders
     if overlapping and contains_value(key, "".join(block.get("text") or "" for block in overlapping), value):
         return "value", overlapping
     if holders:
         if quad is not None:
+            inside = [block for block in holders if block in overlapping]
+            if inside:
+                if len(inside) == 1 or _unique_value_match(inside, key, value, contains_value):
+                    return "value", inside
+                return "elsewhere", inside
             return "elsewhere", holders
         if len(holders) == 1 or _unique_value_match(holders, key, value, contains_value):
             return "value", holders[:1] if len(holders) > 1 else holders
@@ -59,6 +77,34 @@ def _unique_value_match(holders: list, key: str, value: str, contains_value) -> 
         return True
     matched = [block for block in holders if contains_value(key, block.get("text") or "", value)]
     return len(matched) == 1
+
+
+def _blocks_overlap_any(blocks: list, quad, boxes_overlap) -> bool:
+    if quad is None:
+        return True
+    return any(block.get("polygon_roi") and boxes_overlap(quad, block["polygon_roi"]) for block in blocks)
+
+
+def _prefix_peers(line_peers: list[dict], value_blocks: list[dict]) -> list[dict]:
+    """只保留值块及其左侧前缀块，避免同行另一角色同值串证。"""
+    by_id = {item.get("block_id"): item for item in line_peers if item.get("block_id")}
+    value_ids = {block.get("block_id") for block in value_blocks if block.get("block_id")}
+    owned = [by_id[item] for item in value_ids if item in by_id]
+    if not owned:
+        return list(value_blocks)
+    top = min(item.get("_y1", 0) for item in owned)
+    bottom = max(item.get("_y2", 0) for item in owned)
+    left = min(item.get("_x1", 0) for item in owned)
+    picked = []
+    for item in line_peers:
+        block_id = item.get("block_id")
+        if block_id in value_ids:
+            picked.append(item)
+            continue
+        if item.get("_x2", 0) <= left + 2 and item.get("_y2", 0) >= top - 2 and item.get("_y1", 0) <= bottom + 2:
+            picked.append(item)
+    picked.sort(key=lambda item: item.get("_x1", 0))
+    return picked or list(value_blocks)
 
 
 def bind_field_role(
@@ -94,11 +140,11 @@ def bind_field_role(
         peers = [item for item in geom if item.get("line_id") == line_id]
         if not peers:
             continue
-        peers.sort(key=lambda item: item["_x1"])
-        text = line_text(peers)
+        near = _prefix_peers(peers, value_blocks)
+        text = line_text(near)
         role = local_role(key, text, value, layout_value=layout_value)
         if role:
-            return role, None, {"near": peers, "line": peers, "text": text}
+            return role, None, {"near": near, "line": peers, "text": text}
 
     lines = group_lines(geom)
     value_ids = {block.get("block_id") for block in value_blocks if block.get("block_id")}
@@ -107,12 +153,11 @@ def bind_field_role(
         owned = [block for block in line["blocks"] if block.get("block_id") in value_ids]
         if not owned:
             continue
-        peers = list(line["blocks"])
-        peers.sort(key=lambda block: block["_x1"])
-        text = line_text(peers)
+        near = _prefix_peers(line["blocks"], value_blocks)
+        text = line_text(near)
         role = local_role(key, text, value, layout_value=layout_value)
         if role:
-            return role, None, {"near": peers, "line": peers, "text": text}
+            return role, None, {"near": near, "line": line["blocks"], "text": text}
         left = min(block["_x1"] for block in owned)
         height = max(block["_h"] for block in line["blocks"])
         limit = max(height * 2.5, 12.0)
