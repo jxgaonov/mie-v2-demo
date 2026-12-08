@@ -1520,7 +1520,15 @@ def _call_vlm_http(settings, spec: dict) -> tuple[list[dict], list[dict]]:
         raise VlmCallError("VLM_INVALID_OUTPUT", "VLM 缺少 fields 数组", phase="parse")
     checked = dict(spec)
     checked.setdefault("prompt_version", getattr(settings, "prompt_version", None))
-    accepted, notes = _accept_vlm_fields(fields, checked)
+    notes: list[dict] = []
+    if spec.get("field_diagnostic"):
+        notes.append(warning(
+            "VLM_RAW_FIELD_DIAGNOSTIC",
+            "保留模型原始字段候选",
+            detail={"raw_fields": _snapshot_vlm_fields(fields, spec)},
+        ))
+    accepted, audit_notes = _accept_vlm_fields(fields, checked)
+    notes.extend(audit_notes)
     return accepted, notes
 
 
@@ -1600,6 +1608,33 @@ def probe_vlm(settings) -> dict:
         body = {"status": "unreachable"}
     _VLM_PROBE["at"] = now
     _VLM_PROBE["body"] = body
+    return body
+
+
+def _snapshot_vlm_fields(fields: list, spec: dict) -> list[dict]:
+    body = []
+    anchor = {
+        "task_id": spec.get("task_id"),
+        "raw_image_id": spec.get("raw_image_id"),
+        "label_id": spec.get("label_id"),
+        "ocr_stage_revision": spec.get("ocr_stage_revision"),
+        "stage_revision": spec.get("stage_revision"),
+    }
+    for index, field in enumerate(fields or []):
+        if not isinstance(field, dict):
+            body.append({**anchor, "index": index, "reject_reason": "VLM_FIELD_REJECTED", "key": None})
+            continue
+        body.append({
+            **anchor,
+            "index": index,
+            "candidate_id": f"{anchor.get('label_id') or 'label'}-{index}",
+            "key": field.get("key"),
+            "value_raw": field.get("value_raw"),
+            "evidence_quote": field.get("evidence_quote"),
+            "block_ids": field.get("block_ids"),
+            "polygon_roi": field.get("polygon_roi"),
+            "role_basis": field.get("role_basis"),
+        })
     return body
 
 

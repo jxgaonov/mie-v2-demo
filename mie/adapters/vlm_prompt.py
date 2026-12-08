@@ -62,9 +62,41 @@ def acceptance_of(spec: dict | None) -> str:
     return "legacy"
 
 
+def _definitions_for(spec: dict, requested: list[str]) -> dict[str, str]:
+    semantics = (spec or {}).get("field_semantics") or {}
+    roles = semantics.get("roles") if isinstance(semantics, dict) else None
+    if not isinstance(roles, list):
+        return {key: FIELD_DEFINITIONS[key] for key in requested if key in FIELD_DEFINITIONS}
+    by_key = {item.get("key"): item for item in roles if isinstance(item, dict) and item.get("key")}
+    out: dict[str, str] = {}
+    for key in requested:
+        role = by_key.get(key)
+        if not role:
+            if key in FIELD_DEFINITIONS:
+                out[key] = FIELD_DEFINITIONS[key]
+            continue
+        prompt = str(role.get("prompt") or key)
+        aliases = [str(item) for item in (role.get("aliases") or []) if str(item).strip()]
+        bits = [f"{prompt}（字段 {key}）"]
+        if aliases:
+            bits.append("认可前缀或别名：" + "、".join(aliases))
+        value_type = role.get("value_type")
+        if value_type:
+            bits.append(f"值类型：{value_type}")
+        if role.get("kind") == "observation":
+            bits.append("仅作观察线索，不等同于其他字段采纳。")
+        if key == "supplier":
+            bits.append("供应商与生产商、制造商、委托方区分；缺少供应商角色证据时省略。")
+        if key == "net_weight":
+            bits.append("只采纳净重/净含量；毛重与一般件数不是净重。")
+        out[key] = "".join(bits)
+    return out
+
+
 def build_vlm_prompt(spec: dict) -> dict:
     version = prompt_version_of(spec)
     requested = [key for key in spec.get("requested_fields") or [] if key in FIELD_DEFINITIONS or key == "shelf_life"]
+    definitions = _definitions_for(spec, requested)
     if version == LEGACY_VERSION:
         return {
             "prompt_version": version,
@@ -85,7 +117,7 @@ def build_vlm_prompt(spec: dict) -> dict:
     return {
         "prompt_version": version,
         "requested_fields": requested,
-        "field_definitions": {key: FIELD_DEFINITIONS[key] for key in requested},
+        "field_definitions": definitions,
         "image_width": spec.get("image_width"),
         "image_height": spec.get("image_height"),
         "ocr_blocks": blocks,
