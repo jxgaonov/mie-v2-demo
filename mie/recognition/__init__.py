@@ -796,10 +796,40 @@ def _spans(char_map: list | None, start: int, end: int) -> list[dict]:
 
 def batch_reread_needed(blocks: list[dict], candidates: list[dict]) -> list[dict]:
     """返回需要重读的批次行。判定用 OCR 分数，不用规则引擎的固定分。"""
+    trusted = [
+        c
+        for c in candidates
+        if c.get("key") == "batch_no"
+        and c.get("value")
+        and c.get("role_basis")
+        in {"ANCHOR_SAME_LINE", "ANCHOR_NEXT_LINE", "UIE_ROLE_CONFIRMED", "PARSEQ_REREAD", "OCR_REGION_REREAD"}
+        and float(c.get("ocr_score") or 0) >= 0.75
+    ]
+    if len({c.get("value") for c in trusted}) == 1:
+        weak = [
+            c
+            for c in candidates
+            if c.get("key") == "batch_no"
+            and (
+                c.get("role_basis") in {"VALUE_MISSING", "FORMAT_INVALID", "BATCH_NEEDS_REREAD"}
+                or not c.get("value")
+                or float(c.get("ocr_score") or 0) < 0.75
+            )
+        ]
+        role_fix = [
+            c
+            for c in candidates
+            if c.get("key") == "batch_no"
+            and c.get("value")
+            and c.get("role_basis") in {"FIELD_ROLE_UNCONFIRMED", "UIE_SPAN"}
+        ]
+        if not weak and not role_fix:
+            return []
     batch = [
         c for c in candidates
-        if c.get("key") == "batch_no" and c.get("role_basis") not in {"FIELD_ROLE_UNCONFIRMED", "FIELD_PREFIX_REJECTED", "TITLE_CLUE"}
+        if c.get("key") == "batch_no" and c.get("role_basis") not in {"FIELD_PREFIX_REJECTED", "TITLE_CLUE"}
     ]
+    batch = [c for c in batch if c.get("value") or c.get("role_basis") in {"VALUE_MISSING", "FORMAT_INVALID"} or not c.get("value")]
     lines = []
     if batch:
         for cand in batch:
@@ -808,7 +838,8 @@ def batch_reread_needed(blocks: list[dict], candidates: list[dict]) -> list[dict
             missing = not cand.get("value") or cand.get("role_basis") in {"VALUE_MISSING", "FORMAT_INVALID"}
             confused = any(ch in AMBIGUOUS_CHARS for ch in raw) and score < 0.90
             needs = cand.get("role_basis") == "BATCH_NEEDS_REREAD"
-            if missing or score < 0.75 or confused or needs:
+            role_gap = cand.get("role_basis") in {"FIELD_ROLE_UNCONFIRMED", "UIE_SPAN"} and bool(cand.get("value"))
+            if missing or score < 0.75 or confused or needs or role_gap:
                 item = dict(cand)
                 item["anchor_only"] = not cand.get("value")
                 lines.append(item)

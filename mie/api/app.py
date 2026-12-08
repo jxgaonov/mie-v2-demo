@@ -45,6 +45,7 @@ class TaskConfigIn(BaseModel):
     enable_vlm_fallback: bool = False
     qr_only: bool = False
     vlm_acceptance: str | None = None
+    field_diagnostic: bool = False
 
 
 class TaskCreate(BaseModel):
@@ -400,6 +401,7 @@ def _accept(app: FastAPI, caller: str, payload: TaskCreate):
         "enable_vlm_fallback": payload.config.enable_vlm_fallback,
         "qr_only": payload.config.qr_only,
         "vlm_acceptance": payload.config.vlm_acceptance,
+        "field_diagnostic": payload.config.field_diagnostic,
         "schema": "mie-demo-4.1",
     }
     digest = digest_of(digest_body)
@@ -412,6 +414,7 @@ def _accept(app: FastAPI, caller: str, payload: TaskCreate):
         "enable_vlm_fallback": bool(payload.config.enable_vlm_fallback) and settings.enable_vlm_fallback_server,
         "qr_only": payload.config.qr_only,
         "vlm_acceptance": payload.config.vlm_acceptance if payload.config.vlm_acceptance in {"legacy", "strict"} else None,
+        "field_diagnostic": bool(payload.config.field_diagnostic),
         "order_requested": False,
     }
     now = utc_now()

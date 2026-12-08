@@ -237,10 +237,21 @@ def text_regions_of(field: dict, blocks: dict, width, height) -> list:
 
 
 def _evidence_polygons(cand: dict, blocks: dict) -> list:
-    span_ids = [item.get("block_id") for item in cand.get("spans") or [] if item.get("block_id")]
+    ordered_ids: list[str] = []
+    if cand.get("value_block_ids"):
+        ordered_ids.extend(block_id for block_id in cand["value_block_ids"] if isinstance(block_id, str))
+    elif cand.get("block_ids"):
+        ordered_ids.extend(block_id for block_id in cand["block_ids"] if isinstance(block_id, str))
+    else:
+        for item in cand.get("spans") or []:
+            block_id = item.get("block_id")
+            if isinstance(block_id, str) and block_id:
+                ordered_ids.append(block_id)
     polygons = []
-    for block_id in dict.fromkeys(span_ids):
-        block = blocks.get(block_id) or {}
+    for block_id in dict.fromkeys(ordered_ids):
+        block = blocks.get(block_id)
+        if not block:
+            continue
         if block.get("polygon_raw"):
             polygons.append(block["polygon_raw"])
     if polygons:

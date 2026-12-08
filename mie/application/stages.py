@@ -21,7 +21,7 @@ from mie.imaging.geometry import (
     polygon_bounds,
     work_size_for,
 )
-from mie.adapters import _ocr_read, merge_codes
+from mie.adapters import _ocr_read, canonicalize_ocr_blocks, merge_codes
 from mie.imaging.labels import (
     assign_roles,
     canonical_class_names,
@@ -885,7 +885,13 @@ def stage_ocr(task, repo, engines, settings, budget_ms: int) -> dict:
         if receipt.get("reason"):
             warnings.append(warning(receipt["reason"], "OCR 首读未完成", raw_image_id=label["raw_image_id"], label_id=label["label_id"]))
         classify_started = time.perf_counter()
-        kept, excluded = _partition_blocks(value.get("blocks") or [], label)
+        ocr_revision = _revision(repo, task["task_id"], "OCR")
+        normalized_blocks = canonicalize_ocr_blocks(
+            value.get("blocks") or [],
+            label_id=label["label_id"],
+            stage_revision=ocr_revision,
+        )
+        kept, excluded = _partition_blocks(normalized_blocks, label)
         classify_ms = elapsed_ms(classify_started)
         per_label_timings.append({
             "label_id": label["label_id"],
@@ -2078,7 +2084,12 @@ def _vlm_plan(
     merged: list[dict] | None = None,
 ) -> dict | None:
     by_key = {item["key"]: item for item in resolved}
-    if isinstance(route.get("field_gaps"), list):
+    if merged is not None:
+        fields = vlm_targets(resolved, required=required, fallback_fields=fallback)
+        explicit = route.get("field_gaps")
+        if isinstance(explicit, list):
+            fields = [key for key in fields if key in set(explicit)]
+    elif isinstance(route.get("field_gaps"), list):
         fields = [
             key
             for key in route["field_gaps"]
@@ -2090,6 +2101,7 @@ def _vlm_plan(
             legacy = [key for key in (route.get("vlm_fields") or []) if key in FIELD_KEYS]
             if legacy:
                 fields = [key for key in legacy if (by_key.get(key) or {}).get("status") != "RECOGNIZED"]
+    fields = [key for key in fields if (by_key.get(key) or {}).get("status") not in {"RECOGNIZED"}]
     if not fields:
         return None
     internal = [key for key in (route.get("vlm_internal") or []) if key == "shelf_life"]

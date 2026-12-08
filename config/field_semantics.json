@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "rules_version": "field-semantics-2026-12-07",
+  "rules_version": "field-semantics-2026-12-08-v2",
   "roles": [
     {
       "key": "material_name",
@@ -14,7 +14,7 @@
       "kind": "field",
       "prompt": "批次号",
       "value_type": "batch",
-      "aliases": ["生产批次号", "生产批号", "批次号", "批号", "LOT", "Batch"]
+      "aliases": ["生产批次号", "生产批号", "生产批次", "批次号", "批号", "LOT", "Batch"]
     },
     {
       "key": "production_date",
@@ -140,7 +140,7 @@
   "name_rejects": ["原产地", "产地", "地址", "规格"],
   "title_context": ["净含量", "净重", "规格", "LOT", "批号", "供应商", "生产日期"],
   "date_policy": {
-    "confirmed": false,
+    "confirmed": true,
     "endpoint": "inclusive",
     "subtract_day": false,
     "month_end": "clip",

@@ -96,19 +96,41 @@ def _judge_one(field: dict, spec: dict, key: str, width: float, height: float):
         return None, warning("VLM_FIELD_REJECTED", f"字段 {key} 的值不符合字段格式")
     if not _contains_value(key, quote, value):
         return None, warning("VLM_QUOTE_MISMATCH", f"字段 {key} 的引文对不上字段值")
+    if quad is not None:
+        visible, position_code = _raw_position(quad, spec)
+        if not visible:
+            return None, warning(position_code, f"字段 {key} 的位置落在不可见或遮挡区域")
     support, located = _locate_value(spec.get("ocr_blocks") or [], quad, key, value, block_ids)
     if support == "invalid_ids":
         if quad is not None:
+            layout = _layout_value(spec, key, value)
+            role, code, binding = _bind_role(spec, key, value, located or [], layout)
+            if role:
+                window = (binding or {}).get("near") or located or []
+                value_ids = [block.get("block_id") for block in located if block.get("block_id")]
+                prefix_ids = [
+                    block.get("block_id")
+                    for block in window
+                    if block.get("block_id") and block.get("block_id") not in set(value_ids)
+                ]
+                polygon = quad or _union_quad(located)
+                return {
+                    "key": key,
+                    "value_raw": value,
+                    "evidence_quote": quote,
+                    "polygon_roi": polygon,
+                    "role_basis": role,
+                    "polygon_precision": "model_quad",
+                    "block_ids": value_ids,
+                    "prefix_block_ids": prefix_ids,
+                    "value_block_ids": value_ids,
+                }, None
             return None, warning(
                 "VLM_UNVERIFIED_CLUE",
                 f"字段 {key} 的块编号无效，仅保留区域线索",
                 clue={"key": key, "value_raw": value, "evidence_quote": quote, "polygon_roi": quad, "role_basis": ""},
             )
         return None, _role_note("VLM_BLOCK_ID_INVALID", key, value, quote, [], located or [], "给出的 OCR 块编号无效，或对不上完整值")
-    if quad is not None:
-        visible, position_code = _raw_position(quad, spec)
-        if not visible:
-            return None, warning(position_code, f"字段 {key} 的位置落在不可见或遮挡区域")
     if support == "elsewhere":
         return None, warning("VLM_QUOTE_REGION", f"字段 {key} 的引文位于其他区域，不能为当前位置作证")
     if support != "value":
@@ -227,58 +249,22 @@ def _locate_value(blocks: list, quad, key: str, value: str, block_ids: list[str]
 
 def _bind_role(spec: dict, key: str, value: str, value_blocks: list, layout: str | None):
     from mie.recognition import _associated, _group_lines
+    from mie.recognition.field_binding import bind_field_role
 
-    prepared = []
-    for block in spec.get("ocr_blocks") or []:
-        item = dict(block)
-        if not item.get("polygon_raw"):
-            item["polygon_raw"] = item.get("polygon_roi") or []
-        prepared.append(item)
-    lines = _group_lines(prepared)
-    value_ids = {block.get("block_id") for block in value_blocks if block.get("block_id")}
-    matches = []
-    for index, line in enumerate(lines):
-        owned = [block for block in line["blocks"] if block.get("block_id") in value_ids]
-        if not owned:
-            continue
-        left = min(block["_x1"] for block in owned)
-        height = max(block["_h"] for block in line["blocks"])
-        limit = max(height * 2.5, 12.0)
-        near = []
-        for block in line["blocks"]:
-            if block.get("block_id") in value_ids or block["_x2"] <= left + 2 and left - block["_x2"] <= limit:
-                near.append(block)
-        near.sort(key=lambda block: block["_x1"])
-        current = _line_text(near)
-        text = current
-        if index and _associated(lines[index - 1], line):
-            text = f"{_line_text(lines[index - 1]['blocks'])}\n{current}"
-        role = local_role(key, text, value, layout_value=layout)
-        matches.append({"role": role, "near": near, "line": line["blocks"], "text": text})
-    good = [item for item in matches if item["role"]]
-    if len(good) > 1:
-        return None, "VLM_ROLE_UNCONFIRMED", good[0]
-    if len(good) == 1:
-        return good[0]["role"], None, good[0]
-    sample = matches[0] if matches else None
-    if sample is None:
-        return None, "VLM_LINE_BIND_FAILED", None
-    full = _line_text(sample["line"])
-    if local_role(key, full, value, layout_value=layout):
-        return None, "VLM_LINE_BIND_FAILED", sample
-    folded = fold_width(full)
-    spans = _value_spans(key, folded, value)
-    anchor = None
-    if spans:
-        same, previous = _nearest_anchor(folded, spans[0][0])
-        anchor = same or previous
-    if anchor and anchor[0] != key:
-        return None, "VLM_ROLE_MISMATCH", sample
-    if anchor and anchor[0] == key:
-        return None, "VLM_LINE_BIND_FAILED", sample
-    if key == "material_name" and layout and fold_width(layout) == fold_width(value):
-        return None, "VLM_ROLE_UNCONFIRMED", sample
-    return None, "VLM_PREFIX_UNRECOGNIZED", sample
+    return bind_field_role(
+        spec.get("ocr_blocks") or [],
+        key,
+        value,
+        value_blocks,
+        layout_value=layout,
+        local_role=local_role,
+        group_lines=_group_lines,
+        line_text=_line_text,
+        associated=_associated,
+        nearest_anchor=_nearest_anchor,
+        value_spans=_value_spans,
+        fold_width=fold_width,
+    )
 
 
 def _format_ok(key: str, value: str) -> bool:

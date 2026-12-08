@@ -1319,6 +1319,23 @@ def _vlm_result(
     }
 
 
+def canonicalize_ocr_blocks(blocks: list[dict], *, label_id: str, stage_revision: int = 1) -> list[dict]:
+    """为标签内 OCR 块分配稳定唯一的内部 block_id，保留服务侧编号便于排查。"""
+    counts: dict[str, int] = {}
+    stamped = f"{label_id}:r{stage_revision}"
+    out: list[dict] = []
+    for index, block in enumerate(blocks or []):
+        item = dict(block)
+        external = str(item.get("source_block_id") or item.get("block_id") or f"B{index + 1}")
+        item["source_block_id"] = external
+        seen = counts.get(external, 0)
+        counts[external] = seen + 1
+        suffix = f"#{seen}" if seen else ""
+        item["block_id"] = f"{stamped}:{external}{suffix}"
+        out.append(item)
+    return out
+
+
 def _ocr_read(engine, *args, **kwargs) -> tuple[list[dict], list[dict], dict]:
     out = engine.read(*args, **kwargs)
     if len(out) == 2:
