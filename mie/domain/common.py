@@ -22,8 +22,7 @@ STAGE_CATALOG = [
     {"stage_id": "FIELD_VLM", "name": "字段补读"},
     {"stage_id": "STK_CODES", "name": "STK 读码"},
     {"stage_id": "PPR_CODES", "name": "PPR 读码"},
-    {"stage_id": "VERIFY", "name": "订单核验"},
-    {"stage_id": "FINALIZE", "name": "结果合并"},
+    {"stage_id": "FINALIZE", "name": "生成识别结果"},
 ]
 
 STAGE_IDS = [item["stage_id"] for item in STAGE_CATALOG]
@@ -40,23 +39,21 @@ STAGE_PREREQUISITES = {
     "FIELD_VLM": ["EXTRACT"],
     "STK_CODES": ["CROP"],
     "PPR_CODES": ["CROP"],
-    "VERIFY": ["FIELD_VLM", "STK_CODES", "PPR_CODES"],
-    "FINALIZE": ["VERIFY"],
+    "FINALIZE": ["PARSEQ", "FIELD_VLM", "STK_CODES", "PPR_CODES"],
 }
 
 # 重跑某节点时失效的后续节点。码支路与裁剪不随 OCR 失效。
 DOWNSTREAM = {
     "RECEIVE": [s for s in STAGE_IDS if s != "RECEIVE"],
-    "QUALITY": ["DETECT", "CROP", "OCR", "EXTRACT", "PARSEQ", "FIELD_VLM", "STK_CODES", "PPR_CODES", "VERIFY", "FINALIZE"],
-    "DETECT": ["CROP", "OCR", "EXTRACT", "PARSEQ", "FIELD_VLM", "STK_CODES", "PPR_CODES", "VERIFY", "FINALIZE"],
-    "CROP": ["OCR", "EXTRACT", "PARSEQ", "FIELD_VLM", "STK_CODES", "PPR_CODES", "VERIFY", "FINALIZE"],
-    "OCR": ["EXTRACT", "PARSEQ", "FIELD_VLM", "VERIFY", "FINALIZE"],
-    "EXTRACT": ["PARSEQ", "FIELD_VLM", "VERIFY", "FINALIZE"],
-    "PARSEQ": ["VERIFY", "FINALIZE"],
-    "FIELD_VLM": ["VERIFY", "FINALIZE"],
-    "STK_CODES": ["VERIFY", "FINALIZE"],
-    "PPR_CODES": ["VERIFY", "FINALIZE"],
-    "VERIFY": ["FINALIZE"],
+    "QUALITY": ["DETECT", "CROP", "OCR", "EXTRACT", "PARSEQ", "FIELD_VLM", "STK_CODES", "PPR_CODES", "FINALIZE"],
+    "DETECT": ["CROP", "OCR", "EXTRACT", "PARSEQ", "FIELD_VLM", "STK_CODES", "PPR_CODES", "FINALIZE"],
+    "CROP": ["OCR", "EXTRACT", "PARSEQ", "FIELD_VLM", "STK_CODES", "PPR_CODES", "FINALIZE"],
+    "OCR": ["EXTRACT", "PARSEQ", "FIELD_VLM", "FINALIZE"],
+    "EXTRACT": ["PARSEQ", "FIELD_VLM", "FINALIZE"],
+    "PARSEQ": ["FINALIZE"],
+    "FIELD_VLM": ["FINALIZE"],
+    "STK_CODES": ["FINALIZE"],
+    "PPR_CODES": ["FINALIZE"],
     "FINALIZE": [],
 }
 
@@ -71,7 +68,6 @@ RUN_ORDER = [
     "PARSEQ",
     "STK_CODES",
     "PPR_CODES",
-    "VERIFY",
     "FINALIZE",
 ]
 

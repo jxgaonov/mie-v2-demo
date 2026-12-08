@@ -5,6 +5,8 @@ import re
 import threading
 from pathlib import Path
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -12,6 +14,9 @@ from pydantic import BaseModel, Field
 
 from mie.application import business_profile, frozen_profile
 from mie.application.executor import current_task_view, execute_stage, process_outbox, run_all
+from mie.application.published_result import effective_published_snapshot, finalize_published_for_views, revision_pending_commit
+from mie.application.result_consumer import ResultConsumer
+from mie.persistence.result_queue import ResultQueue
 from mie.config import Settings
 from mie.domain.common import STAGE_CATALOG, STAGE_IDS, STAGE_PREREQUISITES, ApiError, digest_of, new_id, utc_now
 from mie.imaging.decode import decode_image
@@ -74,13 +79,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     reload_semantics(settings.field_semantics)
     db = Database(settings.db_path)
     db.migrate()
-    app = FastAPI(title="MIE 2.0 Demo", default_response_class=_UTF8JSON)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        consumer = app.state.result_consumer
+        consumer.start()
+        consumer.drain_once()
+        yield
+        consumer.stop()
+
+    app = FastAPI(title="MIE 2.0 Demo", default_response_class=_UTF8JSON, lifespan=lifespan)
     app.state.settings = settings
     app.state.db = db
+    app.state.result_queue = ResultQueue(settings.data_dir)
     from mie.adapters import EngineBundle
 
     app.state.engines = EngineBundle(settings)
     app.state.engines.bind_repo(_repo(app))
+    app.state.result_consumer = ResultConsumer(_repo(app), app.state.result_queue)
     app.state.locks = {}
     if STATIC.exists():
         app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -143,7 +159,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         task = repo.get_task(task_id, _caller(request, settings))
         if task is None:
             raise ApiError(404, "NOT_FOUND", "任务不存在", task_id=task_id)
-        return current_task_view(task, repo)
+        return current_task_view(task, repo, app.state.result_queue)
 
     @app.get("/v1/tasks/{task_id}/stages")
     def get_stages(task_id: str, request: Request):
@@ -151,15 +167,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         task = repo.get_task(task_id, _caller(request, settings))
         if task is None:
             raise ApiError(404, "NOT_FOUND", "任务不存在", task_id=task_id)
+        published = finalize_published_for_views(task, repo, app.state.result_queue)
+        snapshot = effective_published_snapshot(task, repo, app.state.result_queue)
         stages = []
         for stage_id in STAGE_IDS:
             row = repo.latest_stage(task_id, stage_id)
             if row is None:
                 continue
             body = repo.read_json(row.get("output_ref")) if row.get("output_ref") else None
-            stages.append({
+            status = row["status"]
+            if stage_id == "FINALIZE" and published and snapshot and int(snapshot.get("finalize_stage_revision") or 0) == int(row["stage_revision"]):
+                status = "COMPLETED"
+                if body and isinstance(body.get("payload"), dict) and snapshot.get("response"):
+                    body = dict(body)
+                    body["payload"] = dict(body["payload"])
+                    body["payload"]["response"] = snapshot["response"]
+            stage_item = {
                 "stage_id": stage_id,
-                "status": row["status"],
+                "status": status,
                 "stage_revision": row["stage_revision"],
                 "prerequisites": STAGE_PREREQUISITES[stage_id],
                 "queue_ms": row.get("queue_ms"),
@@ -169,11 +194,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "warnings": row.get("warnings") or [],
                 "reason": row.get("reason"),
                 "dispatches": row.get("dispatches") or [],
-            })
+            }
+            if stage_id == "OCR":
+                payload = (body or {}).get("payload") or {}
+                timings = payload.get("timings_ms")
+                if timings:
+                    stage_item["timings_ms"] = timings
+            stages.append(stage_item)
+        task_status = task["status"]
+        if published:
+            task_status = "DONE"
+        active_run = None if published else task.get("active_run")
         return {
             "task_id": task_id,
-            "task_status": task["status"],
-            "active_run": task.get("active_run"),
+            "task_status": task_status,
+            "active_run": active_run,
             "catalog": STAGE_CATALOG,
             "stages": stages,
         }
@@ -191,16 +226,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             body = repo.read_json(row.get("output_ref")) if row and row.get("output_ref") else None
             stages.append({"stage": row, "body": body})
         result = repo.latest_result(task_id)
-        verify = None
+        recognition = None
         for item in stages:
-            if item["stage"] and item["stage"]["stage_id"] == "VERIFY":
-                verify = (item["body"] or {}).get("payload")
+            sid = (item.get("stage") or {}).get("stage_id")
+            if sid == "FINALIZE":
+                recognition = (item["body"] or {}).get("payload")
+        if not recognition or not recognition.get("evidence"):
+            for item in stages:
+                if item["stage"] and item["stage"]["stage_id"] == "VERIFY":
+                    recognition = (item["body"] or {}).get("payload")
+                    break
+        ocr_trace = None
+        for item in stages:
+            row = item.get("stage")
+            if row and row.get("stage_id") == "OCR":
+                payload = ((item.get("body") or {}).get("payload")) or {}
+                ocr_trace = {
+                    "timings_ms": payload.get("timings_ms"),
+                    "dispatches": row.get("dispatches") or [],
+                }
+                break
         return {
             "task": {key: task[key] for key in ("task_id", "status", "business_type", "config", "order_snapshot", "run_mode", "run_attempt")},
             "stages": stages,
             "events": repo.list_events(task_id),
             "dispatches": repo.list_dispatches(task_id),
-            "evidence": (verify or {}).get("evidence") or [],
+            "ocr": ocr_trace,
+            "evidence": (recognition or {}).get("evidence") or [],
             "reviews": repo.list_reviews(task_id),
             "result_revision": None if result is None else result["revision"],
         }
@@ -218,6 +270,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             expected_revision=body.expected_revision,
             rerun=body.rerun,
             budget_ms=settings.demo_stage_budget_ms,
+            result_queue=app.state.result_queue,
+            result_consumer=app.state.result_consumer,
         )
         stage = result["stage"]
         return JSONResponse(
@@ -235,10 +289,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def run_all_route(task_id: str, request: Request):
         repo = _repo(app)
         caller = _caller(request, settings)
-        outcome = run_all(repo, app.state.engines, settings, task_id, caller)
+        outcome = run_all(
+            repo,
+            app.state.engines,
+            settings,
+            task_id,
+            caller,
+            result_queue=app.state.result_queue,
+            result_consumer=app.state.result_consumer,
+        )
         task = repo.get_task(task_id, caller)
         if outcome["done"]:
-            return JSONResponse(status_code=200, content=current_task_view(task, repo))
+            return JSONResponse(status_code=200, content=current_task_view(task, repo, app.state.result_queue))
         return JSONResponse(status_code=202, content={"task_id": task_id, "run_id": outcome["run_id"], "started": outcome["started"]})
 
     @app.post("/v1/tasks/{task_id}/reviews")
@@ -250,6 +312,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise ApiError(404, "NOT_FOUND", "任务不存在", task_id=task_id)
         if body.outcome not in {"CONFIRMED", "UNRESOLVED", "REJECTED"}:
             raise ApiError(400, "INVALID_REQUEST", "复核结论不在允许范围内", task_id=task_id)
+        if revision_pending_commit(task, repo, app.state.result_queue, body.based_on_result_revision):
+            raise ApiError(503, "RESULT_PERSIST_PENDING", "结果已发布，后台落库尚未完成，请稍后重试", task_id=task_id)
         idem = body.idempotency_key or body.review_id or new_id()
         target = ":".join([body.raw_image_id or "", body.label_id or "", body.key or "order"])
         status, existing = repo.add_review_event({
@@ -320,7 +384,7 @@ def _accept(app: FastAPI, caller: str, payload: TaskCreate):
         raw = strict_b64decode(item)
         decoded.append(decode_image(raw, max_bytes=settings.max_image_bytes, max_pixels=settings.max_pixels, image_index=index))
     profile = frozen_profile(payload.config.business_type, settings)
-    snapshot = _snapshot(profile["business"], payload.order_context)
+    snapshot = None
     digest_body = {
         "caller": caller,
         "images": [item["sha256"] for item in decoded],
@@ -348,7 +412,7 @@ def _accept(app: FastAPI, caller: str, payload: TaskCreate):
         "enable_vlm_fallback": bool(payload.config.enable_vlm_fallback) and settings.enable_vlm_fallback_server,
         "qr_only": payload.config.qr_only,
         "vlm_acceptance": payload.config.vlm_acceptance if payload.config.vlm_acceptance in {"legacy", "strict"} else None,
-        "order_requested": payload.order_context is not None,
+        "order_requested": False,
     }
     now = utc_now()
     images = []

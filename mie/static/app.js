@@ -9,8 +9,7 @@ let STAGES = [
   ["FIELD_VLM", "字段补读"],
   ["STK_CODES", "STK 读码"],
   ["PPR_CODES", "PPR 读码"],
-  ["VERIFY", "订单核验"],
-  ["FINALIZE", "结果合并"],
+  ["FINALIZE", "生成识别结果"],
 ];
 
 const STAGE_ENGINES = {
@@ -519,7 +518,7 @@ const esc = (text) =>
 
 function fieldDecisions(labelId, field) {
   if (field.decisions) return field.decisions;
-  const resolved = state.stages.find((item) => item.stage_id === "VERIFY")?.outputs?.resolved || {};
+  const resolved = state.stages.find((item) => item.stage_id === "FINALIZE")?.outputs?.resolved || {};
   const match = (resolved[labelId] || []).find((item) => item.key === field.key);
   return (match?.candidates || [])
     .filter((item) => item.acceptance)
@@ -619,7 +618,6 @@ function summaryBlocks() {
     ? statusOf(task.task_status || state.snapshot?.task_status)
     : ["未收图", ""];
   const stageStatus = statusOf(stage?.status || "BLOCKED");
-  const verify = task.verification_status ? VERIFY[task.verification_status] : null;
   const order = task.order_verification || {};
   const warnings = [...new Set((stage?.warnings || []).map((item) => item.message || item.code))];
 
@@ -641,16 +639,19 @@ function summaryBlocks() {
     ...clientTimingRows(),
   ])}</section>`);
 
-  const extra = [];
-  if (order.order_id) extra.push(["订单", `${order.order_id} · ${order.order_line_id ?? "\u2014"}`]);
-  const material = order.material;
-  const batch = order.batch;
-  if (material?.status) extra.push(["物料", `${(VERIFY[material.status] || [material.status])[0]}${material.observed ? ` · ${material.observed}` : ""}`, (VERIFY[material.status] || [])[1]]);
-  if (batch?.status) extra.push(["批次", `${(VERIFY[batch.status] || [batch.status])[0]}${batch.observed ? ` · ${batch.observed}` : ""}`, (VERIFY[batch.status] || [])[1]]);
-  blocks.push(`<section class="sec"><h2>核验结论</h2>${rows([
-    ["结论", verify ? verify[0] : "未核验", verify ? verify[1] : ""],
-    ...extra,
-  ])}</section>`);
+  if (order.order_id || order.material || order.batch) {
+    const verify = task.verification_status ? VERIFY[task.verification_status] : null;
+    const extra = [];
+    if (order.order_id) extra.push(["订单", `${order.order_id} · ${order.order_line_id ?? "\u2014"}`]);
+    const material = order.material;
+    const batch = order.batch;
+    if (material?.status) extra.push(["物料", `${(VERIFY[material.status] || [material.status])[0]}${material.observed ? ` · ${material.observed}` : ""}`, (VERIFY[material.status] || [])[1]]);
+    if (batch?.status) extra.push(["批次", `${(VERIFY[batch.status] || [batch.status])[0]}${batch.observed ? ` · ${batch.observed}` : ""}`, (VERIFY[batch.status] || [])[1]]);
+    blocks.push(`<section class="sec"><h2>核验结论</h2>${rows([
+      ["结论", verify ? verify[0] : "未核验", verify ? verify[1] : ""],
+      ...extra,
+    ])}</section>`);
+  }
 
   const detected = detectRows();
   if (detected) blocks.push(detected);
@@ -743,7 +744,7 @@ function layoutRows() {
         return `<h2 class="sub">${esc(item.label_id || "")}</h2><div class="note">无执行记录</div>`;
       }
       const plan = plans.find((row) => row.label_id === item.label_id);
-      const verified = state.stages.find((row) => row.stage_id === "VERIFY");
+      const verified = state.stages.find((row) => row.stage_id === "FINALIZE");
       const gates = (route.gates || [])
         .map(
           (gate) => `<li class="fld">
@@ -964,7 +965,6 @@ async function receive() {
     flash("先选择图片", true);
     return;
   }
-  const orderId = $("order-id").value.trim();
   const body = {
     image_base64: state.files.map((item) => item.base64),
     config: {
@@ -973,9 +973,6 @@ async function receive() {
       qr_only: $("qr-only").checked,
     },
   };
-  if (orderId) {
-    body.order_context = { order_id: orderId, order_line_id: $("order-line").value.trim() || "10" };
-  }
   const created = await api("/v1/tasks", { method: "POST", body: JSON.stringify(body) });
   state.taskId = created.task_id;
   state.stage = "RECEIVE";

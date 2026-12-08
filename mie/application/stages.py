@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import time
+from pathlib import Path
 from typing import Any
 
 import cv2
@@ -20,7 +21,7 @@ from mie.imaging.geometry import (
     polygon_bounds,
     work_size_for,
 )
-from mie.adapters import merge_codes
+from mie.adapters import _ocr_read, merge_codes
 from mie.imaging.labels import (
     assign_roles,
     canonical_class_names,
@@ -55,8 +56,6 @@ from mie.recognition import (
     rules_scope,
     select_uie_prompts,
 )
-from mie.verification import bind_packages, verify
-
 
 def run_stage(stage_id: str, task: dict, repo, engines, settings, budget_ms: int) -> dict:
     started = time.perf_counter()
@@ -71,7 +70,6 @@ def run_stage(stage_id: str, task: dict, repo, engines, settings, budget_ms: int
         "FIELD_VLM": stage_field_vlm,
         "STK_CODES": stage_codes,
         "PPR_CODES": stage_codes,
-        "VERIFY": stage_verify,
         "FINALIZE": stage_finalize,
     }
     handler = handlers[stage_id]
@@ -837,37 +835,91 @@ def _append_retry(text: str, item: dict) -> str:
 def stage_ocr(task, repo, engines, settings, budget_ms: int) -> dict:
     if task["config"].get("qr_only"):
         return {"status": "SKIPPED", "reason": "QR_ONLY", "warnings": [], "payload": {"documents": []}, "dispatches": []}
+    labels_load_started = time.perf_counter()
     labels = [item for item in _labels(repo, task["task_id"]) if item.get("role") == "supplier" and item.get("crop_status") == "READY"]
+    labels_load_ms = elapsed_ms(labels_load_started)
     if not labels:
         return {"status": "SKIPPED", "reason": "NO_SUPPLIER_ROI", "warnings": [], "payload": {"documents": []}, "dispatches": []}
     documents = []
     dispatches = []
     warnings = []
+    per_label_timings: list[dict] = []
+    use_http = getattr(engines.ocr, "backend", "") == "paddleocr-http"
     for label in labels:
-        roi = load_bgr(repo.asset_path(label["roi_ref"], ".png"))
+        spec = _ocr_spec(task, repo, "OCR", "FIRST_READ", label, budget_ms, settings)
+        roi_path = repo.asset_path(label["roi_ref"], ".png")
 
-        def runner(label=label, roi=roi):
-            blocks, notes = engines.ocr.read(roi, label["sha256"], label.get("roi_to_raw"))
-            return {"blocks": blocks, "notes": notes}
+        def runner(label=label, roi_path=roi_path, spec=spec, use_http=use_http):
+            roi_read_started = time.perf_counter()
+            roi_png_bytes = None
+            roi_bgr = None
+            if use_http:
+                try:
+                    roi_png_bytes = Path(roi_path).read_bytes()
+                except OSError as exc:
+                    read_ms = elapsed_ms(roi_read_started)
+                    return {
+                        "blocks": [],
+                        "notes": [warning("OCR_ENGINE_ERROR", f"无法读取安全 ROI: {exc}", label_id=label["label_id"])],
+                        "timings_ms": {"roi_read_ms": read_ms},
+                    }
+            else:
+                roi_bgr = load_bgr(roi_path)
+            roi_read_ms = elapsed_ms(roi_read_started)
+            blocks, notes, read_timings = engines.ocr.read(
+                roi_bgr,
+                label["sha256"],
+                label.get("roi_to_raw"),
+                roi_png_bytes=roi_png_bytes,
+                request_id=spec.get("request_id"),
+            )
+            timings_ms = dict(read_timings or {})
+            timings_ms["roi_read_ms"] = roi_read_ms
+            return {"blocks": blocks, "notes": notes, "timings_ms": timings_ms}
 
-        receipt = engines.ocr_sched.submit(_ocr_spec(task, repo, "OCR", "FIRST_READ", label, budget_ms, settings), runner)
+        receipt = engines.ocr_sched.submit(spec, runner)
         dispatches.append(receipt)
         value = receipt.get("value") or {}
         notes = value.get("notes") or []
         warnings.extend(notes)
         if receipt.get("reason"):
             warnings.append(warning(receipt["reason"], "OCR 首读未完成", raw_image_id=label["raw_image_id"], label_id=label["label_id"]))
+        classify_started = time.perf_counter()
+        kept, excluded = _partition_blocks(value.get("blocks") or [], label)
+        classify_ms = elapsed_ms(classify_started)
+        per_label_timings.append({
+            "label_id": label["label_id"],
+            "raw_image_id": label["raw_image_id"],
+            "input_ref": label.get("roi_ref"),
+            "request_id": receipt.get("request_id"),
+            "classify_ms": classify_ms,
+            "dispatch": receipt.get("timings_ms"),
+            "read": (value.get("timings_ms") or {}),
+        })
         documents.append({
             "label_id": label["label_id"],
             "raw_image_id": label["raw_image_id"],
             "sha256": label["sha256"],
-            "blocks": _kept_blocks(value.get("blocks") or [], label),
-            "excluded_blocks": _excluded_blocks(value.get("blocks") or [], label),
+            "blocks": kept,
+            "excluded_blocks": excluded,
             "ocr_signature": _ocr_signature(task, engines),
             "roi_version": label.get("roi_ref"),
         })
-    queue_ms = sum(int(item.get("queue_ms") or 0) for item in dispatches)
-    return {"status": "COMPLETED", "warnings": warnings, "reason": None, "queue_ms": queue_ms, "payload": {"documents": documents}, "dispatches": dispatches}
+    queue_ms = sum(int(item.get("scheduler_wait_ms") or item.get("queue_ms") or 0) for item in dispatches)
+    return {
+        "status": "COMPLETED",
+        "warnings": warnings,
+        "reason": None,
+        "queue_ms": queue_ms,
+        "payload": {
+            "documents": documents,
+            "timings_ms": {
+                "labels_load_ms": labels_load_ms,
+                "labels": per_label_timings,
+            },
+        },
+        "dispatches": dispatches,
+    }
 
 
 def stage_extract(task, repo, engines, settings, budget_ms: int) -> dict:
@@ -1404,7 +1456,7 @@ def stage_codes(task, repo, engines, settings, budget_ms: int, role: str) -> dic
     return {"status": "COMPLETED", "warnings": warnings, "reason": None, "payload": {"results": results}}
 
 
-def stage_verify(task, repo, engines, settings, budget_ms: int) -> dict:
+def build_finalize_payload(task: dict, repo) -> dict:
     labels = _labels(repo, task["task_id"])
     extracted = {item["label_id"]: item for item in _payload(repo, task["task_id"], "EXTRACT").get("labels") or []}
     parseq_reads = _payload(repo, task["task_id"], "PARSEQ").get("reads") or []
@@ -1436,15 +1488,19 @@ def stage_verify(task, repo, engines, settings, budget_ms: int) -> dict:
                     )
                 )
             candidates = rebuild_expiry(candidates, verify_rules)
-            resolved = resolve_fields(candidates, required_keys=list(dict.fromkeys([*FIELD_KEYS, *required])), occluded_polygons=_region_outers(label.get("occluded_regions")))
+            resolved = resolve_fields(
+                candidates,
+                required_keys=list(dict.fromkeys([*FIELD_KEYS, *required])),
+                occluded_polygons=_region_outers(label.get("occluded_regions")),
+            )
         for field in resolved:
             for cand in field.get("candidates") or []:
                 if cand.get("evidence_ids"):
                     evidence.append(_evidence_from_candidate(task["task_id"], label, cand, field["status"]))
         resolved_by_label[label["label_id"]] = resolved
     codes = []
-    for stage_id in ("STK_CODES", "PPR_CODES"):
-        for result in _payload(repo, task["task_id"], stage_id).get("results") or []:
+    for code_stage in ("STK_CODES", "PPR_CODES"):
+        for result in _payload(repo, task["task_id"], code_stage).get("results") or []:
             for code in result.get("codes") or []:
                 item = dict(code)
                 item["accepted"] = True
@@ -1462,48 +1518,17 @@ def stage_verify(task, repo, engines, settings, budget_ms: int) -> dict:
                 })
     for code in codes:
         code["evidence_id"] = code.get("evidence_id")
-    binding = bind_packages(labels, codes, task["profile_snapshot"]["business"])
-    for member in binding.get("members") or []:
-        match = next((code for code in codes if code.get("label_id") == member["label_id"] and (code.get("payload_raw") or code.get("payload")) == member.get("code_payload")), None)
-        if match:
-            member["evidence_id"] = match.get("evidence_id")
-    result = verify(
-        task.get("order_snapshot"),
-        resolved_by_label,
-        binding,
-        task["profile_snapshot"]["business"],
-        identification_only=not task["config"].get("order_requested"),
-    )
-    return {
-        "status": "COMPLETED",
-        "warnings": [],
-        "reason": result.get("verification_status"),
-        "payload": {
-            "resolved": resolved_by_label,
-            "binding": result["package_binding"],
-            "verification": result,
-            "evidence": evidence,
-            "codes": codes,
-        },
-    }
+    return {"resolved": resolved_by_label, "evidence": evidence, "codes": codes}
 
 
 def stage_finalize(task, repo, engines, settings, budget_ms: int) -> dict:
-    from mie.application.project import project_response
-
-    modes = task.get("meta") or {}
-    response = project_response(task, repo, run_mode=task.get("run_mode") or modes.get("run_mode") or "manual")
-    revision = 1
-    previous = repo.latest_result(task["task_id"])
-    if previous:
-        revision = previous["revision"] + 1
-    trace_ref = repo.write_json(task["task_id"], f"trace-{revision}.json", {"task_id": task["task_id"], "revision": revision})
-    repo.save_result(task["task_id"], revision, response, trace_ref)
-    repo.insert_outbox(new_id(), f"{task['task_id']}:{revision}:archive", task["task_id"], {"revision": revision})
-    if response.get("verification_status") in {"REVIEW", "MISMATCH"}:
-        repo.insert_review_case(new_id(), task["task_id"], revision, "order")
-    repo.set_task_status(task["task_id"], "DONE", verification_status=response.get("verification_status"))
-    return {"status": "COMPLETED", "warnings": [], "reason": None, "payload": {"revision": revision, "response": response}}
+    """字段定稿、读码汇总与证据；追踪与 SQLite 由发布路径处理。"""
+    return {
+        "status": "COMPLETED",
+        "warnings": [],
+        "reason": None,
+        "payload": build_finalize_payload(task, repo),
+    }
 
 
 def _payload(repo, task_id: str, stage_id: str) -> dict:
@@ -1721,7 +1746,7 @@ def reread_vlm_clues(roi, roi_to_raw, clues: list[dict], ocr, sha: str, *, deadl
         if crop is None:
             pending.extend(group)
             continue
-        blocks, _notes = ocr.read(crop, f"{sha}:vlm-clue", None)
+        blocks, _notes, _timings = _ocr_read(ocr, crop, f"{sha}:vlm-clue", None)
         if time.perf_counter() > deadline:
             for clue in group:
                 expired = dict(clue)
@@ -1747,7 +1772,7 @@ def promote_vlm_clue(roi, roi_to_raw, clue: dict, ocr, sha: str) -> dict | None:
     crop = _clue_crop(roi, [clue.get("polygon_roi")])
     if crop is None:
         return None
-    blocks, _notes = ocr.read(crop, f"{sha}:vlm-clue", None)
+    blocks, _notes, _timings = _ocr_read(ocr, crop, f"{sha}:vlm-clue", None)
     text = "\n".join(block.get("text") or "" for block in blocks)
     return _confirm_reread_text(text, blocks, clue, roi_to_raw, getattr(ocr, "backend", ""))
 
@@ -1988,19 +2013,27 @@ def _vlm_plan(route: dict, resolved: list[dict], required: list[str], fallback: 
     return {"targets": fields, "trigger": "LEGACY"}
 
 
-def _kept_blocks(blocks: list[dict], label: dict) -> list[dict]:
-    kept = [block for block, _reason in _classify_blocks(blocks, label) if _reason is None]
-    kept.sort(key=lambda item: (item.get("line_id", 0), item.get("column_id", 0), item.get("block_id", "")))
-    return kept
-
-
-def _excluded_blocks(blocks: list[dict], label: dict) -> list[dict]:
-    excluded = []
+def _partition_blocks(blocks: list[dict], label: dict) -> tuple[list[dict], list[dict]]:
+    kept: list[dict] = []
+    excluded: list[dict] = []
     for block, reason in _classify_blocks(blocks, label):
         if reason:
             item = dict(block)
             item["exclude_reason"] = reason
             excluded.append(item)
+        else:
+            kept.append(block)
+    kept.sort(key=lambda item: (item.get("line_id", 0), item.get("column_id", 0), item.get("block_id", "")))
+    return kept, excluded
+
+
+def _kept_blocks(blocks: list[dict], label: dict) -> list[dict]:
+    kept, _excluded = _partition_blocks(blocks, label)
+    return kept
+
+
+def _excluded_blocks(blocks: list[dict], label: dict) -> list[dict]:
+    _kept, excluded = _partition_blocks(blocks, label)
     return excluded
 
 

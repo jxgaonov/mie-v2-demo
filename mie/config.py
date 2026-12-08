@@ -155,3 +155,5 @@ class Settings:
         self.assets_dir.mkdir(parents=True, exist_ok=True)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         (self.data_dir / "tasks").mkdir(parents=True, exist_ok=True)
+        (self.data_dir / "pending-results").mkdir(parents=True, exist_ok=True)
+        (self.data_dir / "pending-results" / "failed").mkdir(parents=True, exist_ok=True)

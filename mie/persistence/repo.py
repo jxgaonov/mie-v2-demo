@@ -409,6 +409,107 @@ class Repository:
         self.update_meta(task_id, mutate)
         return holder
 
+    def commit_final_result(self, envelope: dict) -> str:
+        """单笔事务落最终结果。返回 committed / already / stale / rejected。"""
+
+        def op(conn):
+            task_id = envelope["task_id"]
+            result_revision = int(envelope["result_revision"])
+            stage_revision = int(envelope["finalize_stage_revision"])
+            row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if row is None:
+                return "rejected"
+            stage = conn.execute(
+                """
+                SELECT * FROM demo_stages WHERE task_id=? AND stage_id='FINALIZE'
+                ORDER BY stage_revision DESC LIMIT 1
+                """,
+                (task_id,),
+            ).fetchone()
+            if stage is None or int(stage["stage_revision"]) != stage_revision:
+                return "stale"
+            existing = conn.execute(
+                "SELECT * FROM task_results WHERE task_id=? AND revision=?",
+                (task_id, result_revision),
+            ).fetchone()
+            if existing:
+                if stage["status"] != "COMPLETED":
+                    _apply_finalize_row(conn, stage, envelope)
+                _maybe_clear_active_run(conn, task_id, envelope)
+                return "already"
+            latest = conn.execute(
+                "SELECT MAX(revision) AS rev FROM task_results WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+            latest_rev = int(latest["rev"]) if latest and latest["rev"] is not None else 0
+            if result_revision < latest_rev and stage["status"] == "COMPLETED":
+                conn.execute(
+                    """
+                    INSERT INTO task_results (task_id, revision, response_json, trace_manifest_ref, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(task_id, revision) DO NOTHING
+                    """,
+                    (task_id, result_revision, dumps(envelope["response"]), envelope.get("trace_ref"), utc_now()),
+                )
+                return "stale"
+            if stage["status"] == "RUNNING":
+                token = envelope.get("claim_token")
+                if token and stage["claim_token"] != token:
+                    return "stale"
+            elif stage["status"] == "COMPLETED":
+                return "already"
+            elif stage["status"] not in {"RUNNING"}:
+                return "stale"
+            _apply_finalize_row(conn, stage, envelope)
+            conn.execute(
+                """
+                INSERT INTO task_results (task_id, revision, response_json, trace_manifest_ref, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(task_id, revision) DO UPDATE SET
+                  response_json=excluded.response_json,
+                  trace_manifest_ref=excluded.trace_manifest_ref
+                """,
+                (task_id, result_revision, dumps(envelope["response"]), envelope.get("trace_ref"), utc_now()),
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO outbox (event_id, dedupe_key, event_type, task_id, payload_json, status, attempt, next_at)
+                VALUES (?, ?, 'archive', ?, ?, 'PENDING', 0, ?)
+                """,
+                (
+                    envelope.get("outbox_event_id"),
+                    envelope.get("outbox_dedupe_key"),
+                    task_id,
+                    dumps({"revision": result_revision}),
+                    utc_now(),
+                ),
+            )
+            if envelope.get("review_case_id"):
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO review_cases (review_id, task_id, base_revision, target_key, status, created_at)
+                    VALUES (?, ?, ?, 'order', 'OPEN', ?)
+                    """,
+                    (envelope["review_case_id"], task_id, result_revision, utc_now()),
+                )
+            verification = envelope.get("verification_status") or _task(row).get("verification_status")
+            active_run = row["active_run"]
+            run_id = envelope.get("run_id")
+            clear_run = run_id and active_run == run_id
+            if clear_run:
+                conn.execute(
+                    "UPDATE tasks SET status='DONE', verification_status=?, active_run=NULL, run_mode=COALESCE(run_mode, ?) WHERE task_id=?",
+                    (verification, row["run_mode"], task_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE tasks SET status='DONE', verification_status=? WHERE task_id=?",
+                    (verification, task_id),
+                )
+            return "committed"
+
+        return self.db.write(op)
+
     def save_result(self, task_id: str, revision: int, response: dict, trace_ref: str) -> None:
         def op(conn):
             conn.execute(
@@ -520,8 +621,23 @@ class Repository:
                 (event["task_id"],),
             ).fetchone()
             current = latest["rev"] if latest and latest["rev"] is not None else None
+            stage = conn.execute(
+                """
+                SELECT stage_revision, status FROM demo_stages
+                WHERE task_id=? AND stage_id='FINALIZE'
+                ORDER BY stage_revision DESC LIMIT 1
+                """,
+                (event["task_id"],),
+            ).fetchone()
+            if stage and stage["status"] == "COMPLETED":
+                finalized = conn.execute(
+                    "SELECT revision FROM task_results WHERE task_id=? ORDER BY revision DESC LIMIT 1",
+                    (event["task_id"],),
+                ).fetchone()
+                if finalized:
+                    current = finalized["revision"]
             if current is None or int(event["base_revision"]) != int(current):
-                return "conflict", {"current_revision": current}
+                return "conflict", {"current_revision": current, "finalize_stage_revision": None if stage is None else stage["stage_revision"]}
             conn.execute(
                 """
                 INSERT INTO review_events (
@@ -767,6 +883,59 @@ class Repository:
             return {"ocr": [dict(r) for r in ocr], "vlm": [dict(r) for r in vlm]}
 
         return self.db.read(op)
+
+
+def _apply_finalize_row(conn, stage, envelope: dict) -> None:
+    task_id = envelope["task_id"]
+    cur = conn.execute(
+        """
+        UPDATE demo_stages
+        SET status='COMPLETED', output_ref=?, warnings_json=?, reason=?, queue_ms=?, execution_ms=?,
+            finished_at=?, dispatches_json=?, claim_token=NULL
+        WHERE task_id=? AND stage_id='FINALIZE' AND stage_revision=? AND status='RUNNING'
+        """,
+        (
+            envelope.get("output_ref"),
+            dumps(envelope.get("warnings_json") or []),
+            envelope.get("reason"),
+            envelope.get("queue_ms"),
+            envelope.get("execution_ms"),
+            utc_now(),
+            dumps(envelope.get("dispatches") or []),
+            task_id,
+            int(envelope["finalize_stage_revision"]),
+        ),
+    )
+    if cur.rowcount != 1 and stage["status"] == "COMPLETED":
+        return
+    conn.execute(
+        """
+        INSERT INTO stage_events (
+          event_id, task_id, run_attempt, stage, stage_revision, status, duration_ms,
+          warnings_json, payload_ref, created_at
+        ) VALUES (?, ?, ?, 'FINALIZE', ?, 'COMPLETED', ?, ?, ?, ?)
+        ON CONFLICT(event_id) DO NOTHING
+        """,
+        (
+            envelope.get("event_id"),
+            task_id,
+            envelope.get("run_attempt"),
+            int(envelope["finalize_stage_revision"]),
+            envelope.get("execution_ms"),
+            dumps(envelope.get("warnings_json") or []),
+            envelope.get("output_ref"),
+            utc_now(),
+        ),
+    )
+
+
+def _maybe_clear_active_run(conn, task_id: str, envelope: dict) -> None:
+    row = conn.execute("SELECT active_run FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+    if row is None:
+        return
+    run_id = envelope.get("run_id")
+    if run_id and row["active_run"] == run_id:
+        conn.execute("UPDATE tasks SET active_run=NULL WHERE task_id=?", (task_id,))
 
 
 def _vlm_insert(conn, row: dict) -> None:

@@ -313,7 +313,15 @@ class OcrEngine:
             return self.backend
         return ""
 
-    def read(self, roi_bgr: np.ndarray, sha256: str, roi_to_raw: list[float] | None) -> tuple[list[dict], list[dict]]:
+    def read(
+        self,
+        roi_bgr: np.ndarray | None,
+        sha256: str,
+        roi_to_raw: list[float] | None,
+        *,
+        roi_png_bytes: bytes | None = None,
+        request_id: str | None = None,
+    ) -> tuple[list[dict], list[dict], dict]:
         self.calls += 1
         script = self.catalog.get(sha256)
         if script and script.get("ocr_blocks"):
@@ -322,11 +330,19 @@ class OcrEngine:
                 item = dict(block)
                 item["polygon_roi"] = apply_polygon(invert_affine(roi_to_raw), block["polygon_raw"]) if roi_to_raw else block["polygon_raw"]
                 blocks.append(item)
-            return blocks, [warning("FIXTURE_OCR", "本图 OCR 原文来自夹具脚本")]
+            return blocks, [warning("FIXTURE_OCR", "本图 OCR 原文来自夹具脚本")], {}
         if self.backend == "paddleocr-http":
-            return _call_ocr_http(self.settings, roi_bgr, roi_to_raw)
+            return _call_ocr_http(
+                self.settings,
+                roi_bgr,
+                roi_to_raw,
+                png_bytes=roi_png_bytes,
+                request_id=request_id,
+            )
         if self._ocr is None:
-            return [], [warning("OCR_ENGINE_UNAVAILABLE", "未配置 OCR 地址，也未安装本地 PaddleOCR")]
+            return [], [warning("OCR_ENGINE_UNAVAILABLE", "未配置 OCR 地址，也未安装本地 PaddleOCR")], {}
+        if roi_bgr is None:
+            return [], [warning("OCR_ENGINE_ERROR", "本地 OCR 缺少输入图像")], {}
         result = self._ocr.ocr(roi_bgr, cls=False)
         blocks = []
         rows = result[0] if result else []
@@ -343,7 +359,7 @@ class OcrEngine:
                 "line_id": index,
                 "column_id": 0,
             })
-        return blocks, []
+        return blocks, [], {}
 
 
 class ParseqEngine:
@@ -399,7 +415,7 @@ class ParseqEngine:
                 notes.append(warning("REGION_UNRESOLVED", "无法确定批次重读区域", label_id=line.get("label_id")))
                 continue
             used = True
-            blocks, block_notes = self.ocr.read(image, "", None)
+            blocks, block_notes, _read_timings = _ocr_read(self.ocr, image, "", None)
             notes.extend(block_notes or [])
             text = "".join((block.get("text") or "").strip() for block in blocks)
             score = min((float(block.get("confidence") or 0) for block in blocks), default=0.0)
@@ -570,6 +586,8 @@ class OcrScheduler:
             "deadline_at": spec.get("deadline_at"),
             "reason": None,
         }
+        dispatch_db_ms = 0
+        insert_started = _now()
         try:
             self.repo.ocr_insert(row)
         except Exception:
@@ -577,57 +595,99 @@ class OcrScheduler:
             if existing:
                 return _ocr_receipt(existing, replayed=True)
             raise
-        started = _now()
-        self.repo.ocr_update(request_id, state="RUNNING", model_started_at=utc_now())
+        dispatch_db_ms += _ms(insert_started)
+        spec["request_id"] = request_id
         device = row["device"]
-        inference_started = _now()
+        slot_wait_started = _now()
+        call_started: float | None = None
+        value: Any = None
+        ticket = None
         try:
             if device == "gpu":
                 timeout = max(0.05, remaining_ms / 1000)
                 ticket = self.gpu.acquire(0 if kind == "FIRST_READ" else 1, timeout)
+                scheduler_wait_ms = _ms(slot_wait_started)
                 if ticket is None:
-                    self.repo.ocr_update(request_id, state="TIMED_OUT", reason="OCR_QUEUE_TIMEOUT", finished_at=utc_now(), queue_ms=_ms(started))
-                    return _skipped_ocr(spec, "OCR_QUEUE_TIMEOUT", request_id=request_id)
-                try:
-                    value = runner()
-                finally:
-                    self.gpu.release(ticket)
+                    update_started = _now()
+                    self.repo.ocr_update(
+                        request_id,
+                        state="TIMED_OUT",
+                        reason="OCR_QUEUE_TIMEOUT",
+                        finished_at=utc_now(),
+                        queue_ms=scheduler_wait_ms,
+                        inference_ms=0,
+                    )
+                    dispatch_db_ms += _ms(update_started)
+                    return _ocr_finish_skip(
+                        spec,
+                        "OCR_QUEUE_TIMEOUT",
+                        request_id=request_id,
+                        scheduler_wait_ms=scheduler_wait_ms,
+                        dispatch_db_ms=dispatch_db_ms,
+                    )
+                update_started = _now()
+                self.repo.ocr_update(request_id, state="RUNNING", model_started_at=utc_now())
+                dispatch_db_ms += _ms(update_started)
+                call_started = _now()
+                value = runner()
             else:
                 with self._cpu:
+                    scheduler_wait_ms = _ms(slot_wait_started)
+                    update_started = _now()
+                    self.repo.ocr_update(request_id, state="RUNNING", model_started_at=utc_now())
+                    dispatch_db_ms += _ms(update_started)
+                    call_started = _now()
                     value = runner()
         except Exception as exc:
+            scheduler_wait_ms = _ms(slot_wait_started, call_started) if call_started else _ms(slot_wait_started)
+            ocr_call_ms = _ms(call_started) if call_started else 0
+            update_started = _now()
             self.repo.ocr_update(
                 request_id,
                 state="FAILED",
                 reason="OCR_ENGINE_ERROR",
                 finished_at=utc_now(),
-                queue_ms=_ms(started, inference_started),
-                inference_ms=_ms(inference_started),
+                queue_ms=scheduler_wait_ms,
+                inference_ms=ocr_call_ms,
             )
-            return _skipped_ocr(spec, "OCR_ENGINE_ERROR", request_id=request_id, message=str(exc))
-        queue_ms = _ms(started, inference_started)
-        inference_ms = _ms(inference_started)
+            dispatch_db_ms += _ms(update_started)
+            return _ocr_finish_skip(
+                spec,
+                "OCR_ENGINE_ERROR",
+                request_id=request_id,
+                message=str(exc),
+                scheduler_wait_ms=scheduler_wait_ms,
+                ocr_call_ms=ocr_call_ms,
+                dispatch_db_ms=dispatch_db_ms,
+            )
+        finally:
+            if ticket is not None:
+                self.gpu.release(ticket)
+        scheduler_wait_ms = _ms(slot_wait_started, call_started) if call_started else _ms(slot_wait_started)
+        ocr_call_ms = _ms(call_started) if call_started else 0
+        update_started = _now()
         self.repo.ocr_update(
             request_id,
             state="DONE",
             finished_at=utc_now(),
-            queue_ms=queue_ms,
-            inference_ms=inference_ms,
+            queue_ms=scheduler_wait_ms,
+            inference_ms=ocr_call_ms,
         )
-        return {
-            "request_id": request_id,
-            "state": "DONE",
-            "reason": None,
-            "queue_ms": queue_ms,
-            "inference_ms": inference_ms,
-            "total_wait_ms": queue_ms + inference_ms,
-            "device": device,
-            "kind": kind,
-            "raw_image_id": spec.get("raw_image_id"),
-            "label_id": spec.get("label_id"),
-            "replayed": False,
-            "value": value,
-        }
+        dispatch_db_ms += _ms(update_started)
+        call_timings_ms = None
+        if isinstance(value, dict):
+            call_timings_ms = value.get("timings_ms")
+        return _ocr_finish_done(
+            request_id=request_id,
+            spec=spec,
+            device=device,
+            kind=kind,
+            scheduler_wait_ms=scheduler_wait_ms,
+            ocr_call_ms=ocr_call_ms,
+            dispatch_db_ms=dispatch_db_ms,
+            call_timings_ms=call_timings_ms,
+            value=value,
+        )
 
 
 class VlmCallError(Exception):
@@ -1096,32 +1156,103 @@ def _ocr_receipt(row: dict, replayed: bool) -> dict:
         "reason": row.get("reason"),
         "queue_ms": queue_ms,
         "inference_ms": inference_ms,
+        "scheduler_wait_ms": queue_ms,
+        "ocr_call_ms": inference_ms,
         "total_wait_ms": (queue_ms or 0) + (inference_ms or 0),
         "device": row.get("device"),
         "kind": row.get("kind"),
         "raw_image_id": row.get("raw_image_id"),
         "label_id": row.get("label_id"),
+        "input_ref": row.get("input_ref"),
+        "stage_revision": row.get("stage_revision"),
         "replayed": replayed,
         "value": None,
+        "timings_ms": {
+            "scheduler_wait_ms": queue_ms,
+            "ocr_call_ms": inference_ms,
+            "dispatch_db_ms": None,
+        },
     }
 
 
-def _skipped_ocr(spec: dict, reason: str, request_id: str | None = None, message: str | None = None) -> dict:
+def _ocr_finish_done(
+    *,
+    request_id: str,
+    spec: dict,
+    device: str,
+    kind: str,
+    scheduler_wait_ms: int,
+    ocr_call_ms: int,
+    dispatch_db_ms: int,
+    call_timings_ms: dict | None,
+    value: Any,
+) -> dict:
+    timings_ms = {
+        "scheduler_wait_ms": scheduler_wait_ms,
+        "ocr_call_ms": ocr_call_ms,
+        "dispatch_db_ms": dispatch_db_ms,
+    }
+    if call_timings_ms:
+        timings_ms["http"] = call_timings_ms
+    return {
+        "request_id": request_id,
+        "state": "DONE",
+        "reason": None,
+        "queue_ms": scheduler_wait_ms,
+        "inference_ms": ocr_call_ms,
+        "scheduler_wait_ms": scheduler_wait_ms,
+        "ocr_call_ms": ocr_call_ms,
+        "total_wait_ms": scheduler_wait_ms + ocr_call_ms,
+        "device": device,
+        "kind": kind,
+        "raw_image_id": spec.get("raw_image_id"),
+        "label_id": spec.get("label_id"),
+        "input_ref": spec.get("input_ref"),
+        "stage_revision": spec.get("stage_revision"),
+        "replayed": False,
+        "timings_ms": timings_ms,
+        "value": value,
+    }
+
+
+def _ocr_finish_skip(
+    spec: dict,
+    reason: str,
+    *,
+    request_id: str | None = None,
+    message: str | None = None,
+    scheduler_wait_ms: int = 0,
+    ocr_call_ms: int | None = None,
+    dispatch_db_ms: int | None = None,
+) -> dict:
     return {
         "request_id": request_id,
         "state": "SKIPPED" if reason != "OCR_QUEUE_TIMEOUT" else "TIMED_OUT",
         "reason": reason,
-        "queue_ms": 0,
-        "inference_ms": None,
-        "total_wait_ms": 0,
+        "queue_ms": scheduler_wait_ms,
+        "inference_ms": ocr_call_ms,
+        "scheduler_wait_ms": scheduler_wait_ms,
+        "ocr_call_ms": ocr_call_ms,
+        "total_wait_ms": scheduler_wait_ms + (ocr_call_ms or 0),
         "device": spec.get("device"),
         "kind": spec.get("kind"),
         "raw_image_id": spec.get("raw_image_id"),
         "label_id": spec.get("label_id"),
+        "input_ref": spec.get("input_ref"),
+        "stage_revision": spec.get("stage_revision"),
         "replayed": False,
         "value": None,
         "message": message,
+        "timings_ms": {
+            "scheduler_wait_ms": scheduler_wait_ms,
+            "ocr_call_ms": ocr_call_ms,
+            "dispatch_db_ms": dispatch_db_ms,
+        },
     }
+
+
+def _skipped_ocr(spec: dict, reason: str, request_id: str | None = None, message: str | None = None) -> dict:
+    return _ocr_finish_skip(spec, reason, request_id=request_id, message=message)
 
 
 def _vlm_receipt(row: dict, replayed: bool) -> dict:
@@ -1186,6 +1317,13 @@ def _vlm_result(
         "phase": phase,
         "attempts": attempts,
     }
+
+
+def _ocr_read(engine, *args, **kwargs) -> tuple[list[dict], list[dict], dict]:
+    out = engine.read(*args, **kwargs)
+    if len(out) == 2:
+        return out[0], out[1], {}
+    return out
 
 
 def _now() -> float:
@@ -1253,25 +1391,47 @@ def _call_parseq_http(settings, lines: list[dict]) -> tuple[list[dict], list[dic
     return outputs, []
 
 
-def _call_ocr_http(settings, roi_bgr: np.ndarray, roi_to_raw: list[float] | None) -> tuple[list[dict], list[dict]]:
-    ok, encoded = cv2.imencode(".png", roi_bgr)
-    if not ok:
-        return [], [warning("OCR_ENGINE_ERROR", "OCR 输入图像编码失败")]
+def _call_ocr_http(
+    settings,
+    roi_bgr: np.ndarray | None,
+    roi_to_raw: list[float] | None,
+    *,
+    png_bytes: bytes | None = None,
+    request_id: str | None = None,
+) -> tuple[list[dict], list[dict], dict]:
+    timings: dict[str, int | None] = {}
+    encoded: bytes | None = png_bytes
+    if encoded is None:
+        if roi_bgr is None:
+            return [], [warning("OCR_ENGINE_ERROR", "OCR 缺少输入图像")], timings
+        encode_started = _now()
+        ok, encoded_arr = cv2.imencode(".png", roi_bgr)
+        timings["png_encode_ms"] = _ms(encode_started)
+        if not ok:
+            return [], [warning("OCR_ENGINE_ERROR", "OCR 输入图像编码失败")], timings
+        encoded = encoded_arr.tobytes()
+    else:
+        timings["png_encode_ms"] = 0
+    pack_started = _now()
+    payload = {"image_base64": base64.b64encode(encoded).decode("ascii")}
+    timings["base64_pack_ms"] = _ms(pack_started)
     url = settings.ocr_base_url.rstrip("/") + "/api/ocr"
     timeout = max(1.0, (getattr(settings, "demo_stage_budget_ms", 30_000) or 30_000) / 1000)
+    headers = {"X-Request-ID": request_id} if request_id else None
     try:
-        response = _http_post(
-            url,
-            {"image_base64": base64.b64encode(encoded.tobytes()).decode("ascii")},
-            timeout,
-        )
+        http_started = _now()
+        response = _http_post(url, payload, timeout, headers=headers)
+        timings["http_roundtrip_ms"] = _ms(http_started)
         response.raise_for_status()
+        parse_started = _now()
         body = response.json()
+        timings["json_parse_ms"] = _ms(parse_started)
     except Exception as exc:
-        return [], [warning("OCR_ENGINE_ERROR", f"OCR 服务调用失败: {exc}")]
+        return [], [warning("OCR_ENGINE_ERROR", f"OCR 服务调用失败: {exc}")], timings
     if not isinstance(body, dict) or not body.get("success"):
         message = body.get("error") if isinstance(body, dict) else None
-        return [], [warning("OCR_ENGINE_ERROR", message or "OCR 服务返回失败")]
+        return [], [warning("OCR_ENGINE_ERROR", message or "OCR 服务返回失败")], timings
+    convert_started = _now()
     blocks = []
     for index, line in enumerate(body.get("lines") or []):
         poly = [[float(point[0]), float(point[1])] for point in (line.get("bbox") or [])]
@@ -1285,7 +1445,8 @@ def _call_ocr_http(settings, roi_bgr: np.ndarray, roi_to_raw: list[float] | None
             "line_id": reading if isinstance(reading, int) else index,
             "column_id": 0,
         })
-    return blocks, []
+    timings["coord_convert_ms"] = _ms(convert_started)
+    return blocks, [], timings
 
 
 def _vlm_payload(settings, spec: dict) -> dict:
@@ -1443,10 +1604,10 @@ def _accept_vlm_fields(fields: list, spec: dict) -> tuple[list[dict], list[dict]
 _HTTP = None
 
 
-def _http_post(url: str, payload: dict, timeout: float):
+def _http_post(url: str, payload: dict, timeout: float, headers: dict | None = None):
     global _HTTP
     import httpx
 
     if _HTTP is None:
         _HTTP = httpx.Client()
-    return _HTTP.post(url, json=payload, timeout=timeout)
+    return _HTTP.post(url, json=payload, timeout=timeout, headers=headers)

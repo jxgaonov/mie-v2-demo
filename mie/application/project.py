@@ -18,14 +18,32 @@ WARNING_TEXT = {
 }
 
 
-def project_response(task: dict, repo, *, run_mode: str) -> dict:
+def _recognition_payload(repo, task_id: str) -> tuple[dict, str]:
+    finalized = _payload(repo, task_id, "FINALIZE")
+    if finalized.get("resolved") is not None:
+        return finalized, "finalize"
+    legacy = _payload(repo, task_id, "VERIFY")
+    return legacy, "verify"
+
+
+def project_response(task: dict, repo, *, run_mode: str, finalize_payload: dict | None = None) -> dict:
     images = repo.list_images(task["task_id"])
     quality = {item["raw_image_id"]: item for item in _payload(repo, task["task_id"], "QUALITY").get("images") or []}
     labels = _payload(repo, task["task_id"], "CROP").get("labels") or []
-    verified = _payload(repo, task["task_id"], "VERIFY")
-    resolved = verified.get("resolved") or {}
-    verification = verified.get("verification") or {}
-    codes = verified.get("codes") or []
+    if finalize_payload is not None and finalize_payload.get("resolved") is not None:
+        recognized = finalize_payload
+        recognition_source = "finalize"
+    else:
+        recognized, recognition_source = _recognition_payload(repo, task["task_id"])
+    resolved = recognized.get("resolved") or {}
+    codes = recognized.get("codes") or []
+    if recognition_source == "finalize":
+        verification_status = "NOT_REQUESTED"
+        order_verification = None
+    else:
+        verification = recognized.get("verification") or {}
+        verification_status = verification.get("verification_status")
+        order_verification = slim_order(verification.get("order_verification"))
     documents = {item["label_id"]: item for item in (_payload(repo, task["task_id"], "OCR").get("documents") or [])}
     image_size = {item["raw_image_id"]: (item.get("width"), item.get("height")) for item in images}
     supplier_labels = []
@@ -81,8 +99,8 @@ def project_response(task: dict, repo, *, run_mode: str) -> dict:
     return {
         "task_id": task["task_id"],
         "task_status": "DONE",
-        "verification_status": verification.get("verification_status"),
-        "order_verification": slim_order(verification.get("order_verification")),
+        "verification_status": verification_status,
+        "order_verification": order_verification,
         "images": projected_images,
         "supplier_label": supplier_labels,
         "tpx_label": tpx,
@@ -316,28 +334,54 @@ def stage_timings(repo, task_id: str, *, reached_only: bool = False) -> list[dic
     return timings
 
 
-def seal_published_timing(repo, task_id: str) -> None:
-    """最终节点落库后再写总耗时，并让保存结果与节点输出里的那一份相同。"""
-    task = repo.get_task(task_id)
-    result = repo.latest_result(task_id)
-    if not task or not result:
-        return
-    response = dict(result["response"])
+def build_published_response(
+    repo,
+    task: dict,
+    *,
+    run_mode: str,
+    publish_perf: float,
+    finalize_timing: dict | None = None,
+    finalize_payload: dict | None = None,
+) -> dict:
+    """在发布时刻密封最终响应与耗时，不写 SQLite。"""
+    response = project_response(task, repo, run_mode=run_mode, finalize_payload=finalize_payload)
     info = dict(response.get("process_info") or {})
-    stages = stage_timings(repo, task_id)
+    stages = stage_timings(repo, task["task_id"])
+    finalize = finalize_timing or repo.latest_stage(task["task_id"], "FINALIZE")
+    if finalize and finalize.get("execution_ms") is not None:
+        for item in stages:
+            if item.get("stage_id") == "FINALIZE":
+                elapsed = int(finalize.get("execution_ms") or 0)
+                item["status"] = "COMPLETED"
+                item["elapsed_ms"] = elapsed
+                item["queue_ms"] = int(finalize.get("queue_ms") or 0)
+                item["execution_ms"] = max(0, elapsed - int(finalize.get("queue_ms") or 0))
     info["stages"] = stages
     meta = task.get("meta") or {}
     if task.get("active_run") and meta.get("run_started_perf") is not None:
-        info["total_time_ms"] = max(0, int((time.perf_counter() - float(meta["run_started_perf"])) * 1000))
+        info["total_time_ms"] = max(0, int((publish_perf - float(meta["run_started_perf"])) * 1000))
         info["timing_mode"] = "run_all_wall_clock"
-        repo.update_meta(task_id, lambda item: item.update({"run_wall_ms": info["total_time_ms"]}))
     else:
         measured = [item["elapsed_ms"] for item in stages if isinstance(item.get("elapsed_ms"), int)]
         info["total_time_ms"] = sum(measured) if measured else None
         info["timing_mode"] = "manual_stage_sum"
     for key in ("kie_channel", "label_detect_time_ms", "ocr_time_ms", "kie_time_ms", "channel_details"):
         info.pop(key, None)
+    response = dict(response)
+    response["task_status"] = "DONE"
     response["process_info"] = info
+    return response
+
+
+def seal_published_timing(repo, task_id: str) -> None:
+    """兼容旧路径：同步写库时使用 build_published_response。"""
+    task = repo.get_task(task_id)
+    result = repo.latest_result(task_id)
+    if not task or not result:
+        return
+    response = build_published_response(task, repo, run_mode=task.get("run_mode") or "manual", publish_perf=time.perf_counter())
+    if task.get("active_run") and (task.get("meta") or {}).get("run_started_perf") is not None:
+        repo.update_meta(task_id, lambda item: item.update({"run_wall_ms": response["process_info"]["total_time_ms"]}))
     repo.save_result(task_id, result["revision"], response, result.get("trace_manifest_ref"))
     stage = repo.latest_stage(task_id, "FINALIZE")
     ref = (stage or {}).get("output_ref")
@@ -389,8 +433,10 @@ def progressive_response(task: dict, repo) -> dict:
     info["stages"] = stage_timings(repo, task["task_id"], reached_only=True)
     info["total_time_ms"] = None
     body["process_info"] = info
-    verify = repo.latest_stage(task["task_id"], "VERIFY")
-    if verify and verify.get("status") == "COMPLETED":
+    finalize = repo.latest_stage(task["task_id"], "FINALIZE")
+    legacy_verify = repo.latest_stage(task["task_id"], "VERIFY")
+    legacy_done = legacy_verify and legacy_verify.get("status") == "COMPLETED"
+    if (finalize and finalize.get("status") == "COMPLETED") or legacy_done:
         return body
     body["verification_status"] = None
     body["order_verification"] = None
@@ -478,7 +524,13 @@ def _payload(repo, task_id: str, stage_id: str) -> dict:
     return body.get("payload") or {}
 
 
-def current_task_view(task: dict, repo) -> dict:
+def current_task_view(task: dict, repo, queue=None) -> dict:
+    if queue is not None:
+        from mie.application.published_result import resolve_final_response
+
+        resolved = resolve_final_response(task, repo, queue)
+        if resolved is not None:
+            return resolved
     final = repo.latest_stage(task["task_id"], "FINALIZE")
     if final and final["status"] == "COMPLETED":
         saved = repo.latest_result(task["task_id"])
