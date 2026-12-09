@@ -30,7 +30,8 @@
   },
   "compatibility": {
     "ocr_signatures": [
-      "paddleocr-site-v1"
+      "paddleocr-site-v1",
+      "paddleocr-3.8.0-v6-small-cpu-r1"
     ],
     "geometry_profile_versions": [
       "geometry-demo-1"

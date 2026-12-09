@@ -1,0 +1,8 @@
+# HTTP 服务依赖（PaddlePaddle / PaddleOCR 请按 MIE2 方案单独安装）
+fastapi>=0.115.0,<1
+uvicorn[standard]>=0.32.0,<1
+opencv-python-headless>=4.8.0,<5
+numpy>=1.24.0,<3
+
+# 可选：试验 OCR_ENGINE=onnxruntime 时再安装
+# onnxruntime>=1.19.0,<2

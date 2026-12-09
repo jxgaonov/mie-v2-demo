@@ -70,6 +70,12 @@ def _definitions_for(spec: dict, requested: list[str]) -> dict[str, str]:
     if not isinstance(roles, list):
         return {key: FIELD_DEFINITIONS[key] for key in requested if key in FIELD_DEFINITIONS}
     by_key = {item.get("key"): item for item in roles if isinstance(item, dict) and item.get("key")}
+    printed = semantics.get("printed_roles") if isinstance(semantics, dict) else None
+    printed_by_key = {
+        item.get("key"): item
+        for item in (printed or [])
+        if isinstance(item, dict) and item.get("key")
+    }
     out: dict[str, str] = {}
     for key in requested:
         role = by_key.get(key)
@@ -89,6 +95,14 @@ def _definitions_for(spec: dict, requested: list[str]) -> dict[str, str]:
             bits.append("仅作观察线索，不等同于其他字段采纳。")
         if key == "supplier":
             resolution = (spec or {}).get("supplier_resolution") if isinstance(spec, dict) else None
+            printed_hints = []
+            for role_key, role in printed_by_key.items():
+                if role_key in {"manufacturer", "importer", "delegate", "domestic_agent"}:
+                    aliases = [str(item) for item in (role.get("aliases") or []) if str(item).strip()]
+                    if aliases:
+                        printed_hints.append(f"{role_key}：" + "、".join(aliases[:6]))
+            if printed_hints:
+                bits.append("标签印刷角色（不等同于业务供应商字段）：" + "；".join(printed_hints) + "。")
             if isinstance(resolution, dict) and resolution.get("promote_observation_to_field"):
                 bits.append("业务配置允许将印刷上的生产商、进口商、代理商等等价填入供应商。")
             else:

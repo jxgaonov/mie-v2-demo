@@ -59,7 +59,7 @@ class Settings:
     vlm_device: str = "gpu"
     detect_device: str = "gpu"
     inline_runner: bool = False
-    ocr_base_url: str = "http://192.168.2.33:8199"
+    ocr_base_url: str = "http://192.168.2.33:8219"
     vlm_base_url: str = "http://192.168.2.33:11434"
     vlm_model: str = "qwen2.5vl:7b"
     host: str = "127.0.0.1"
@@ -120,7 +120,7 @@ class Settings:
             gpu_max_running=_int("MIE_GPU_MAX_RUNNING", 1),
             ocr_device=os.environ.get("MIE_OCR_DEVICE", "cpu"),
             inline_runner=_flag("MIE_INLINE_RUNNER", False),
-            ocr_base_url=os.environ.get("MIE_OCR_BASE_URL", "http://192.168.2.33:8199"),
+            ocr_base_url=os.environ.get("MIE_OCR_BASE_URL", "http://192.168.2.33:8219"),
             vlm_base_url=os.environ.get("MIE_VLM_BASE_URL", "http://192.168.2.33:11434"),
             vlm_model=os.environ.get("MIE_VLM_MODEL", "qwen2.5vl:7b"),
             host=os.environ.get("MIE_HOST", "127.0.0.1"),

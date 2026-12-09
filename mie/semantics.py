@@ -2,6 +2,12 @@
 
 叫法、别名、单位和日期口径放在配置里。坐标配对、角色确认、冲突裁定和日期换算在 recognition。
 校验通过后才切换当前规则；失败时保持上一份有效配置。
+
+角色分层（不要混在 roles[] 里加字段）：
+- roles[]：六字段 FIELD_KEYS（kind=field）+ 唯一辅助 shelf_life（kind=observation），key 集合固定。
+- printed_roles[]：标签上印刷的组织/委托等观察角色（生产商、进口商…）。
+- segment_roles[]：排版锚词/邻列截断（产品编号、配料表、电话…），不算业务六字段。
+改规则只动别名、口径、rules_version；不要增删六字段 key。
 """
 
 from __future__ import annotations
@@ -14,6 +20,8 @@ from mie.domain.common import FIELD_KEYS, digest_of
 
 SCHEMA_VERSION = 1
 _KINDS = {"field", "observation", "exclude", "boundary"}
+# roles[] 允许的 key：六字段 + 推算有效期用的保质期观察位。
+_ROLES_ALLOWLIST = tuple([*FIELD_KEYS, "shelf_life"])
 _CANONICAL_MASS = {"kg", "g"}
 _current: dict | None = None
 _listeners: list = []
@@ -96,6 +104,7 @@ def validate(data: dict) -> dict:
         "name_rejects": _strings(data.get("name_rejects") or [], "name_rejects"),
         "title_context": _strings(data.get("title_context") or [], "title_context"),
         "printed_roles": _printed_roles(data.get("printed_roles"), role_owners),
+        "segment_roles": _segment_roles(data.get("segment_roles"), role_owners),
         "header_composition": _header_composition(data.get("header_composition")),
         "value_decomposition": _value_decomposition(data.get("value_decomposition")),
         "organization_label_prefixes": _regex_strings(data.get("organization_label_prefixes") or [], "organization_label_prefixes"),
@@ -112,6 +121,44 @@ def _alias_owners(roles: list[dict]) -> dict[str, str]:
         for item in role.get("ambiguous_aliases") or []:
             owners.setdefault(str(item.get("text") or "").casefold(), role["key"])
     return owners
+
+
+def _segment_roles(raw, role_owners: dict[str, str]) -> list[dict]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise SemanticsError("segment_roles 必须是数组")
+    cleaned = []
+    seen_keys: list[str] = []
+    for role in raw:
+        if not isinstance(role, dict):
+            raise SemanticsError("segment_roles 项必须是对象")
+        key = role.get("key")
+        kind = role.get("kind") or "exclude"
+        if not isinstance(key, str) or not key.strip():
+            raise SemanticsError("segment_roles 缺少 key")
+        if kind not in {"exclude", "boundary", "observation"}:
+            raise SemanticsError(f"segment_roles.{key} 的 kind 必须是 exclude、boundary 或 observation")
+        if key in FIELD_KEYS or key == "shelf_life":
+            raise SemanticsError(f"segment_roles 不得使用六字段或 shelf_life key：{key}")
+        if key in seen_keys:
+            raise SemanticsError(f"segment_roles 重复 {key}")
+        seen_keys.append(key)
+        aliases = role.get("aliases")
+        if not isinstance(aliases, list) or not all(isinstance(item, str) and item.strip() for item in aliases):
+            raise SemanticsError(f"segment_roles.{key} 缺少别名")
+        names = [item.strip() for item in aliases]
+        seen_alias: set[str] = set()
+        for text in names:
+            folded = text.casefold()
+            if folded in seen_alias:
+                raise SemanticsError(f"分段锚词 {key} 的别名「{text}」重复")
+            seen_alias.add(folded)
+            owner = role_owners.get(folded)
+            if owner:
+                raise SemanticsError(f"分段锚词 {key} 的别名「{text}」已属于字段 {owner}")
+        cleaned.append({"key": key.strip(), "kind": kind, "aliases": names})
+    return cleaned
 
 
 def _printed_roles(raw, role_owners: dict[str, str]) -> list[dict]:
@@ -137,11 +184,15 @@ def _printed_roles(raw, role_owners: dict[str, str]) -> list[dict]:
         if not isinstance(aliases, list) or not all(isinstance(item, str) and item.strip() for item in aliases):
             raise SemanticsError(f"printed_roles.{key} 缺少别名")
         names = [item.strip() for item in aliases]
+        seen_alias: set[str] = set()
         for text in names:
             folded = text.casefold()
+            if folded in seen_alias:
+                raise SemanticsError(f"印刷角色 {key} 的别名「{text}」重复")
+            seen_alias.add(folded)
             owner = role_owners.get(folded)
             if owner:
-                continue
+                raise SemanticsError(f"印刷角色 {key} 的别名「{text}」已属于字段 {owner}")
         cleaned.append({"key": key.strip(), "kind": kind, "aliases": names})
     return cleaned
 
@@ -234,6 +285,15 @@ def _roles(raw) -> list[dict]:
         if key in seen:
             raise SemanticsError(f"重复角色 {key}")
         seen.append(key)
+        if key not in _ROLES_ALLOWLIST:
+            raise SemanticsError(
+                f"roles 不允许未知 key「{key}」。六字段与 shelf_life 固定；"
+                "生产商/产品编号等请写入 printed_roles 或 segment_roles"
+            )
+        if key in FIELD_KEYS and kind != "field":
+            raise SemanticsError(f"{key} 在 roles 中必须为 kind=field")
+        if key == "shelf_life" and kind != "observation":
+            raise SemanticsError("shelf_life 在 roles 中必须为 kind=observation")
         aliases = role.get("aliases")
         if not isinstance(aliases, list) or not all(isinstance(item, str) and item.strip() for item in aliases):
             raise SemanticsError(f"{key} 缺少别名")
@@ -272,6 +332,11 @@ def _roles(raw) -> list[dict]:
     missing = [key for key in FIELD_KEYS if key not in seen]
     if missing:
         raise SemanticsError("缺少字段 " + ", ".join(missing))
+    if "shelf_life" not in seen:
+        raise SemanticsError("roles 缺少辅助角色 shelf_life（观察位，用于有效期推算）")
+    extra = [key for key in seen if key not in _ROLES_ALLOWLIST]
+    if extra:
+        raise SemanticsError("roles 含未允许的 key: " + ", ".join(extra))
     known = set(seen)
     for role in cleaned:
         for item in role["ambiguous_aliases"]:

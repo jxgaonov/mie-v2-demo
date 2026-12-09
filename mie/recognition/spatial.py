@@ -12,6 +12,11 @@ _MATERIAL_NAME_CAPTION_EN = re.compile(
     r"^(?:food\s*material|raw\s*material|product\s*name)\b",
     re.I,
 )
+# 二维码/纸板边缘幻读的内部料号样式（非标签品名）。
+_INTERNAL_MATERIAL_CODE_RE = re.compile(
+    r"^[A-Z]{1,6}(?:[-–—][A-Z0-9]{1,6}){1,4}$",
+)
+_CJK_NAME_RE = re.compile(r"[\u3400-\u9fff]")
 
 # 仅允许验证过的表头断行成对拼接，避免宽表整行误并。
 SPLIT_HEADER_FRAGMENTS = (
@@ -110,6 +115,9 @@ class LabelSpatialLayout:
         heights = [block["_h"] for block in self.prepared]
         self._median_h = sorted(heights)[len(heights) // 2] if heights else 12.0
         x1, y1, x2, y2 = label_bounds or (0, 0, 1, 1)
+        self._label_x1 = float(x1)
+        self._label_x2 = float(x2)
+        self._label_w = max(1.0, float(x2) - float(x1))
         self._label_h = max(1.0, y2 - y1)
 
     @classmethod
@@ -269,6 +277,24 @@ class LabelSpatialLayout:
         raw, value_start = value_after(text, cursor, value_end)
         if not raw:
             return None
+        if find_anchors is not None:
+            tail = clip_blocks_before_foreign_field(tail, find_anchors)
+            trimmed, _ = join_line(tail)
+            end = value_start + len(raw)
+            if end > len(trimmed):
+                end = len(trimmed)
+            pick = []
+            offset = 0
+            for block in tail:
+                part = block.get("text") or ""
+                start = offset
+                offset += len(part)
+                if start >= end:
+                    break
+                if offset > value_start:
+                    pick.append(block)
+            if pick:
+                tail = pick
         return raw, value_start, tail, char_map
 
 
@@ -289,6 +315,8 @@ def summarize_layout_pairing_reason(trace: list[dict] | None) -> str | None:
         return None
     for code in (
         "VALUE_CELL_ABOVE",
+        "VALUE_SUBLINE_STACK",
+        "CLIP_FOREIGN_FIELD",
         "REFINE_STRIP_PREFIX",
         "REFINE_DROP_BLOCKS",
         "SAME_LAYOUT_ROW",
@@ -485,6 +513,222 @@ def _nfkc(text: str) -> str:
     return unicodedata.normalize("NFKC", text or "").strip()
 
 
+def clip_blocks_before_foreign_field(
+    blocks: list[dict],
+    find_anchors: Callable,
+    *,
+    own_key: str = "material_name",
+    pairing: list[dict] | None = None,
+) -> list[dict]:
+    """宽表同行多列时，品名值区遇到下一字段锚词块即截断，不吞邻列。"""
+    kept: list[dict] = []
+    ordered = sorted(blocks or [], key=lambda item: item.get("_x1", 0.0))
+    for block in ordered:
+        text = (block.get("text") or "").strip()
+        if not text:
+            continue
+        foreign = False
+        for hit in find_anchors(text) or []:
+            if hit.get("kind") == "field" and hit.get("key") not in {own_key}:
+                foreign = True
+                break
+        if foreign:
+            pairing_note(
+                pairing,
+                "CLIP_FOREIGN_FIELD",
+                detail="遇邻列字段锚词，截断品名值区",
+                at=text[:40],
+            )
+            break
+        kept.append(block)
+    return kept
+
+
+def label_bounds_from_blocks(blocks: list[dict]) -> tuple[float, float, float, float]:
+    xs: list[float] = []
+    ys: list[float] = []
+    for block in blocks or []:
+        bounds = _poly_bounds(block)
+        if bounds is None:
+            continue
+        x1, y1, x2, y2 = bounds
+        xs.extend((x1, x2))
+        ys.extend((y1, y2))
+    if not xs:
+        return (0.0, 0.0, 1.0, 1.0)
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _looks_like_internal_material_code(text: str) -> bool:
+    folded = unicodedata.normalize("NFKC", (text or "").strip()).upper()
+    folded = folded.replace("–", "-").replace("—", "-")
+    return bool(_INTERNAL_MATERIAL_CODE_RE.fullmatch(folded))
+
+
+def material_name_phantom_block(
+    block: dict,
+    *,
+    label_right: float,
+    median_h: float,
+    label_x2: float,
+    label_w: float,
+) -> bool:
+    """ROI 右缘竖条幻读块，不应进入品名值列拼接。"""
+    x1 = float(block.get("_x1", 0))
+    x2 = float(block.get("_x2", 0))
+    y1 = float(block.get("_y1", 0))
+    y2 = float(block.get("_y2", 0))
+    w = max(1.0, x2 - x1)
+    h = max(1.0, y2 - y1)
+    text = (block.get("text") or "").strip()
+    if not text:
+        return False
+    gap = x1 - label_right
+    far_from_anchor = gap > max(median_h * 2.8, label_w * 0.28)
+    vertical_strip = w <= median_h * 0.7 and h >= w * 2.0
+    roi_right_edge = label_w > 1 and x1 >= label_x2 - max(median_h * 1.5, label_w * 0.05)
+    code_like = _looks_like_internal_material_code(text)
+    try:
+        low_conf = float(block.get("confidence") or 0) < 0.9
+    except (TypeError, ValueError):
+        low_conf = True
+    if not code_like:
+        return False
+    if vertical_strip and (far_from_anchor or roi_right_edge):
+        return True
+    if far_from_anchor and roi_right_edge and low_conf:
+        return True
+    return False
+
+
+def material_name_fragment_is_foreign_field(fragment: str, find_anchors: Callable) -> bool:
+    """宽表邻列字段（产品编号等），不能当作品名子行。"""
+    text = (fragment or "").strip()
+    if not text:
+        return False
+    for hit in find_anchors(text) or []:
+        kind = hit.get("kind")
+        key = hit.get("key")
+        if kind in {"field", "exclude", "boundary"} and key != "material_name":
+            return True
+    return False
+
+
+def strip_foreign_field_tail_from_material_name(raw: str, find_anchors: Callable) -> str:
+    """去掉宽表品名后与邻列字段混排的尾巴（如「桑椹（干） 产品编号：…」）。"""
+    text = (raw or "").strip()
+    if not text:
+        return text
+    for hit in sorted(find_anchors(text) or [], key=lambda item: item["start"]):
+        kind = hit.get("kind")
+        key = hit.get("key")
+        if kind not in {"field", "exclude", "boundary"} or key == "material_name":
+            continue
+        if hit["start"] <= 0:
+            continue
+        head = text[: hit["start"]].strip()
+        if head and (_CJK_NAME_RE.search(head) or not _looks_like_internal_material_code(head)):
+            return head
+    parts = [part for part in re.split(r"\s+", text) if part]
+    if len(parts) > 1:
+        kept: list[str] = []
+        for part in parts:
+            if material_name_fragment_is_foreign_field(part, find_anchors):
+                break
+            kept.append(part)
+        if kept and _CJK_NAME_RE.search("".join(kept)):
+            return " ".join(kept)
+    return text
+
+
+def clean_phantom_codes_from_material_name(raw: str) -> str:
+    """去掉与中文品名混排的幻读内部料号。"""
+    text = (raw or "").strip()
+    if not text or not _CJK_NAME_RE.search(text):
+        return text
+    parts = [part for part in re.split(r"\s+", text) if part]
+    if not parts:
+        return text
+    kept = [part for part in parts if not _looks_like_internal_material_code(part)]
+    if kept and _CJK_NAME_RE.search("".join(kept)):
+        return " ".join(kept)
+    return text
+
+
+def material_name_subline_stack_should_apply(merged: str, stacked: str) -> bool:
+    """是否用子行拼接结果覆盖锚点后的首段取值。"""
+    merged = (merged or "").strip()
+    stacked = (stacked or "").strip()
+    if not stacked or merged == stacked:
+        return False
+    if stacked in merged and _CJK_NAME_RE.search(merged):
+        return False
+    if _CJK_NAME_RE.search(merged) and _looks_like_internal_material_code(stacked):
+        return False
+    return True
+
+
+def polish_material_name_raw(raw: str, find_anchors: Callable) -> str:
+    text = strip_foreign_field_tail_from_material_name(raw, find_anchors)
+    return clean_phantom_codes_from_material_name(text)
+
+
+def drop_phantom_material_name_blocks(
+    source_blocks: list[dict],
+    anchor_blocks: list[dict],
+    layout: LabelSpatialLayout,
+) -> list[dict]:
+    if not source_blocks:
+        return source_blocks
+    prepared_by_id = {block["block_id"]: block for block in layout.prepared if block.get("block_id")}
+    label_right = layout._label_x1
+    for block in anchor_blocks or []:
+        prep = prepared_by_id.get(block.get("block_id") or "")
+        if prep:
+            label_right = max(label_right, float(prep.get("_x2", 0)))
+    kept: list[dict] = []
+    for block in source_blocks:
+        prep = prepared_by_id.get(block.get("block_id") or "") or block
+        if material_name_phantom_block(
+            prep,
+            label_right=label_right,
+            median_h=layout._median_h,
+            label_x2=layout._label_x2,
+            label_w=layout._label_w,
+        ):
+            continue
+        kept.append(block)
+    return kept or list(source_blocks)
+
+
+def material_name_uie_value_is_phantom(
+    value: str,
+    involved_blocks: list[dict],
+    *,
+    label_bounds: tuple[float, float, float, float],
+    all_blocks: list[dict] | None = None,
+) -> bool:
+    prepared = _prepare_blocks(involved_blocks or [])
+    if not prepared:
+        return False
+    if not _looks_like_internal_material_code(value):
+        return False
+    heights = [block["_h"] for block in _prepare_blocks(all_blocks or involved_blocks)]
+    median_h = sorted(heights)[len(heights) // 2] if heights else 12.0
+    label_x1, _, label_x2, _ = label_bounds
+    label_w = max(1.0, label_x2 - label_x1)
+    return all(
+        material_name_phantom_block(
+            block,
+            label_right=label_x1,
+            median_h=median_h,
+            label_x2=label_x2,
+            label_w=label_w,
+        )
+        for block in prepared
+    )
+
+
 def material_name_value_caption(text: str, find_anchors: Callable) -> bool:
     """值区内说明性小标题/重复字段名，不是品名本体。"""
     folded = _nfkc(text)
@@ -497,6 +741,9 @@ def material_name_value_caption(text: str, find_anchors: Callable) -> bool:
         return True
     for hit in find_anchors(folded) or []:
         if hit.get("kind") == "field" and hit.get("key") == "material_name":
+            tail = folded[hit["end"] :].strip(" ：:;，,")
+            if tail and (_CJK_NAME_RE.search(tail) or (len(tail) >= 2 and not _looks_like_internal_material_code(tail))):
+                return False
             return True
     if re.fullmatch(r"[（(][^）)]+[）)]\s*[:：]?", folded):
         return True
@@ -533,9 +780,10 @@ def refine_material_name_value(
         for block in source_blocks or []
         if material_name_value_caption(block.get("text") or "", find_anchors)
     ]
+    clipped = clip_blocks_before_foreign_field(source_blocks, find_anchors, pairing=pairing)
     kept = [
         block
-        for block in source_blocks or []
+        for block in clipped
         if not material_name_value_caption(block.get("text") or "", find_anchors)
     ]
     if kept and len(kept) != len(source_blocks or []):
@@ -544,11 +792,96 @@ def refine_material_name_value(
         if cleaned and cleaned != raw.strip():
             pairing_note(pairing, "REFINE_DROP_BLOCKS", detail="剔除值区小标题块", removed=" ".join(dropped)[:120])
             return cleaned, kept
-    cleaned = _strip_material_name_label_prefix(raw, find_anchors)
+    cleaned = polish_material_name_raw(_strip_material_name_label_prefix(raw, find_anchors), find_anchors)
     if cleaned != raw.strip():
         pairing_note(pairing, "REFINE_STRIP_PREFIX", detail="去掉冒号前字段说明", before=raw[:120], after=cleaned[:120])
         return cleaned, kept or list(source_blocks or [])
+    stripped_codes = polish_material_name_raw(raw, find_anchors)
+    if stripped_codes != raw.strip():
+        pairing_note(pairing, "REFINE_DROP_PHANTOM_CODE", detail="去掉邻列/幻读片段", before=raw[:120], after=stripped_codes[:120])
+        return stripped_codes, kept or list(source_blocks or [])
     return None
+
+
+def _cluster_row_sub_lines(blocks: list[dict], median_h: float) -> list[list[dict]]:
+    """同一几何行内按纵坐标再分子行（宽表值区换行）。"""
+    if not blocks:
+        return []
+    ordered = sorted(blocks, key=lambda item: (item.get("_cy", item.get("_y1", 0)), item.get("_x1", 0)))
+    lines: list[list[dict]] = []
+    threshold = max(median_h * 0.55, 8.0)
+    for block in ordered:
+        placed = False
+        for line in lines:
+            cy = sum(item.get("_cy", item.get("_y1", 0)) for item in line) / len(line)
+            if abs(block.get("_cy", block.get("_y1", 0)) - cy) <= threshold:
+                line.append(block)
+                placed = True
+                break
+        if not placed:
+            lines.append([block])
+    for line in lines:
+        line.sort(key=lambda item: item.get("_x1", 0))
+    return sorted(lines, key=lambda line: min(item.get("_y1", 0) for item in line))
+
+
+def _foreign_field_column_x(
+    row: list[dict],
+    find_anchors: Callable,
+    label_right: float,
+    *,
+    own_key: str = "material_name",
+) -> float | None:
+    margin = 12.0
+    for block in sorted(row, key=lambda item: item.get("_x1", 0)):
+        if block.get("_x1", 0) < label_right + margin:
+            continue
+        text = (block.get("text") or "").strip()
+        for hit in find_anchors(text) or []:
+            if hit.get("kind") == "field" and hit.get("key") not in {own_key}:
+                return float(block.get("_x1", 0))
+    return None
+
+
+def _material_name_value_blocks_in_row(
+    row: list[dict],
+    label_right: float,
+    median_h: float,
+    find_anchors: Callable,
+    *,
+    foreign_x: float | None,
+    label_x2: float = 0.0,
+    label_w: float = 1.0,
+) -> list[dict]:
+    margin = max(median_h * 0.35, 10.0)
+    cutoff = foreign_x if foreign_x is not None else float("inf")
+    picks: list[dict] = []
+    for block in row:
+        x1 = block.get("_x1", 0)
+        if x1 < label_right - margin * 0.65:
+            continue
+        if foreign_x is not None and x1 >= cutoff - margin * 0.5:
+            continue
+        text = (block.get("text") or "").strip()
+        if not text or material_name_value_caption(text, find_anchors):
+            continue
+        foreign = False
+        for hit in find_anchors(text) or []:
+            if hit.get("kind") == "field" and hit.get("key") not in {"material_name"}:
+                foreign = True
+                break
+        if foreign:
+            continue
+        if material_name_phantom_block(
+            block,
+            label_right=label_right,
+            median_h=median_h,
+            label_x2=label_x2,
+            label_w=label_w,
+        ):
+            continue
+        picks.append(block)
+    return picks
 
 
 def _row_left_field_stop(left_blocks: list[dict], find_anchors: Callable, *, skip_key: str | None) -> bool:
@@ -574,7 +907,7 @@ def stitch_material_name_value_column(
     find_anchors: Callable,
     pairing: list[dict] | None = None,
 ) -> tuple[str, list[dict]] | None:
-    """品名右列多行：仅向上拼接紧邻一行（上行左列无字段/边界锚词）。"""
+    """品名右列：按列截断邻字段；同行内按纵坐标分子行拼接；可向上一几何行续接。"""
     if not raw or row_index < 0:
         return None
     pairing_note(pairing, "STITCH_ATTEMPT", anchor_row=row_index, value_preview=(raw or "")[:80])
@@ -583,6 +916,59 @@ def stitch_material_name_value_column(
     merged = raw.strip()
     blocks = list(source_blocks)
     prefix_parts: list[tuple[str, list[dict]]] = []
+
+    anchor_row = layout.rows[row_index]
+    foreign_x = _foreign_field_column_x(anchor_row, find_anchors, label_right)
+    stack_blocks = _material_name_value_blocks_in_row(
+        anchor_row,
+        label_right,
+        layout._median_h,
+        find_anchors,
+        foreign_x=foreign_x,
+        label_x2=layout._label_x2,
+        label_w=layout._label_w,
+    )
+    sublines = _cluster_row_sub_lines(stack_blocks, layout._median_h)
+    row_fragments: list[str] = []
+    row_blocks: list[dict] = []
+    for line in sublines:
+        fragment = _blocks_plain(line).strip(" ：:;，,")
+        if not fragment:
+            continue
+        if (
+            material_name_fragment_is_foreign_field(fragment, find_anchors)
+            or find_anchors(fragment)
+            or material_name_value_caption(fragment, find_anchors)
+        ):
+            pairing_note(pairing, "REJECT_SUBLINE", fragment=fragment[:80])
+            continue
+        row_fragments.append(fragment)
+        for block in line:
+            if block not in row_blocks:
+                row_blocks.append(block)
+    if row_fragments:
+        stacked = " ".join(row_fragments).strip()
+        if stacked and stacked != merged:
+            if not material_name_subline_stack_should_apply(merged, stacked):
+                cleaned = polish_material_name_raw(merged, find_anchors)
+                pairing_note(
+                    pairing,
+                    "REJECT_PHANTOM_SUBLINE",
+                    detail="保留锚点品名，去掉邻列/幻读片段",
+                    parts=stacked[:120],
+                    preview=(cleaned or merged)[:80],
+                )
+                if cleaned:
+                    merged = cleaned
+            else:
+                pairing_note(
+                    pairing,
+                    "VALUE_SUBLINE_STACK",
+                    detail="同几何行内按纵坐标子行拼接",
+                    parts=" | ".join(row_fragments)[:120],
+                )
+                merged = stacked
+                blocks = row_blocks
 
     if row_index >= 1:
         upper = layout.rows[row_index - 1]
@@ -619,7 +1005,11 @@ def stitch_material_name_value_column(
             if block not in blocks:
                 blocks.insert(0, block)
 
-    if merged == raw.strip() and len(blocks) <= len(source_blocks):
+    polished = polish_material_name_raw(merged, find_anchors)
+    if polished != merged:
+        pairing_note(pairing, "REFINE_DROP_NEIGHBOR_FIELD", detail="去掉邻列字段混排", after=polished[:80])
+        merged = polished
+    if merged == raw.strip() and blocks == source_blocks:
         pairing_note(pairing, "NO_STITCH", detail="未发生纵向拼接")
         return None
     return merged, blocks

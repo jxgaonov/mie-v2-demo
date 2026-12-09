@@ -26,6 +26,7 @@ ANCHOR_SPECS = [
     ("supplier", "field", ["供应商", "供货商", "Supplier"]),
     ("manufacturer", "observation", ["生产商", "制造商", "生产者"]),
     ("order_no", "exclude", ["订单号", "Order No.", "Order No"]),
+    ("product_no", "exclude", ["产品编号", "Product No.", "Product No", "货号"]),
     ("phone", "boundary", ["联系电话", "电话", "Tel"]),
     ("address", "boundary", ["公司地址", "地址"]),
     ("license", "boundary", ["生产许可证", "许可证编号", "许可证"]),
@@ -415,6 +416,26 @@ def candidates_from_uie(
         elif key == "supplier" and _hint_only(raw):
             value = None
             reject = "FIELD_ROLE_UNCONFIRMED"
+        elif key == "material_name":
+            from mie.recognition.spatial import (
+                label_bounds_from_blocks,
+                material_name_fragment_is_foreign_field,
+                material_name_uie_value_is_phantom,
+                polish_material_name_raw,
+            )
+
+            bounds = label_bounds_from_blocks(blocks)
+            if material_name_uie_value_is_phantom(raw, involved, label_bounds=bounds, all_blocks=blocks):
+                role = "UIE_SPAN"
+                reject = "FIELD_ROLE_UNCONFIRMED"
+            elif material_name_fragment_is_foreign_field(raw, _find_anchors):
+                role = "UIE_SPAN"
+                reject = "FIELD_ROLE_UNCONFIRMED"
+            else:
+                polished = polish_material_name_raw(raw, _find_anchors)
+                if polished and polished != raw.strip():
+                    raw = polished
+                    value = normalize_value(key, raw)
         if role == "UIE_SPAN" and reject is None:
             reject = "FIELD_ROLE_UNCONFIRMED"
         if not finite and reject is None:
@@ -446,10 +467,13 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
         merge_split_header_row,
         pick_column_value,
         attach_layout_pairing,
+        drop_phantom_material_name_blocks,
+        polish_material_name_raw,
         refine_material_name_value,
         row_label_edge,
         split_row_columns,
         stitch_material_name_value_column,
+        clip_blocks_before_foreign_field,
         pairing_note,
     )
 
@@ -569,7 +593,7 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
                     hit["key"],
                     raw,
                     source_blocks,
-                    layout.row_index((source_blocks[0].get("block_id") or "")) or index,
+                    layout.row_index((source_blocks[0].get("block_id") or "")) if source_blocks else index,
                     join_line=_join_line,
                     norm_date=norm_date,
                     can_continue=_can_continue,
@@ -585,13 +609,18 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
                         value_start = joined_text.replace(" ", "").find(compact)
                         if value_start < 0:
                             value_start = 0
+                row_for_column = (
+                    layout.row_index((source_blocks[0].get("block_id") or ""))
+                    if source_blocks
+                    else layout.row_index((anchor_blocks[0].get("block_id") or "")) if anchor_blocks else index
+                )
                 column_more = collect_value_column_continuation(
                     layout,
                     hit["key"],
                     raw,
                     source_blocks,
                     anchor_blocks,
-                    layout.row_index((source_blocks[0].get("block_id") or "")) if source_blocks else index,
+                    row_for_column if row_for_column is not None else index,
                     join_line=_join_line,
                     norm_date=norm_date,
                     norm_batch=norm_batch,
@@ -614,6 +643,21 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
                 candidates.append(_candidate(hit["key"], "", None, engine, anchor_blocks, "VALUE_MISSING", hit["start"], hit["end"], anchor_blocks, char_map))
                 continue
             if hit["key"] == "material_name":
+                raw = polish_material_name_raw(raw, _find_anchors)
+                source_blocks = drop_phantom_material_name_blocks(source_blocks, anchor_blocks, layout)
+                source_blocks = clip_blocks_before_foreign_field(
+                    source_blocks,
+                    _find_anchors,
+                    pairing=layout_pairing,
+                )
+                joined_text, _ = _join_line(source_blocks)
+                if raw and raw not in joined_text:
+                    compact = raw.replace(" ", "")
+                    if compact in joined_text.replace(" ", ""):
+                        pos = joined_text.replace(" ", "").find(compact)
+                        raw = joined_text[pos : pos + len(raw)] if pos >= 0 else joined_text[: len(raw)]
+                    else:
+                        raw = joined_text.strip() or raw
                 refined = refine_material_name_value(
                     raw,
                     source_blocks,
@@ -906,6 +950,21 @@ def _emit(hit: dict, raw: str, engine: str, basis: str, blocks: list[dict], char
     key = hit["key"]
     kind = hit["kind"]
     if kind == "observation":
+        if key == "shelf_life" and norm_date(raw):
+            dated = norm_date(raw)
+            return _candidate(
+                "expiry_date",
+                raw,
+                dated,
+                engine,
+                blocks,
+                basis,
+                value_start,
+                value_start + len(raw),
+                blocks,
+                char_map,
+                anchor_blocks,
+            )
         return _candidate(key, raw, fold_width(raw), engine, blocks, f"OBSERVATION_{key.upper()}", value_start, value_start + len(raw), blocks, char_map, anchor_blocks)
     if key == "expiry_date" and norm_date(raw) is None and _duration_token(raw):
         return _candidate("shelf_life", raw, fold_width(raw), engine, blocks, "OBSERVATION_SHELF_LIFE", value_start, value_start + len(raw), blocks, char_map, anchor_blocks)
@@ -1148,11 +1207,13 @@ def plan_uie_followup(
         values = {item.get("value") for item in good}
         if len(values) > 1:
             kept.extend(good)
+            _append_distinct_ocr(kept, ocr_grouped.get(key) or [])
             scores.append({"key": key, "probability": _best_probability(good), "status": "CONFLICT", "reason": "FIELD_CONFLICT"})
             sources.append({"key": key, "source": "UIE", "fallback_reason": "FIELD_CONFLICT"})
             continue
         if len(values) == 1:
             kept.extend(good)
+            _append_distinct_ocr(kept, ocr_grouped.get(key) or [])
             scores.append({"key": key, "probability": _best_probability(good), "status": "PASS", "reason": None})
             sources.append({"key": key, "source": "UIE", "fallback_reason": None})
             continue
@@ -1160,7 +1221,14 @@ def plan_uie_followup(
             sources.append({"key": key, "source": "NONE", "fallback_reason": None})
             continue
         reason = _score_gap_reason(key, raw_results, items, empty, grouped)
-        filled = _single_reliable_ocr(ocr_grouped.get(key) or [])
+        ocr_pool = _reliable_ocr_candidates(ocr_grouped.get(key) or [])
+        ocr_values = {item.get("value") for item in ocr_pool}
+        if len(ocr_values) > 1:
+            kept.extend(ocr_pool)
+            scores.append({"key": key, "probability": _best_probability(ocr_pool), "status": "CONFLICT", "reason": "FIELD_CONFLICT"})
+            sources.append({"key": key, "source": "OCR", "fallback_reason": "FIELD_CONFLICT"})
+            continue
+        filled = ocr_pool if len(ocr_values) == 1 else []
         if filled and reason != "FIELD_CONFLICT":
             kept.extend(filled)
             scores.append({"key": key, "probability": _best_probability(items), "status": "OCR", "reason": reason})
@@ -1328,9 +1396,17 @@ def _compile_phrases(rules: dict) -> list[tuple]:
     for role in rules.get("roles") or []:
         for phrase in _role_names(role):
             rows.append((phrase, role["key"], role["kind"]))
+    for role in rules.get("segment_roles") or []:
+        key = role.get("key")
+        kind = role.get("kind") or "exclude"
+        for phrase in role.get("aliases") or []:
+            if phrase and phrase not in field_phrases:
+                rows.append((phrase, key, kind))
     for key, kind, phrases in _SEGMENT_ANCHORS:
         for phrase in phrases:
             if phrase and phrase not in field_phrases:
+                if any(phrase == item[0] for item in rows):
+                    continue
                 rows.append((phrase, key, kind))
     for role in rules.get("printed_roles") or []:
         key = role.get("key")
@@ -1687,7 +1763,7 @@ def promote_material_title_candidates(found: list[dict], label_bounds) -> list[d
     return out
 
 
-def _single_reliable_ocr(items: list[dict]) -> list[dict]:
+def _reliable_ocr_candidates(items: list[dict]) -> list[dict]:
     usable = []
     for item in items:
         if item.get("role_basis") not in {"ANCHOR_SAME_LINE", "ANCHOR_NEXT_LINE", "LAYOUT_CONTEXT"} or not item.get("value"):
@@ -1698,9 +1774,24 @@ def _single_reliable_ocr(items: list[dict]) -> list[dict]:
         except (TypeError, ValueError):
             continue
         usable.append(item)
+    return usable
+
+
+def _single_reliable_ocr(items: list[dict]) -> list[dict]:
+    usable = _reliable_ocr_candidates(items)
     if len({item.get("value") for item in usable}) != 1:
         return []
     return usable
+
+
+def _append_distinct_ocr(kept: list[dict], ocr_items: list[dict]) -> None:
+    seen = {(item.get("key"), item.get("value"), item.get("value_raw"), item.get("role_basis")) for item in kept}
+    for item in _reliable_ocr_candidates(ocr_items):
+        mark = (item.get("key"), item.get("value"), item.get("value_raw"), item.get("role_basis"))
+        if mark in seen:
+            continue
+        kept.append(dict(item))
+        seen.add(mark)
 
 
 def _observations_from_found(found: list[dict]) -> list[dict]:
@@ -1861,12 +1952,11 @@ def project_expiry(candidates: list[dict], rules: dict | None = None) -> tuple[d
         "rules_digest": rules.get("digest"),
     }
     direct_values = {item["value"] for item in directs}
-    if direct_values and computed not in direct_values:
-        if policy.get("confirmed"):
-            return _computed_candidate(computed, production, shelf, derivation, True), "conflict"
-        return _computed_candidate(computed, production, shelf, derivation, False), "clue"
     if direct_values:
-        return _computed_candidate(computed, production, shelf, derivation, True), "support"
+        # 标签已印失效日/到期日时，以 OCR 直取为准，不用推算覆盖（推算仅作无直取时的兜底）。
+        if len(direct_values) == 1:
+            return None, "support" if computed in direct_values else "none"
+        return None, "none"
     if not policy.get("confirmed"):
         return _computed_candidate(computed, production, shelf, derivation, False), "clue"
     return _computed_candidate(computed, production, shelf, derivation, True), "adopted"

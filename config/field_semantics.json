@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "rules_version": "field-semantics-2026-12-08-v6",
+  "rules_version": "field-semantics-2026-12-08-v9",
   "roles": [
     {
       "key": "material_name",
@@ -28,7 +28,7 @@
       "kind": "field",
       "prompt": "有效期",
       "value_type": "date",
-      "aliases": ["有效期至", "失效日期", "到期日期", "到期日", "EXP", "有效期", "保质期到期日"],
+      "aliases": ["有效期至", "保质期至", "失效日期", "到期日期", "到期日", "EXP", "有效期", "保质期到期日"],
       "ambiguous_aliases": [
         {"text": "有效期", "when": "date", "else_key": "shelf_life", "else_when": "duration"}
       ]
@@ -39,7 +39,7 @@
       "prompt": "保质期",
       "value_type": "duration",
       "aliases": [
-        "保质期",        
+        "保质期",
         "保质期和贮存条件",
         "保质期及贮存条件",
         "Shelf-life and Storage condition",
@@ -62,31 +62,87 @@
         "供应商",
         "供货商",
         "供货单位",
-        "Supplier",
-        "生产单位",
-        "生产商名称",
-        "生产者",
-        "生产商",
-        "生产者名称",
-        "Manufacturer",
-        "Manufacturer's Name",
-        "Manufacturers Name",
-        "境内代理商",
-        "Importer",
-        "Importer's Name"
+        "Supplier"
       ]
+    }
+  ],
+  "segment_roles": [
+    {
+      "key": "product_no",
+      "kind": "exclude",
+      "aliases": ["产品编号", "Product No.", "Product No", "货号"]
+    },
+    {
+      "key": "order_no",
+      "kind": "exclude",
+      "aliases": ["订单号", "Order No.", "Order No"]
+    },
+    {
+      "key": "gross_weight",
+      "kind": "exclude",
+      "aliases": ["毛重", "Gross Weight", "Gross"]
+    },
+    {
+      "key": "origin",
+      "kind": "observation",
+      "aliases": ["原产地", "产地"]
+    },
+    {
+      "key": "weighing",
+      "kind": "observation",
+      "aliases": ["散装称重", "称重"]
+    },
+    {
+      "key": "phone",
+      "kind": "boundary",
+      "aliases": ["联系电话", "电话", "Tel"]
+    },
+    {
+      "key": "address",
+      "kind": "boundary",
+      "aliases": ["公司地址", "地址"]
+    },
+    {
+      "key": "license",
+      "kind": "boundary",
+      "aliases": ["生产许可证", "许可证编号", "许可证"]
+    },
+    {
+      "key": "standard",
+      "kind": "boundary",
+      "aliases": ["执行标准", "产品标准"]
+    },
+    {
+      "key": "ingredients",
+      "kind": "boundary",
+      "aliases": ["配料表", "配料"]
     }
   ],
   "printed_roles": [
     {
       "key": "manufacturer",
       "kind": "observation",
-      "aliases": ["制造商", "Manufacturer", "Manufacturer's Name", "Manufacturers Name"]
+      "aliases": [
+        "生产单位",
+        "生产商名称",
+        "生产者",
+        "生产商",
+        "生产者名称",
+        "制造商",
+        "Manufacturer",
+        "Manufacturer's Name",
+        "Manufacturers Name"
+      ]
     },
     {
       "key": "importer",
       "kind": "observation",
       "aliases": ["境内代理商", "Importer", "Importer's Name", "进口商"]
+    },
+    {
+      "key": "delegate",
+      "kind": "observation",
+      "aliases": ["委托方", "委托单位"]
     }
   ],
   "header_composition": [
@@ -118,7 +174,16 @@
     "(?i)manufacturers?\\s*name",
     "(?i)importers?\\s*name",
     "生产商名称",
-    "制造商名称"
+    "制造商名称",
+    "供应商",
+    "供货商",
+    "供货单位",
+    "生产商",
+    "生产单位",
+    "制造商",
+    "进口商",
+    "境内代理商",
+    "(?i)supplier"
   ],
   "units": {
     "mass": [

@@ -5,7 +5,7 @@ title MIE 2.0 Demo
 
 echo.
 echo MIE 2.0 物料标签识别与订单核验
-echo 工作台：http://127.0.0.1:8080
+echo 工作台：http://127.0.0.1:8080  （OCR：192.168.2.33:8219 PaddleOCR 3.8）
 echo 关闭本窗口即停止服务。
 echo.
 
@@ -30,10 +30,12 @@ if errorlevel 1 (
     exit /b 1
   )
 )
+set "MIE_PORT=8080"
 set "MIE_UIE_BASE_URL=http://192.168.2.33:8201"
 set "NO_PROXY=192.168.2.33,%NO_PROXY%"
 set "MIE_LAYOUT_MODE=enforce"
-set "MIE_OCR_SIGNATURE=paddleocr-site-v1"
+set "MIE_OCR_BASE_URL=http://192.168.2.33:8219"
+set "MIE_OCR_SIGNATURE=paddleocr-3.8.0-v6-small-cpu-r1"
 start "" cmd /c "timeout /t 3 /nobreak >nul & start http://127.0.0.1:8080"
 "%PY%" -m mie
 if errorlevel 1 (

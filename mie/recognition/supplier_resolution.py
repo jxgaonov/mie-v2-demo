@@ -28,6 +28,16 @@ _PRINTED_TO_SUPPLIER = {
     "importer": "importer",
     "domestic_agent": "domestic_agent",
 }
+_DIRECT_SUPPLIER_BASIS = {
+    "ANCHOR_SAME_LINE",
+    "ANCHOR_NEXT_LINE",
+    "LAYOUT_CONTEXT",
+    "UIE_ROLE_CONFIRMED",
+    "PARSEQ_REREAD",
+    "OCR_REGION_REREAD",
+    "PRINTED_ROLE_SUPPLIER",
+    "VLM",
+}
 
 
 def supplier_resolution_of(business: dict | None) -> dict:
@@ -65,7 +75,11 @@ def _has_supplier_field_candidate(candidates: list[dict]) -> bool:
         if not (item.get("value_raw") or item.get("value")):
             continue
         basis = str(item.get("role_basis") or "")
-        if basis in {"FIELD_PREFIX_REJECTED", "DIAGNOSTIC_BACKGROUND"}:
+        if basis in {"FIELD_PREFIX_REJECTED", "DIAGNOSTIC_BACKGROUND", "FIELD_ROLE_UNCONFIRMED"}:
+            continue
+        if basis not in _DIRECT_SUPPLIER_BASIS:
+            continue
+        if basis == "PRINTED_ROLE_SUPPLIER" and item.get("printed_role") not in {None, "supplier"}:
             continue
         if item.get("value"):
             return True
@@ -81,6 +95,13 @@ def apply_supplier_resolution(
     """将配置的印刷角色观察提升为 supplier 候选（不删除原观察）。"""
     resolution = resolution or {}
     if not resolution.get("promote_observation_to_field"):
+        return candidates
+    if any(
+        item.get("key") == "supplier"
+        and item.get("role_basis") == "PRINTED_ROLE_SUPPLIER"
+        and item.get("value")
+        for item in candidates
+    ):
         return candidates
     if _has_supplier_field_candidate(candidates):
         return candidates
@@ -112,8 +133,10 @@ def apply_supplier_resolution(
         promoted.append(row)
     if not promoted:
         return candidates
-    best = max(promoted, key=lambda row: float(row.get("engine_score") or row.get("ocr_score") or 0))
-    return [*candidates, best]
+    values = {str(row.get("value") or "") for row in promoted}
+    if len(values) > 1:
+        return [*candidates, *promoted]
+    return [*candidates, promoted[0]]
 
 
 def supplier_vlm_suppressed(

@@ -1612,7 +1612,15 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
         current["returned_fields"] = list(dict.fromkeys(returned_keys))
         current["vlm_counts"]["evidence_passed"] = len(set(evidence_keys))
         current["eligible_fields"] = list(dict.fromkeys(evidence_keys))
-        current["adopted_fields"] = []
+        adopted_keys = []
+        for field in fields or []:
+            if field.get("key") and field.get("value_raw") and field.get("polygon_roi"):
+                adopted_keys.append(field["key"])
+        for item in promoted:
+            if item.get("key") and item.get("value"):
+                adopted_keys.append(item["key"])
+        current["adopted_fields"] = list(dict.fromkeys(adopted_keys))
+        current["vlm_counts"]["adopted"] = len(current["adopted_fields"])
     selected = [obs for obs in observations if obs.get("selected")]
     outcomes = [obs.get("outcome") for obs in selected]
     reason = None

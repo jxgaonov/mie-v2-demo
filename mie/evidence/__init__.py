@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from mie.evidence.comparison import comparison_key
 from mie.recognition.cold_start import candidate_is_provisional
 
 ENGINE_FLOOR = {
@@ -76,10 +77,14 @@ def resolve_fields(
             continue
         by_value: dict[str, list[dict]] = {}
         for item in accepted:
-            by_value.setdefault(str(item["value"]), []).append(item)
+            bucket = comparison_key(key, item) or str(item["value"])
+            by_value.setdefault(bucket, []).append(item)
         if len(by_value) == 1:
-            value = next(iter(by_value))
-            group = by_value[value]
+            group = next(iter(by_value.values()))
+            value = next(
+                (item["value"] for item in group if item.get("value")),
+                group[0].get("value"),
+            )
             verified = [item for item in group if not candidate_is_provisional(item)]
             pool = verified if verified else group
             best = max(pool, key=lambda item: float(item.get("engine_score") or 0))
