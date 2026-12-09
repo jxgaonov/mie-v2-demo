@@ -313,6 +313,8 @@ def pairing_note(trace: list[dict] | None, code: str, *, detail: str = "", **ext
 def summarize_layout_pairing_reason(trace: list[dict] | None) -> str | None:
     if not trace:
         return None
+    if any(item.get("code") == "STITCH_UNCERTAIN" for item in trace):
+        return "STITCH_UNCERTAIN"
     for code in (
         "VALUE_CELL_ABOVE",
         "VALUE_SUBLINE_STACK",
@@ -338,6 +340,95 @@ def attach_layout_pairing(candidate: dict | None, trace: list[dict] | None) -> d
     candidate["layout_pairing_trace"] = list(trace)
     candidate["layout_pairing_reason"] = summarize_layout_pairing_reason(trace)
     return candidate
+
+
+def material_stitch_cross_row_ambiguous(
+    trace: list[dict] | None,
+    *,
+    basis: str,
+    anchor_row_index: int | None,
+    value_row_index: int | None,
+) -> bool:
+    """跨几何行取值/纵向拼接是否在「同行关系」上拿不准，应走局部 OCR 后再决定是否拼接。"""
+    if basis == "ANCHOR_NEXT_LINE":
+        return True
+    if not trace:
+        return False
+    if value_row_index is None:
+        return False
+    saw_row_overlap = False
+    upper_row_for_prefix: int | None = None
+    for step in trace:
+        code = step.get("code")
+        if code == "REJECT_ROW_OVERLAP":
+            saw_row_overlap = True
+        if code == "VALUE_CELL_ABOVE":
+            upper_row_for_prefix = step.get("upper_row")
+            if saw_row_overlap:
+                return True
+            if upper_row_for_prefix is not None and upper_row_for_prefix < value_row_index - 1:
+                return True
+    if "VALUE_CELL_ABOVE" in {step.get("code") for step in trace}:
+        if anchor_row_index is not None and value_row_index != anchor_row_index:
+            if upper_row_for_prefix is not None and upper_row_for_prefix < anchor_row_index:
+                return True
+    return False
+
+
+def material_stitch_reread_block_ids(
+    layout: LabelSpatialLayout,
+    anchor_blocks: list[dict],
+    value_blocks: list[dict],
+    *,
+    anchor_row_index: int | None,
+    value_row_index: int | None,
+    find_anchors: Callable,
+) -> list[str]:
+    """品名值格局部 OCR：锚点 + 值块及其间右列相关块。"""
+    if anchor_row_index is None and value_row_index is None:
+        rows = list(anchor_blocks) + list(value_blocks)
+        return [block.get("block_id") for block in rows if block.get("block_id")]
+    label_right = max(block.get("_x2", 0.0) for block in anchor_blocks)
+    value_left = min((block.get("_x1", 0.0) for block in value_blocks), default=label_right + layout._median_h)
+    row_indices = [index for index in (anchor_row_index, value_row_index) if index is not None]
+    lo = max(0, min(row_indices) - 1)
+    hi = max(row_indices)
+    ids: list[str] = []
+    seen: set[str] = set()
+    for block in list(anchor_blocks) + list(value_blocks):
+        bid = block.get("block_id")
+        if bid and bid not in seen:
+            seen.add(bid)
+            ids.append(bid)
+    for row_index in range(lo, hi + 1):
+        if row_index < 0 or row_index >= len(layout.rows):
+            continue
+        picks = _material_name_value_blocks_in_row(
+            layout.rows[row_index],
+            label_right,
+            layout._median_h,
+            find_anchors,
+            foreign_x=None,
+            label_x2=layout._label_x2,
+            label_w=layout._label_w,
+        )
+        for block in picks:
+            bid = block.get("block_id")
+            if bid and bid not in seen:
+                seen.add(bid)
+                ids.append(bid)
+    return ids
+
+
+def material_name_from_region_reread(text: str, *, find_anchors: Callable) -> str | None:
+    """局部 OCR 整格读数后的品名规范化；过滤明显字段锚词尾巴。"""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    polished = polish_material_name_raw(raw, find_anchors)
+    if not polished or find_anchors(polished):
+        return None
+    return polished
 
 
 def _blocks_x_overlap_ratio(left: list[dict], right: list[dict]) -> float:
@@ -415,7 +506,15 @@ def pick_column_value(
     max_rows: int = 3,
 ) -> tuple[str, list[dict]] | None:
     """锚词行无同行值时，在右列及紧邻续行按字段语义拼接值。"""
-    if key not in {"production_date", "expiry_date", "batch_no", "net_weight", "supplier", "shelf_life"}:
+    if key not in {
+        "production_date",
+        "expiry_date",
+        "batch_no",
+        "net_weight",
+        "supplier",
+        "shelf_life",
+        "material_name",
+    }:
         return None
     if row_index >= len(layout.rows):
         return None
@@ -916,6 +1015,7 @@ def stitch_material_name_value_column(
     merged = raw.strip()
     blocks = list(source_blocks)
     prefix_parts: list[tuple[str, list[dict]]] = []
+    prefix_upper_row: int | None = None
 
     anchor_row = layout.rows[row_index]
     foreign_x = _foreign_field_column_x(anchor_row, find_anchors, label_right)
@@ -971,26 +1071,34 @@ def stitch_material_name_value_column(
                 blocks = row_blocks
 
     if row_index >= 1:
-        upper = layout.rows[row_index - 1]
         lower = layout.rows[row_index]
-        reject = layout.value_cell_row_above_reason(upper, lower, label_right, source_blocks)
-        if reject:
-            pairing_note(pairing, reject, detail="上一行未通过同值格判定", upper_row=row_index - 1)
-        else:
+        _prefix_skip = {"REJECT_ROW_OVERLAP", "REJECT_NO_UPPER_VALUE"}
+        for upper_index in range(row_index - 1, -1, -1):
+            upper = layout.rows[upper_index]
+            reject = layout.value_cell_row_above_reason(upper, lower, label_right, source_blocks)
+            if reject:
+                pairing_note(pairing, reject, detail="上一行未通过同值格判定", upper_row=upper_index)
+                if reject in _prefix_skip:
+                    continue
+                break
             left, _ = split_row_columns(upper, label_right, layout._median_h)
             if _row_left_field_stop(left, find_anchors, skip_key="material_name"):
-                pairing_note(pairing, "REJECT_LEFT_ANCHOR", detail="上一行左列出现字段/边界锚词", upper_row=row_index - 1)
-            else:
-                picks = _value_column_row_blocks(upper, label_right, layout._median_h, value_left)
-                fragment = _blocks_plain(picks).strip(" ：:;，,")
-                if not fragment:
-                    pairing_note(pairing, "REJECT_NO_UPPER_VALUE", upper_row=row_index - 1)
-                elif find_anchors(fragment) or "配料" in fragment:
-                    pairing_note(pairing, "REJECT_FRAGMENT_ANCHOR", fragment=fragment[:80])
-                elif material_name_value_caption(fragment, find_anchors):
-                    pairing_note(pairing, "REJECT_CAPTION", fragment=fragment[:80])
-                else:
-                    prefix_parts.append((fragment, picks))
+                pairing_note(pairing, "REJECT_LEFT_ANCHOR", detail="上一行左列出现字段/边界锚词", upper_row=upper_index)
+                continue
+            picks = _value_column_row_blocks(upper, label_right, layout._median_h, value_left)
+            fragment = _blocks_plain(picks).strip(" ：:;，,")
+            if not fragment:
+                pairing_note(pairing, "REJECT_NO_UPPER_VALUE", upper_row=upper_index)
+                continue
+            if find_anchors(fragment) or "配料" in fragment:
+                pairing_note(pairing, "REJECT_FRAGMENT_ANCHOR", fragment=fragment[:80])
+                break
+            if material_name_value_caption(fragment, find_anchors):
+                pairing_note(pairing, "REJECT_CAPTION", fragment=fragment[:80])
+                break
+            prefix_parts.append((fragment, picks))
+            prefix_upper_row = upper_index
+            break
 
     if prefix_parts:
         merged = f"{prefix_parts[0][0]} {merged}".strip()
@@ -998,7 +1106,7 @@ def stitch_material_name_value_column(
             pairing,
             "VALUE_CELL_ABOVE",
             detail="同值格上一行右列前置拼接",
-            upper_row=row_index - 1,
+            upper_row=prefix_upper_row,
             fragment=prefix_parts[0][0][:80],
         )
         for block in reversed(prefix_parts[0][1]):

@@ -475,6 +475,9 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
         stitch_material_name_value_column,
         clip_blocks_before_foreign_field,
         pairing_note,
+        material_stitch_cross_row_ambiguous,
+        material_stitch_reread_block_ids,
+        material_name_from_region_reread,
     )
 
     layout = LabelSpatialLayout.from_blocks(blocks, label_bounds=label_bounds)
@@ -578,6 +581,8 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
                         basis = "ANCHOR_NEXT_LINE"
                         source_blocks = lines[index + 1]["blocks"]
                         source_map = next_map
+            pre_stitch_raw = None
+            pre_stitch_blocks: list[dict] = []
             if raw:
                 if hit["key"] == "material_name" and layout_pairing is not None:
                     first_code = "ANCHOR_NEXT_LINE" if basis == "ANCHOR_NEXT_LINE" else "SAME_LAYOUT_ROW"
@@ -614,6 +619,8 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
                     if source_blocks
                     else layout.row_index((anchor_blocks[0].get("block_id") or "")) if anchor_blocks else index
                 )
+                pre_stitch_raw = raw
+                pre_stitch_blocks = list(source_blocks)
                 column_more = collect_value_column_continuation(
                     layout,
                     hit["key"],
@@ -674,6 +681,44 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
                         value_start = 0
             item = _emit(hit, raw, engine, basis, source_blocks, source_map, value_start, anchor_blocks, header_line)
             if item:
+                if hit["key"] == "material_name" and layout_pairing is not None:
+                    anchor_ri = layout.row_index((anchor_blocks[0].get("block_id") or "")) if anchor_blocks else index
+                    value_ri = (
+                        layout.row_index((source_blocks[0].get("block_id") or ""))
+                        if source_blocks
+                        else anchor_ri
+                    )
+                    ambiguous = material_stitch_cross_row_ambiguous(
+                        layout_pairing,
+                        basis=basis,
+                        anchor_row_index=anchor_ri,
+                        value_row_index=value_ri,
+                    )
+                    if ambiguous:
+                        pairing_note(
+                            layout_pairing,
+                            "STITCH_UNCERTAIN",
+                            detail="跨几何行拼接未采纳，待局部 OCR 按坐标复核",
+                            basis=basis,
+                        )
+                        revert_raw = pre_stitch_raw if pre_stitch_raw is not None else item.get("value_raw")
+                        revert_blocks = pre_stitch_blocks or source_blocks
+                        if revert_raw is not None:
+                            item["value_raw"] = revert_raw
+                            item["value"] = normalize_value("material_name", str(revert_raw))
+                        if revert_blocks:
+                            item["block_ids"] = [
+                                block.get("block_id") for block in revert_blocks if block.get("block_id")
+                            ]
+                            item["polygon_raw"] = union_polygon_raw_blocks(revert_blocks)
+                        item["stitch_reread_block_ids"] = material_stitch_reread_block_ids(
+                            layout,
+                            anchor_blocks,
+                            source_blocks or pre_stitch_blocks or [],
+                            anchor_row_index=anchor_ri,
+                            value_row_index=value_ri,
+                            find_anchors=_find_anchors,
+                        )
                 attach_layout_pairing(item, layout_pairing)
                 candidates.append(item)
                 if hit["key"] == "shelf_life":
@@ -1089,6 +1134,47 @@ def _spans(char_map: list | None, start: int, end: int) -> list[dict]:
         else:
             grouped.append({"block_id": block_id, "start": offset, "end": offset + 1})
     return grouped
+
+
+def union_polygon_raw_blocks(blocks: list[dict]) -> list | None:
+    xs: list[float] = []
+    ys: list[float] = []
+    for block in blocks or []:
+        for point in block.get("polygon_raw") or []:
+            try:
+                xs.append(float(point[0]))
+                ys.append(float(point[1]))
+            except (TypeError, ValueError, IndexError):
+                continue
+    if not xs:
+        return None
+    x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+    return [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+
+
+def material_stitch_reread_needed(blocks: list[dict], candidates: list[dict]) -> list[dict]:
+    """品名跨行拼接存疑时，对值格 union 区域做一次局部 OCR。"""
+    block_by_id = {block.get("block_id"): block for block in blocks or [] if block.get("block_id")}
+    needed: list[dict] = []
+    for cand in candidates or []:
+        if cand.get("key") != "material_name":
+            continue
+        if cand.get("layout_pairing_reason") != "STITCH_UNCERTAIN":
+            continue
+        if not cand.get("value"):
+            continue
+        ids = list(cand.get("stitch_reread_block_ids") or cand.get("block_ids") or [])
+        picks = [block_by_id[bid] for bid in ids if bid in block_by_id]
+        polygon = union_polygon_raw_blocks(picks) or cand.get("polygon_raw")
+        if not polygon:
+            continue
+        row = dict(cand)
+        row["key"] = "material_name"
+        row["polygon_raw"] = polygon
+        row["block_ids"] = ids
+        row["line_id"] = cand.get("line_id") or 0
+        needed.append(row)
+    return needed
 
 
 def batch_reread_needed(blocks: list[dict], candidates: list[dict]) -> list[dict]:
@@ -2010,6 +2096,8 @@ def _enrich_uie_with_layout_stitch(uie_candidates: list[dict], rule_found: list[
         if key not in FIELD_KEYS or not item.get("value"):
             continue
         if item.get("role_basis") not in _INPUT_BASIS:
+            continue
+        if item.get("layout_pairing_reason") == "STITCH_UNCERTAIN":
             continue
         prev = best.get(key)
         if not prev or len(str(item.get("value_raw") or "")) > len(str(prev.get("value_raw") or "")):

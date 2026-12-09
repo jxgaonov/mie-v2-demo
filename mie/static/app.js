@@ -522,6 +522,7 @@ const LAYOUT_PAIRING_REASON = {
   REFINE_DROP_BLOCKS: "已剔除误并入的小标题块",
   REFINE_STRIP_PREFIX: "已去掉冒号前的说明文字",
   STITCH_ATTEMPT: "已检查值格纵向拼接",
+  STITCH_UNCERTAIN: "跨行关系未确认，已暂缓拼接并待局部 OCR 复核",
 };
 
 function layoutPairingText(code) {

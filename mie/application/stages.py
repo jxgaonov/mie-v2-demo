@@ -49,6 +49,7 @@ from mie.recognition import (
     accept_batch_text,
     batch_region_in_roi,
     batch_reread_needed,
+    material_stitch_reread_needed,
     candidates_from_uie,
     decide_admission,
     extract_fields,
@@ -1199,6 +1200,7 @@ def stage_parseq(task, repo, engines, settings, budget_ms: int) -> dict:
         label = labels.get(item["label_id"])
         blocks = (documents.get(item["label_id"]) or {}).get("blocks") or []
         needed = batch_reread_needed(blocks, item.get("candidates") or [])
+        needed.extend(material_stitch_reread_needed(blocks, item.get("candidates") or []))
         for line in needed:
             line = dict(line)
             line["label_id"] = item["label_id"]
@@ -1252,7 +1254,23 @@ def stage_parseq(task, repo, engines, settings, budget_ms: int) -> dict:
             if not raw:
                 warnings.append(warning(line.get("reason") or "PARSEQ_EMPTY", "批次重读没有返回文字", raw_image_id=raw_image_id, label_id=line.get("label_id")))
                 continue
-            if not accept_batch_text(raw):
+            field_key = line.get("key") or "batch_no"
+            if field_key == "material_name":
+                from mie.recognition.spatial import material_name_from_region_reread
+
+                polished = material_name_from_region_reread(raw, find_anchors=_find_anchors)
+                if not polished:
+                    warnings.append(
+                        warning(
+                            "FORMAT_INVALID",
+                            "品名局部重读结果不可用",
+                            raw_image_id=raw_image_id,
+                            label_id=line.get("label_id"),
+                        )
+                    )
+                    continue
+                raw = polished
+            elif not accept_batch_text(raw):
                 warnings.append(warning("FORMAT_INVALID", "批次重读结果不符合批次格式", raw_image_id=raw_image_id, label_id=line.get("label_id")))
                 continue
             engine_name = "PARSeq" if backend in {"fixture", "parseq-http"} else "PaddleOCR"
@@ -1266,9 +1284,9 @@ def stage_parseq(task, repo, engines, settings, budget_ms: int) -> dict:
                 "ocr_score": score,
                 "polygon_raw": line.get("polygon_raw"),
                 "source_block_ids": line.get("source_block_ids") or [],
-                "key": "batch_no",
+                "key": field_key,
                 "value_raw": raw,
-                "value": normalize_value("batch_no", raw),
+                "value": normalize_value(field_key, raw),
                 "engine": engine_name,
                 "backend": backend,
                 "role_basis": "PARSEQ_REREAD" if engine_name == "PARSeq" else "OCR_REGION_REREAD",

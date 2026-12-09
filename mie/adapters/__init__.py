@@ -439,7 +439,7 @@ class ParseqEngine:
                 "engine_score": score,
                 "polygon_raw": line.get("polygon_raw"),
                 "source_block_ids": line.get("block_ids") or [],
-                "key": "batch_no",
+                "key": line.get("key") or "batch_no",
                 "backend": self.ocr.backend,
                 "reason": None if text else "PARSEQ_EMPTY",
             })

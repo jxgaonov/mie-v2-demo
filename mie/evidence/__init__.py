@@ -55,7 +55,7 @@ def resolve_fields(
     field_rules: dict | None = None,
 ) -> list[dict]:
     """按标签字段隔离候选。同值合并，合格但不一致则 CONFLICT，订单期望值不能消解冲突。"""
-    pool = candidates
+    pool = _prefer_material_stitch_reread_over_deferred(list(candidates))
     if supplier_resolution:
         from mie.recognition.supplier_resolution import apply_supplier_resolution
 
@@ -118,6 +118,26 @@ def resolve_fields(
             "candidates": [_publish(item, "CONFLICT") for item in accepted] + [_publish(item, "REJECTED") for item in rejected],
         })
     return resolved
+
+
+def _prefer_material_stitch_reread_over_deferred(candidates: list[dict]) -> list[dict]:
+    """品名局部 OCR 已复核时，弃用 STITCH_UNCERTAIN 的临时锚点取值，避免与整格读数冲突。"""
+    has_reread = any(
+        item.get("key") == "material_name"
+        and item.get("role_basis") in {"OCR_REGION_REREAD", "PARSEQ_REREAD"}
+        and item.get("value")
+        for item in candidates
+    )
+    if not has_reread:
+        return candidates
+    return [
+        item
+        for item in candidates
+        if not (
+            item.get("key") == "material_name"
+            and item.get("layout_pairing_reason") == "STITCH_UNCERTAIN"
+        )
+    ]
 
 
 def _classify(cand: dict, occluded_polygons: list) -> dict:
