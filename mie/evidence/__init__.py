@@ -55,11 +55,12 @@ def resolve_fields(
     field_rules: dict | None = None,
 ) -> list[dict]:
     """按标签字段隔离候选。同值合并，合格但不一致则 CONFLICT，订单期望值不能消解冲突。"""
-    pool = _prefer_material_stitch_reread_over_deferred(list(candidates))
+    pool = list(candidates)
     if supplier_resolution:
         from mie.recognition.supplier_resolution import apply_supplier_resolution
 
-        pool = apply_supplier_resolution(candidates, supplier_resolution, rules=field_rules)
+        pool = apply_supplier_resolution(pool, supplier_resolution, rules=field_rules)
+    pool = _prepare_material_name_resolve_pool(pool)
     grouped: dict[str, list[dict]] = {}
     for cand in pool:
         item = _classify(cand, occluded_polygons or [])
@@ -120,24 +121,54 @@ def resolve_fields(
     return resolved
 
 
-def _prefer_material_stitch_reread_over_deferred(candidates: list[dict]) -> list[dict]:
-    """品名局部 OCR 已复核时，弃用 STITCH_UNCERTAIN 的临时锚点取值，避免与整格读数冲突。"""
-    has_reread = any(
-        item.get("key") == "material_name"
+def _material_name_compact(value: str) -> str:
+    from mie.recognition import fold_width
+
+    return fold_width(value or "").replace(" ", "").casefold()
+
+
+def _prepare_material_name_resolve_pool(candidates: list[dict]) -> list[dict]:
+    """品名：局部 OCR 重读优先，去掉临时跨行片段与已被整格读数覆盖的 UIE/锚点短值。"""
+    pool = list(candidates)
+    rereads = [
+        item
+        for item in pool
+        if item.get("key") == "material_name"
         and item.get("role_basis") in {"OCR_REGION_REREAD", "PARSEQ_REREAD"}
         and item.get("value")
-        for item in candidates
-    )
-    if not has_reread:
-        return candidates
-    return [
-        item
-        for item in candidates
-        if not (
-            item.get("key") == "material_name"
-            and item.get("layout_pairing_reason") == "STITCH_UNCERTAIN"
-        )
     ]
+    if not rereads:
+        return [
+            item
+            for item in pool
+            if not (
+                item.get("key") == "material_name"
+                and item.get("layout_pairing_reason") == "STITCH_UNCERTAIN"
+            )
+        ]
+    reread = max(rereads, key=lambda item: len(_material_name_compact(str(item.get("value") or ""))))
+    reread_compact = _material_name_compact(str(reread.get("value") or ""))
+    out: list[dict] = []
+    for item in pool:
+        if item.get("key") != "material_name":
+            out.append(item)
+            continue
+        if item.get("layout_pairing_reason") == "STITCH_UNCERTAIN":
+            continue
+        if item.get("role_basis") in {"OCR_REGION_REREAD", "PARSEQ_REREAD"}:
+            if item is reread:
+                out.append(item)
+            continue
+        item_compact = _material_name_compact(str(item.get("value") or ""))
+        if (
+            item_compact
+            and reread_compact
+            and item_compact in reread_compact
+            and len(item_compact) < len(reread_compact)
+        ):
+            continue
+        out.append(item)
+    return out
 
 
 def _classify(cand: dict, occluded_polygons: list) -> dict:

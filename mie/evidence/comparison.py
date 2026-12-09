@@ -21,6 +21,11 @@ def comparison_key(key: str, item: dict) -> str | None:
         return normalized or str(value)
     if key == "batch_no":
         return norm_batch(str(value))
+    if key == "material_name":
+        from mie.recognition import fold_width
+
+        compact = fold_width(str(value)).replace(" ", "").casefold()
+        return compact or str(value)
     return str(value)
 
 

@@ -510,6 +510,7 @@ const LAYOUT_PAIRING_REASON = {
   SAME_LAYOUT_ROW: "仅锚点几何行取值，未纵向拼接",
   ANCHOR_NEXT_LINE: "锚点在下一几何行续读",
   VALUE_CELL_ABOVE: "同值格上一行右列已前置拼接",
+  VALUE_CELL_BELOW: "同值列下一行右列已后续拼接",
   NO_STITCH: "尝试纵向拼接但未改变取值",
   REJECT_GAP_TOO_LARGE: "上一行间距过大，非同格换行",
   REJECT_X_MISALIGN: "上一行值区横向未对齐",

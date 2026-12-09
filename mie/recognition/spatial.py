@@ -317,6 +317,7 @@ def summarize_layout_pairing_reason(trace: list[dict] | None) -> str | None:
         return "STITCH_UNCERTAIN"
     for code in (
         "VALUE_CELL_ABOVE",
+        "VALUE_CELL_BELOW",
         "VALUE_SUBLINE_STACK",
         "CLIP_FOREIGN_FIELD",
         "REFINE_STRIP_PREFIX",
@@ -384,10 +385,9 @@ def material_stitch_reread_block_ids(
     value_row_index: int | None,
     find_anchors: Callable,
 ) -> list[str]:
-    """品名值格局部 OCR：锚点 + 值块及其间右列相关块。"""
+    """品名值格局部 OCR：仅右列值块（不含左列字段锚词），避免裁切进「产品名称」。"""
     if anchor_row_index is None and value_row_index is None:
-        rows = list(anchor_blocks) + list(value_blocks)
-        return [block.get("block_id") for block in rows if block.get("block_id")]
+        return [block.get("block_id") for block in value_blocks if block.get("block_id")]
     label_right = max(block.get("_x2", 0.0) for block in anchor_blocks)
     value_left = min((block.get("_x1", 0.0) for block in value_blocks), default=label_right + layout._median_h)
     row_indices = [index for index in (anchor_row_index, value_row_index) if index is not None]
@@ -395,7 +395,7 @@ def material_stitch_reread_block_ids(
     hi = max(row_indices)
     ids: list[str] = []
     seen: set[str] = set()
-    for block in list(anchor_blocks) + list(value_blocks):
+    for block in value_blocks:
         bid = block.get("block_id")
         if bid and bid not in seen:
             seen.add(bid)
@@ -420,12 +420,42 @@ def material_stitch_reread_block_ids(
     return ids
 
 
+def _strip_embedded_material_anchors(raw: str, find_anchors: Callable) -> str:
+    text = (raw or "").strip()
+    if not text:
+        return text
+    try:
+        from mie.recognition import active_rules, _role_names
+    except ImportError:
+        active_rules = None
+        _role_names = None
+    if active_rules and _role_names:
+        role = next((item for item in active_rules()["roles"] if item.get("key") == "material_name"), None)
+        if role:
+            for alias in sorted(_role_names(role), key=len, reverse=True):
+                if alias and len(alias) >= 2 and alias in text and alias != text:
+                    text = text.replace(alias, " ")
+    hits = sorted(
+        [hit for hit in find_anchors(text) or [] if hit.get("key") == "material_name"],
+        key=lambda item: item["start"],
+        reverse=True,
+    )
+    for hit in hits:
+        text = f"{text[: hit['start']]} {text[hit['end'] :]}".strip()
+    return re.sub(r"\s+", " ", text).strip(" ：:;，,")
+
+
 def material_name_from_region_reread(text: str, *, find_anchors: Callable) -> str | None:
-    """局部 OCR 整格读数后的品名规范化；过滤明显字段锚词尾巴。"""
-    raw = (text or "").strip()
+    """局部 OCR 整格读数后的品名规范化；去掉误入的字段锚词并过滤邻列尾巴。"""
+    raw = _strip_embedded_material_anchors(text, find_anchors)
     if not raw:
         return None
     polished = polish_material_name_raw(raw, find_anchors)
+    if not polished:
+        return None
+    if find_anchors(polished):
+        polished = _strip_embedded_material_anchors(polished, find_anchors)
+        polished = polish_material_name_raw(polished, find_anchors)
     if not polished or find_anchors(polished):
         return None
     return polished
@@ -1112,6 +1142,65 @@ def stitch_material_name_value_column(
         for block in reversed(prefix_parts[0][1]):
             if block not in blocks:
                 blocks.insert(0, block)
+
+    prev_below_index = row_index
+    for offset in range(1, 4):
+        next_index = row_index + offset
+        if next_index >= len(layout.rows):
+            break
+        prev_row = layout.rows[prev_below_index]
+        row = layout.rows[next_index]
+        if not layout.column_follows(prev_row, row, label_right):
+            pairing_note(pairing, "REJECT_GAP_BELOW", detail="下一行未在值列续行范围内", lower_row=next_index)
+            break
+        left, _ = split_row_columns(row, label_right, layout._median_h)
+        left_stop = _row_left_field_stop(left, find_anchors, skip_key="material_name")
+        picks = _material_name_value_blocks_in_row(
+            row,
+            label_right,
+            layout._median_h,
+            find_anchors,
+            foreign_x=_foreign_field_column_x(row, find_anchors, label_right),
+            label_x2=layout._label_x2,
+            label_w=layout._label_w,
+        )
+        if not picks:
+            if left_stop:
+                break
+            prev_below_index = next_index
+            continue
+        fragment = _blocks_plain(picks).strip(" ：:;，,")
+        if not fragment:
+            if left_stop:
+                break
+            prev_below_index = next_index
+            continue
+        if (
+            material_name_fragment_is_foreign_field(fragment, find_anchors)
+            or material_name_value_caption(fragment, find_anchors)
+        ):
+            pairing_note(pairing, "REJECT_SUFFIX", fragment=fragment[:80], lower_row=next_index)
+            break
+        if find_anchors(fragment) and "配料" in fragment:
+            pairing_note(pairing, "REJECT_FRAGMENT_ANCHOR", fragment=fragment[:80], lower_row=next_index)
+            break
+        if fragment.startswith("(") or (fragment.endswith(")") and "(" in fragment):
+            merged = f"{merged}{fragment}"
+        else:
+            merged = f"{merged} {fragment}".strip()
+        pairing_note(
+            pairing,
+            "VALUE_CELL_BELOW",
+            detail="同值列下一行右列后续拼接",
+            lower_row=next_index,
+            fragment=fragment[:80],
+        )
+        for block in picks:
+            if block not in blocks:
+                blocks.append(block)
+        prev_below_index = next_index
+        if left_stop:
+            break
 
     polished = polish_material_name_raw(merged, find_anchors)
     if polished != merged:
