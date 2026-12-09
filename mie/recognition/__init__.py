@@ -93,9 +93,18 @@ def norm_batch(value: str) -> str:
 
 def norm_date(value: str) -> str | None:
     text = fold_width(value)
-    match = re.search(r"(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})", text)
+    match = re.search(
+        r"(?<![0-9A-Za-z])(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})(?![0-9])",
+        text,
+    )
     if not match:
-        match = re.search(r"(20\d{2})(\d{2})(\d{2})", text)
+        compact = re.sub(r"\s+", "", text)
+        if re.fullmatch(r"(20\d{2})(\d{2})(\d{2})", compact):
+            match = re.fullmatch(r"(20\d{2})(\d{2})(\d{2})", compact)
+        else:
+            match = re.search(r"(?<![0-9A-Za-z])(20\d{2})(\d{2})(\d{2})(?![0-9])", compact)
+            if match and len(match.group(0)) != 8:
+                match = None
     if not match:
         return None
     year, month, day = int(match.group(1)), int(match.group(2)), int(match.group(3))
@@ -518,254 +527,286 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
                 line_prepared = prepare_match_text(text)
                 header_blocks = list(line["blocks"]) + list(lower)
                 consumed_lines.add(index + 1)
-        hits = _find_anchors(text, prepared=line_prepared)
-        for hit_index, hit in enumerate(hits):
-            anchor_end = _compound_header_end(text, hit)
-            value_end = hits[hit_index + 1]["start"] if hit_index + 1 < len(hits) else len(text)
-            header_line = text[hit["start"]:]
-            basis = "ANCHOR_SAME_LINE"
-            source_blocks = header_blocks
-            source_map = char_map
-            anchor_blocks = _blocks_for_span(header_blocks, char_map, hit["start"], hit["end"])
-            layout_pairing: list[dict] | None = [] if hit["key"] == "material_name" else None
-            _wide_table_keys = frozenset({"production_date", "expiry_date", "batch_no", "net_weight"})
-            raw, value_start = "", 0
-            if hit["key"] in _wide_table_keys and anchor_blocks:
-                column_pick = pick_column_value(
-                    layout,
-                    hit["key"],
-                    anchor_blocks,
-                    layout.row_index(anchor_blocks[0].get("block_id") or "") or index,
-                    join_line=_join_line,
-                    norm_date=norm_date,
-                    norm_batch=norm_batch,
-                    classify_weight=_classify_weight,
-                    norm_name=norm_name,
-                    find_anchors=_find_anchors,
+        row_blocks = list(line["blocks"])
+        anchor_segments = [
+            {
+                "text": text,
+                "char_map": char_map,
+                "blocks": row_blocks,
+                "hits": _find_anchors(text, prepared=line_prepared),
+                "prepared": line_prepared,
+                "anchor_blocks": None,
+            }
+        ]
+        line_had_anchor_hits = False
+        for segment in anchor_segments:
+            text = segment["text"]
+            char_map = segment["char_map"]
+            header_blocks = segment["blocks"]
+            line_prepared = segment["prepared"]
+            hits = segment["hits"]
+            segment_anchor_blocks = segment.get("anchor_blocks")
+            if hits:
+                line_had_anchor_hits = True
+            for hit_index, hit in enumerate(hits):
+                anchor_end = _compound_header_end(text, hit)
+                value_end = hits[hit_index + 1]["start"] if hit_index + 1 < len(hits) else len(text)
+                header_line = text[hit["start"]:]
+                basis = "ANCHOR_SAME_LINE"
+                source_blocks = header_blocks
+                source_map = char_map
+                anchor_blocks = segment_anchor_blocks or _blocks_for_span(
+                    header_blocks,
+                    char_map,
+                    hit["start"],
+                    hit["end"],
                 )
-                if column_pick:
-                    raw, source_blocks = column_pick
-                    _, source_map = _join_line(source_blocks)
-                    joined_text, _ = _join_line(source_blocks)
-                    value_start = joined_text.find(raw)
-                    if value_start < 0:
-                        value_start = 0
-                    basis = "ANCHOR_NEXT_LINE"
-            if not raw:
-                raw, value_start = _value_after(text, anchor_end, value_end)
-            if hit["kind"] == "boundary":
-                candidates.append(_candidate("background", text.strip(), None, engine, line["blocks"], "DIAGNOSTIC_BACKGROUND", 0, len(text), line["blocks"], char_map))
-                continue
-            if hit["kind"] == "exclude":
-                if raw:
-                    candidates.append(_candidate(hit["key"], raw, fold_width(raw), engine, source_blocks, f"OBSERVATION_{hit['key'].upper()}", value_start, value_start + len(raw), source_blocks, source_map))
-                continue
-            if hit["key"] == "net_weight" and _lone_mass_unit(raw):
-                raw = ""
-            if not raw:
-                row_pick = layout.value_after_anchor_in_row(
-                    anchor_blocks,
-                    join_line=_join_line,
-                    value_after=_value_after,
-                    find_anchors=_find_anchors,
-                    anchor_char_end=anchor_end,
-                )
-                if row_pick:
-                    raw, value_start, source_blocks, source_map = row_pick
-                    basis = "ANCHOR_SAME_LINE"
-            if not raw:
-                column_pick = pick_column_value(
-                    layout,
-                    hit["key"],
-                    anchor_blocks,
-                    layout.row_index(anchor_blocks[0].get("block_id") or "") or index,
-                    join_line=_join_line,
-                    norm_date=norm_date,
-                    norm_batch=norm_batch,
-                    classify_weight=_classify_weight,
-                    norm_name=norm_name,
-                    find_anchors=_find_anchors,
-                )
-                if column_pick:
-                    raw, source_blocks = column_pick
-                    _, source_map = _join_line(source_blocks)
-                    joined_text, _ = _join_line(source_blocks)
-                    value_start = joined_text.find(raw)
-                    if value_start < 0:
-                        value_start = 0
-                    basis = "ANCHOR_NEXT_LINE"
-            if not raw and index + 1 < len(lines) and index + 1 not in consumed_lines:
-                next_text, next_map = _join_line(lines[index + 1]["blocks"])
-                if layout.associated(line["blocks"], lines[index + 1]["blocks"]) and _can_continue(next_text):
-                    located = next_text.strip(" ：:;")
-                    found_at = next_text.find(located) if located else -1
-                    if found_at >= 0 and located:
-                        raw = located
-                        value_start = found_at
+                layout_pairing: list[dict] | None = [] if hit["key"] == "material_name" else None
+                _wide_table_keys = frozenset({
+                    "production_date",
+                    "expiry_date",
+                    "batch_no",
+                    "net_weight",
+                    "shelf_life",
+                })
+                raw, value_start = "", 0
+                if hit["key"] in _wide_table_keys and anchor_blocks:
+                    column_pick = pick_column_value(
+                        layout,
+                        hit["key"],
+                        anchor_blocks,
+                        layout.row_index(anchor_blocks[0].get("block_id") or "") or index,
+                        join_line=_join_line,
+                        norm_date=norm_date,
+                        norm_batch=norm_batch,
+                        classify_weight=_classify_weight,
+                        norm_name=norm_name,
+                        find_anchors=_find_anchors,
+                    )
+                    if column_pick:
+                        raw, source_blocks = column_pick
+                        _, source_map = _join_line(source_blocks)
+                        joined_text, _ = _join_line(source_blocks)
+                        value_start = joined_text.find(raw)
+                        if value_start < 0:
+                            value_start = 0
                         basis = "ANCHOR_NEXT_LINE"
-                        source_blocks = lines[index + 1]["blocks"]
-                        source_map = next_map
-            pre_stitch_raw = None
-            pre_stitch_blocks: list[dict] = []
-            if raw:
-                if hit["key"] == "material_name" and layout_pairing is not None:
-                    first_code = "ANCHOR_NEXT_LINE" if basis == "ANCHOR_NEXT_LINE" else "SAME_LAYOUT_ROW"
-                    pairing_note(
-                        layout_pairing,
-                        first_code,
-                        detail="锚点命中后首段取值（几何行内）",
-                        basis=basis,
-                        preview=(raw or "")[:80],
+                if not raw:
+                    raw, value_start = _value_after(text, anchor_end, value_end)
+                if hit["kind"] == "boundary":
+                    candidates.append(_candidate("background", text.strip(), None, engine, line["blocks"], "DIAGNOSTIC_BACKGROUND", 0, len(text), line["blocks"], char_map))
+                    continue
+                if hit["kind"] == "exclude":
+                    if raw:
+                        candidates.append(_candidate(hit["key"], raw, fold_width(raw), engine, source_blocks, f"OBSERVATION_{hit['key'].upper()}", value_start, value_start + len(raw), source_blocks, source_map))
+                    continue
+                if hit["key"] == "net_weight" and _lone_mass_unit(raw):
+                    raw = ""
+                if not raw:
+                    row_pick = layout.value_after_anchor_in_row(
+                        anchor_blocks,
+                        join_line=_join_line,
+                        value_after=_value_after,
+                        find_anchors=_find_anchors,
+                        anchor_char_end=anchor_end,
                     )
-                continued = collect_value_continuation(
-                    layout,
-                    hit["key"],
-                    raw,
-                    source_blocks,
-                    layout.row_index((source_blocks[0].get("block_id") or "")) if source_blocks else index,
-                    join_line=_join_line,
-                    norm_date=norm_date,
-                    can_continue=_can_continue,
-                    find_anchors=_find_anchors,
-                )
-                if continued:
-                    raw, source_blocks, _extra_map = continued
-                    _, source_map = _join_line(source_blocks)
-                    joined_text, _ = _join_line(source_blocks)
-                    value_start = joined_text.find(raw)
-                    if value_start < 0:
-                        compact = raw.replace(" ", "")
-                        value_start = joined_text.replace(" ", "").find(compact)
+                    if row_pick:
+                        raw, value_start, source_blocks, source_map = row_pick
+                        basis = "ANCHOR_SAME_LINE"
+                if not raw:
+                    column_pick = pick_column_value(
+                        layout,
+                        hit["key"],
+                        anchor_blocks,
+                        layout.row_index(anchor_blocks[0].get("block_id") or "") or index,
+                        join_line=_join_line,
+                        norm_date=norm_date,
+                        norm_batch=norm_batch,
+                        classify_weight=_classify_weight,
+                        norm_name=norm_name,
+                        find_anchors=_find_anchors,
+                    )
+                    if column_pick:
+                        raw, source_blocks = column_pick
+                        _, source_map = _join_line(source_blocks)
+                        joined_text, _ = _join_line(source_blocks)
+                        value_start = joined_text.find(raw)
                         if value_start < 0:
                             value_start = 0
-                row_for_column = (
-                    layout.row_index((source_blocks[0].get("block_id") or ""))
-                    if source_blocks
-                    else layout.row_index((anchor_blocks[0].get("block_id") or "")) if anchor_blocks else index
-                )
-                pre_stitch_raw = raw
-                pre_stitch_blocks = list(source_blocks)
-                column_more = collect_value_column_continuation(
-                    layout,
-                    hit["key"],
-                    raw,
-                    source_blocks,
-                    anchor_blocks,
-                    row_for_column if row_for_column is not None else index,
-                    join_line=_join_line,
-                    norm_date=norm_date,
-                    norm_batch=norm_batch,
-                    classify_weight=_classify_weight,
-                    norm_name=norm_name,
-                    find_anchors=_find_anchors,
-                    pairing=layout_pairing,
-                )
-                if column_more:
-                    raw, source_blocks = column_more
-                    _, source_map = _join_line(source_blocks)
-                    joined_text, _ = _join_line(source_blocks)
-                    value_start = joined_text.find(raw)
-                    if value_start < 0:
-                        compact = raw.replace(" ", "")
-                        value_start = joined_text.replace(" ", "").find(compact)
-                        if value_start < 0:
-                            value_start = 0
-            if not raw:
-                candidates.append(_candidate(hit["key"], "", None, engine, anchor_blocks, "VALUE_MISSING", hit["start"], hit["end"], anchor_blocks, char_map))
-                continue
-            if hit["key"] == "material_name":
-                raw = polish_material_name_raw(raw, _find_anchors)
-                source_blocks = drop_phantom_material_name_blocks(source_blocks, anchor_blocks, layout)
-                source_blocks = clip_blocks_before_foreign_field(
-                    source_blocks,
-                    _find_anchors,
-                    pairing=layout_pairing,
-                )
-                joined_text, _ = _join_line(source_blocks)
-                if raw and raw not in joined_text:
-                    compact = raw.replace(" ", "")
-                    if compact in joined_text.replace(" ", ""):
-                        pos = joined_text.replace(" ", "").find(compact)
-                        raw = joined_text[pos : pos + len(raw)] if pos >= 0 else joined_text[: len(raw)]
-                    else:
-                        raw = joined_text.strip() or raw
-                refined = refine_material_name_value(
-                    raw,
-                    source_blocks,
-                    join_line=_join_line,
-                    find_anchors=_find_anchors,
-                    pairing=layout_pairing,
-                )
-                if refined:
-                    raw, source_blocks = refined
-                    _, source_map = _join_line(source_blocks)
-                    joined_text, _ = _join_line(source_blocks)
-                    value_start = joined_text.find(raw.split()[0]) if raw else 0
-                    if value_start < 0:
-                        value_start = 0
-            item = _emit(hit, raw, engine, basis, source_blocks, source_map, value_start, anchor_blocks, header_line)
-            if item:
-                if hit["key"] == "material_name" and layout_pairing is not None:
-                    anchor_ri = layout.row_index((anchor_blocks[0].get("block_id") or "")) if anchor_blocks else index
-                    value_ri = (
-                        layout.row_index((source_blocks[0].get("block_id") or ""))
-                        if source_blocks
-                        else anchor_ri
-                    )
-                    ambiguous = material_stitch_cross_row_ambiguous(
-                        layout_pairing,
-                        basis=basis,
-                        anchor_row_index=anchor_ri,
-                        value_row_index=value_ri,
-                    )
-                    if ambiguous:
+                        basis = "ANCHOR_NEXT_LINE"
+                if not raw and index + 1 < len(lines) and index + 1 not in consumed_lines:
+                    next_text, next_map = _join_line(lines[index + 1]["blocks"])
+                    if layout.associated(line["blocks"], lines[index + 1]["blocks"]) and _can_continue(next_text):
+                        located = next_text.strip(" ：:;")
+                        found_at = next_text.find(located) if located else -1
+                        if found_at >= 0 and located:
+                            raw = located
+                            value_start = found_at
+                            basis = "ANCHOR_NEXT_LINE"
+                            source_blocks = lines[index + 1]["blocks"]
+                            source_map = next_map
+                pre_stitch_raw = None
+                pre_stitch_blocks: list[dict] = []
+                if raw:
+                    if hit["key"] == "material_name" and layout_pairing is not None:
+                        first_code = "ANCHOR_NEXT_LINE" if basis == "ANCHOR_NEXT_LINE" else "SAME_LAYOUT_ROW"
                         pairing_note(
                             layout_pairing,
-                            "STITCH_UNCERTAIN",
-                            detail="跨几何行拼接未采纳，待局部 OCR 按坐标复核",
+                            first_code,
+                            detail="锚点命中后首段取值（几何行内）",
                             basis=basis,
+                            preview=(raw or "")[:80],
                         )
-                        revert_raw = pre_stitch_raw if pre_stitch_raw is not None else item.get("value_raw")
-                        revert_blocks = pre_stitch_blocks or source_blocks
-                        if revert_raw is not None:
-                            item["value_raw"] = revert_raw
-                            item["value"] = normalize_value("material_name", str(revert_raw))
-                        if revert_blocks:
-                            item["block_ids"] = [
-                                block.get("block_id") for block in revert_blocks if block.get("block_id")
-                            ]
-                            item["polygon_raw"] = union_polygon_raw_blocks(revert_blocks)
-                        item["stitch_reread_block_ids"] = material_stitch_reread_block_ids(
-                            layout,
-                            anchor_blocks,
-                            source_blocks or pre_stitch_blocks or [],
+                    continued = collect_value_continuation(
+                        layout,
+                        hit["key"],
+                        raw,
+                        source_blocks,
+                        layout.row_index((source_blocks[0].get("block_id") or "")) if source_blocks else index,
+                        join_line=_join_line,
+                        norm_date=norm_date,
+                        can_continue=_can_continue,
+                        find_anchors=_find_anchors,
+                    )
+                    if continued:
+                        raw, source_blocks, _extra_map = continued
+                        _, source_map = _join_line(source_blocks)
+                        joined_text, _ = _join_line(source_blocks)
+                        value_start = joined_text.find(raw)
+                        if value_start < 0:
+                            compact = raw.replace(" ", "")
+                            value_start = joined_text.replace(" ", "").find(compact)
+                            if value_start < 0:
+                                value_start = 0
+                    row_for_column = (
+                        layout.row_index((source_blocks[0].get("block_id") or ""))
+                        if source_blocks
+                        else layout.row_index((anchor_blocks[0].get("block_id") or "")) if anchor_blocks else index
+                    )
+                    pre_stitch_raw = raw
+                    pre_stitch_blocks = list(source_blocks)
+                    column_more = collect_value_column_continuation(
+                        layout,
+                        hit["key"],
+                        raw,
+                        source_blocks,
+                        anchor_blocks,
+                        row_for_column if row_for_column is not None else index,
+                        join_line=_join_line,
+                        norm_date=norm_date,
+                        norm_batch=norm_batch,
+                        classify_weight=_classify_weight,
+                        norm_name=norm_name,
+                        find_anchors=_find_anchors,
+                        pairing=layout_pairing,
+                    )
+                    if column_more:
+                        raw, source_blocks = column_more
+                        _, source_map = _join_line(source_blocks)
+                        joined_text, _ = _join_line(source_blocks)
+                        value_start = joined_text.find(raw)
+                        if value_start < 0:
+                            compact = raw.replace(" ", "")
+                            value_start = joined_text.replace(" ", "").find(compact)
+                            if value_start < 0:
+                                value_start = 0
+                if not raw:
+                    candidates.append(_candidate(hit["key"], "", None, engine, anchor_blocks, "VALUE_MISSING", hit["start"], hit["end"], anchor_blocks, char_map))
+                    continue
+                if hit["key"] == "material_name":
+                    raw = polish_material_name_raw(raw, _find_anchors)
+                    source_blocks = drop_phantom_material_name_blocks(source_blocks, anchor_blocks, layout)
+                    source_blocks = clip_blocks_before_foreign_field(
+                        source_blocks,
+                        _find_anchors,
+                        pairing=layout_pairing,
+                    )
+                    joined_text, _ = _join_line(source_blocks)
+                    if raw and raw not in joined_text:
+                        compact = raw.replace(" ", "")
+                        if compact in joined_text.replace(" ", ""):
+                            pos = joined_text.replace(" ", "").find(compact)
+                            raw = joined_text[pos : pos + len(raw)] if pos >= 0 else joined_text[: len(raw)]
+                        else:
+                            raw = joined_text.strip() or raw
+                    refined = refine_material_name_value(
+                        raw,
+                        source_blocks,
+                        join_line=_join_line,
+                        find_anchors=_find_anchors,
+                        pairing=layout_pairing,
+                    )
+                    if refined:
+                        raw, source_blocks = refined
+                        _, source_map = _join_line(source_blocks)
+                        joined_text, _ = _join_line(source_blocks)
+                        value_start = joined_text.find(raw.split()[0]) if raw else 0
+                        if value_start < 0:
+                            value_start = 0
+                item = _emit(hit, raw, engine, basis, source_blocks, source_map, value_start, anchor_blocks, header_line)
+                if item:
+                    if hit["key"] == "material_name" and layout_pairing is not None:
+                        anchor_ri = layout.row_index((anchor_blocks[0].get("block_id") or "")) if anchor_blocks else index
+                        value_ri = (
+                            layout.row_index((source_blocks[0].get("block_id") or ""))
+                            if source_blocks
+                            else anchor_ri
+                        )
+                        ambiguous = material_stitch_cross_row_ambiguous(
+                            layout_pairing,
+                            basis=basis,
                             anchor_row_index=anchor_ri,
                             value_row_index=value_ri,
-                            find_anchors=_find_anchors,
                         )
-                attach_layout_pairing(item, layout_pairing)
-                candidates.append(item)
-                if hit["key"] == "shelf_life":
-                    parsed = parse_shelf_life(item.get("value_raw") or "")
-                    tail = parsed.get("storage_tail")
-                    if tail:
-                        storage_key = parsed.get("storage_key") or "storage_condition"
-                        tail_obs = _candidate(
-                            storage_key,
-                            item.get("value_raw") or "",
-                            tail,
-                            engine,
-                            source_blocks,
-                            f"OBSERVATION_{storage_key.upper()}",
-                            value_start,
-                            value_start + len(item.get("value_raw") or ""),
-                            source_blocks,
-                            source_map,
-                        )
-                        if tail_obs:
-                            candidates.append(tail_obs)
-        if hits:
+                        if ambiguous:
+                            pairing_note(
+                                layout_pairing,
+                                "STITCH_UNCERTAIN",
+                                detail="跨几何行拼接未采纳，待局部 OCR 按坐标复核",
+                                basis=basis,
+                            )
+                            revert_raw = pre_stitch_raw if pre_stitch_raw is not None else item.get("value_raw")
+                            revert_blocks = pre_stitch_blocks or source_blocks
+                            if revert_raw is not None:
+                                item["value_raw"] = revert_raw
+                                item["value"] = normalize_value("material_name", str(revert_raw))
+                            if revert_blocks:
+                                item["block_ids"] = [
+                                    block.get("block_id") for block in revert_blocks if block.get("block_id")
+                                ]
+                                item["polygon_raw"] = union_polygon_raw_blocks(revert_blocks)
+                            item["stitch_reread_block_ids"] = material_stitch_reread_block_ids(
+                                layout,
+                                anchor_blocks,
+                                source_blocks or pre_stitch_blocks or [],
+                                anchor_row_index=anchor_ri,
+                                value_row_index=value_ri,
+                                find_anchors=_find_anchors,
+                            )
+                    attach_layout_pairing(item, layout_pairing)
+                    candidates.append(item)
+                    if hit["key"] == "shelf_life":
+                        parsed = parse_shelf_life(item.get("value_raw") or "")
+                        tail = parsed.get("storage_tail")
+                        if tail:
+                            storage_key = parsed.get("storage_key") or "storage_condition"
+                            tail_obs = _candidate(
+                                storage_key,
+                                item.get("value_raw") or "",
+                                tail,
+                                engine,
+                                source_blocks,
+                                f"OBSERVATION_{storage_key.upper()}",
+                                value_start,
+                                value_start + len(item.get("value_raw") or ""),
+                                source_blocks,
+                                source_map,
+                            )
+                            if tail_obs:
+                                candidates.append(tail_obs)
+        if line_had_anchor_hits:
             continue
+        text, char_map = _join_line(row_blocks)
         joined = text.strip()
         if not joined:
             continue
@@ -1048,6 +1089,10 @@ def _value_after(text: str, start: int, end: int) -> tuple[str, int]:
     while cursor < end and text[cursor] in " \t":
         cursor += 1
     if cursor < end and text[cursor] in ":：":
+        cursor += 1
+    while cursor < end and text[cursor] in " \t":
+        cursor += 1
+    while cursor < end and text[cursor] in "】〕」":
         cursor += 1
     while cursor < end and text[cursor] in " \t":
         cursor += 1
@@ -1683,12 +1728,62 @@ def _policy(rules: dict | None = None) -> dict:
     return (rules or active_rules()).get("date_policy") or {}
 
 
+_CN_NUMERAL = {
+    "零": 0,
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+}
+
+
+def _cn_numeral_to_int(token: str) -> int | None:
+    text = re.sub(r"\s+", "", fold_width(token or ""))
+    if not text:
+        return None
+    if text.isdigit():
+        return int(text)
+    if text == "十":
+        return 10
+    if text.startswith("十") and len(text) == 2 and text[1] in _CN_NUMERAL:
+        return 10 + _CN_NUMERAL[text[1]]
+    if "十" in text:
+        left, _, right = text.partition("十")
+        tens = _CN_NUMERAL.get(left, 1 if not left else None)
+        ones = _CN_NUMERAL.get(right, 0 if not right else None)
+        if tens is None or ones is None:
+            return None
+        return tens * 10 + ones
+    if len(text) == 1 and text in _CN_NUMERAL:
+        return _CN_NUMERAL[text]
+    return None
+
+
 def _duration_match(compact: str, policy: dict):
     units = sorted(policy.get("duration_units") or [], key=lambda item: len(item["text"]), reverse=True)
     for item in units:
-        match = re.search(rf"(\d+){re.escape(item['text'])}", compact)
+        token = item["text"]
+        if token.isascii():
+            match = re.search(rf"(?i)(\d+)\s*{re.escape(token)}", compact)
+        else:
+            match = re.search(rf"(\d+){re.escape(token)}", compact)
         if match:
             return int(match.group(1)), item["unit"], match.group(0)
+    for item in units:
+        if item["text"].isascii():
+            continue
+        match = re.search(rf"([零一二三四五六七八九十两]+){re.escape(item['text'])}", compact)
+        if not match:
+            continue
+        count = _cn_numeral_to_int(match.group(1))
+        if count is not None:
+            return count, item["unit"], match.group(0)
     return None
 
 

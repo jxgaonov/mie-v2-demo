@@ -3,7 +3,14 @@
   "business_type": "receiving_verification",
   "required_roles": ["supplier"],
   "required_roles_scope": "task",
-  "required_supplier_fields": ["material_name", "batch_no"],
+  "required_supplier_fields": [
+    "material_name",
+    "batch_no",
+    "production_date",
+    "expiry_date",
+    "net_weight",
+    "supplier"
+  ],
   "supplier_full_image_fallback": true,
   "recognition_fallback_fields": ["material_name", "batch_no", "production_date", "expiry_date", "net_weight", "supplier"],
   "supplier_resolution": {

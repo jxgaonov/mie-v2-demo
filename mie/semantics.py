@@ -109,9 +109,23 @@ def validate(data: dict) -> dict:
         "value_decomposition": _value_decomposition(data.get("value_decomposition")),
         "organization_label_prefixes": _regex_strings(data.get("organization_label_prefixes") or [], "organization_label_prefixes"),
         "candidate_policy": _candidate_policy(data.get("candidate_policy")),
+        "value_binding": _value_binding(data.get("value_binding")),
     }
     body["digest"] = digest_of(body)
     return body
+
+
+def _value_binding(raw) -> dict:
+    if raw is None:
+        return {"separators": [":", "："]}
+    if not isinstance(raw, dict):
+        raise SemanticsError("value_binding 必须是对象")
+    separators = raw.get("separators")
+    if separators is None:
+        return {"separators": [":", "："]}
+    if not isinstance(separators, list) or not all(isinstance(item, str) and item for item in separators):
+        raise SemanticsError("value_binding.separators 无效")
+    return {"separators": [str(item) for item in separators]}
 
 
 def _candidate_policy(raw) -> dict:

@@ -7,7 +7,7 @@
       "kind": "field",
       "prompt": "产品名称",
       "value_type": "name",
-      "aliases": ["产品名称", "物料名称", "产品名", "品名", "Material"]
+      "aliases": ["产品名称", "物料名称", "产品名", "品名", "Product Name", "Material"]
     },
     {
       "key": "batch_no",
@@ -21,7 +21,7 @@
       "kind": "field",
       "prompt": "生产日期",
       "value_type": "date",
-      "aliases": ["生产日期", "制造日期", "MFG"]
+      "aliases": ["生产日期", "制造日期", "MFG", "DOM", "Date of Manufacture"]
     },
     {
       "key": "expiry_date",
@@ -51,7 +51,7 @@
       "kind": "field",
       "prompt": "净重",
       "value_type": "mass",
-      "aliases": ["每包净重", "每袋净重", "净含量", "净重", "数量", "Net Content", "Net Weight"]
+      "aliases": ["每包净重", "每袋净重", "净含量", "净重", "Net Content", "Net Weight"]
     },
     {
       "key": "supplier",
@@ -81,6 +81,21 @@
       "key": "gross_weight",
       "kind": "exclude",
       "aliases": ["毛重", "Gross Weight", "Gross"]
+    },
+    {
+      "key": "total_weight",
+      "kind": "exclude",
+      "aliases": ["总重", "Total Weight", "Total"]
+    },
+    {
+      "key": "tare_weight",
+      "kind": "exclude",
+      "aliases": ["皮重", "Tare Weight", "Tare"]
+    },
+    {
+      "key": "package_quantity",
+      "kind": "observation",
+      "aliases": ["数量"]
     },
     {
       "key": "origin",
@@ -142,12 +157,22 @@
     {
       "key": "importer",
       "kind": "observation",
-      "aliases": ["境内代理商", "Importer", "Importer's Name", "进口商"]
+      "aliases": ["Importer", "Importer's Name", "进口商"]
+    },
+    {
+      "key": "domestic_agent",
+      "kind": "observation",
+      "aliases": ["境内代理商", "Domestic Agent", "Domestic Agent's Name"]
     },
     {
       "key": "delegate",
       "kind": "observation",
       "aliases": ["委托方", "委托单位"]
+    },
+    {
+      "key": "trustee",
+      "kind": "observation",
+      "aliases": ["受托方", "受托单位", "受托方名称"]
     }
   ],
   "header_composition": [
@@ -204,6 +229,9 @@
   "organization_hints": ["有限公司", "有限责任公司", "股份有限公司"],
   "name_rejects": ["原产地", "产地", "地址", "规格"],
   "title_context": ["净含量", "净重", "规格", "LOT", "批号", "供应商", "生产日期"],
+  "value_binding": {
+    "separators": [":", "："]
+  },
   "candidate_policy": {
     "require_anchor_binding": {
       "keys": ["batch_no", "production_date", "expiry_date", "net_weight", "supplier"],
@@ -234,7 +262,13 @@
       {"text": "月", "unit": "month"},
       {"text": "天", "unit": "day"},
       {"text": "日", "unit": "day"},
-      {"text": "年", "unit": "year"}
+      {"text": "年", "unit": "year"},
+      {"text": "months", "unit": "month"},
+      {"text": "month", "unit": "month"},
+      {"text": "years", "unit": "year"},
+      {"text": "year", "unit": "year"},
+      {"text": "days", "unit": "day"},
+      {"text": "day", "unit": "day"}
     ]
   }
 }

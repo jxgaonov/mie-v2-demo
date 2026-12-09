@@ -60,6 +60,8 @@ _PRINTED_TO_SUPPLIER = {
     "manufacturer": "manufacturer",
     "importer": "importer",
     "domestic_agent": "domestic_agent",
+    "delegate": "delegate",
+    "trustee": "trustee",
 }
 _DIRECT_SUPPLIER_BASIS = {
     "ANCHOR_SAME_LINE",
@@ -136,7 +138,9 @@ def strip_organization_value(value: str, rules: dict | None = None) -> str:
     cleaned = text
     for pattern in patterns:
         try:
-            cleaned = re.sub(rf"^{pattern}\s*[:：]?\s*", "", cleaned, flags=re.I).strip()
+            flags = re.IGNORECASE if pattern.startswith("(?i)") else 0
+            expr = pattern[4:] if pattern.startswith("(?i)") else pattern
+            cleaned = re.sub(rf"^{expr}\s*[:：]?\s*", "", cleaned, flags=flags).strip()
         except re.error:
             continue
     cleaned = _truncate_before_boundary_label(cleaned, _organization_boundary_markers(rules))

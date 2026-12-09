@@ -583,7 +583,10 @@ def pick_column_value(
     seed_row = layout.rows[row_index]
     merged_blocks: list[dict] = []
     merged_text = ""
-    scan_offsets = range(-1, max_rows) if key in {"production_date", "expiry_date"} else range(max_rows)
+    if key in {"production_date", "expiry_date"}:
+        scan_offsets = range(-1, max_rows)
+    else:
+        scan_offsets = range(max_rows)
     for offset in scan_offsets:
         target_index = row_index + offset
         if target_index < 0 or target_index >= len(layout.rows):
@@ -592,7 +595,6 @@ def pick_column_value(
         if offset == 0:
             linked = True
         elif offset < 0:
-            # 宽表错位行：日期值常在锚点行的上一印刷行右列，associated 过严会漏掉
             linked = target_index == row_index - 1 or layout.associated(row, seed_row)
         else:
             linked = layout.column_follows(seed_row, row, label_right)
@@ -617,6 +619,17 @@ def pick_column_value(
         if not fragment:
             continue
         if find_anchors(fragment):
+            continue
+        if key == "material_name":
+            if _column_value_ok(
+                key,
+                fragment,
+                norm_date=norm_date,
+                norm_batch=norm_batch,
+                classify_weight=classify_weight,
+                norm_name=norm_name,
+            ):
+                return fragment, list(right)
             continue
         if key in {"production_date", "expiry_date", "batch_no", "net_weight"}:
             if key in {"production_date", "expiry_date"}:
