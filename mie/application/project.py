@@ -237,7 +237,8 @@ def _supplier_fields(
             if status == "PROVISIONAL" or field.get("requires_human_review"):
                 item["field_status"] = "PROVISIONAL"
                 item["human_review_required"] = True
-                item["warning"] = "NEEDS_HUMAN_REVIEW"
+                review_code = field.get("reason")
+                item["warning"] = review_code if review_code and review_code != "NEEDS_HUMAN_REVIEW" else "NEEDS_HUMAN_REVIEW"
             elif recognition_trust == "cold_start":
                 item["field_status"] = "RECOGNIZED"
                 item["human_review_required"] = True

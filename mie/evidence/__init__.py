@@ -27,6 +27,105 @@ _INELIGIBLE_ROLE = {
     "DIAGNOSTIC_BACKGROUND": "DIAGNOSTIC_BACKGROUND",
     "VLM_UNVERIFIED": "VLM_UNVERIFIED",
 }
+_COMPUTED_EXPIRY_BASIS = frozenset({
+    "EXPIRY_COMPUTED",
+    "DATE_POLICY_UNCONFIRMED",
+    "START_UNCONFIRMED",
+    "PRODUCTION_DATE_CONFLICT",
+})
+
+
+def _is_computed_expiry(cand: dict) -> bool:
+    if cand.get("key") != "expiry_date":
+        return False
+    if cand.get("source_kind") == "COMPUTED":
+        return True
+    return (cand.get("role_basis") or "") in _COMPUTED_EXPIRY_BASIS
+
+
+def _is_printed_expiry(cand: dict) -> bool:
+    return cand.get("key") == "expiry_date" and bool(cand.get("value")) and not _is_computed_expiry(cand)
+
+
+def _computed_expiry_audit_value(key: str, item: dict) -> str | None:
+    if item.get("value"):
+        return comparison_key(key, item) or str(item["value"])
+    derivation = item.get("derivation") or {}
+    computed = derivation.get("computed")
+    if computed:
+        from mie.recognition import norm_date
+
+        return norm_date(str(computed)) or str(computed)
+    raw = item.get("value_raw")
+    if raw:
+        from mie.recognition import norm_date
+
+        return norm_date(str(raw)) or str(raw)
+    return None
+
+
+def _publish_computed_audit(item: dict) -> dict:
+    row = {key: value for key, value in item.items() if key != "_reject"}
+    if not row.get("value"):
+        calc = (row.get("derivation") or {}).get("computed") or row.get("value_raw")
+        if calc:
+            row = dict(row)
+            row["value"] = calc
+    return _publish(row, "CONFLICT")
+
+
+def _resolve_expiry_printed_vs_computed(
+    key: str,
+    accepted: list[dict],
+    rejected: list[dict],
+) -> dict | None:
+    """印字失效日与 rule-kie 推算不一致时保留印字并须复核（EXPIRY_PRINTED_VS_COMPUTED）。"""
+    printed = [item for item in accepted if _is_printed_expiry(item)]
+    audit_computed = [item for item in accepted if _is_computed_expiry(item)]
+    audit_computed += [item for item in rejected if _is_computed_expiry(item)]
+    if not printed or not audit_computed:
+        return None
+    printed_buckets: dict[str, list[dict]] = {}
+    for item in printed:
+        bucket = comparison_key(key, item) or str(item["value"])
+        printed_buckets.setdefault(bucket, []).append(item)
+    if len(printed_buckets) != 1:
+        return None
+    computed_values = {
+        value for item in audit_computed if (value := _computed_expiry_audit_value(key, item))
+    }
+    if len(computed_values) != 1:
+        return None
+    printed_key = next(iter(printed_buckets))
+    if printed_key in computed_values:
+        return None
+    group = printed_buckets[printed_key]
+    best = max(group, key=lambda item: float(item.get("engine_score") or 0))
+    computed_in_accepted = [item for item in audit_computed if item in accepted]
+    computed_rejected = [item for item in audit_computed if item in rejected]
+    others = [item for item in accepted if item not in group and item not in computed_in_accepted]
+    reject_rest = [item for item in rejected if item not in computed_rejected]
+    candidates = (
+        [_publish(item, "ACCEPTED") for item in group]
+        + [_publish_computed_audit(item) for item in computed_in_accepted]
+        + [_publish_computed_audit(item) for item in computed_rejected]
+        + [_publish(item, "CONFLICT") for item in others]
+        + [_publish(item, "REJECTED") for item in reject_rest]
+    )
+    return {
+        "key": key,
+        "status": "PROVISIONAL",
+        "value_raw": best.get("value_raw"),
+        "value": best.get("value"),
+        "confidence": min(float(item.get("engine_score") or 0) for item in group),
+        "source": best.get("engine") or "",
+        "evidence_ids": _ids(group + audit_computed),
+        "reason": "EXPIRY_DATE_CONFLICT",
+        "requires_human_review": True,
+        "candidates": candidates,
+    }
+
+
 _REASON_PRIORITY = (
     "VALUE_MISSING",
     "FORMAT_INVALID",
@@ -53,9 +152,12 @@ def resolve_fields(
     occluded_polygons: list | None = None,
     supplier_resolution: dict | None = None,
     field_rules: dict | None = None,
+    ocr_blocks: list[dict] | None = None,
 ) -> list[dict]:
     """按标签字段隔离候选。同值合并，合格但不一致则 CONFLICT，订单期望值不能消解冲突。"""
-    pool = list(candidates)
+    from mie.recognition.candidate_gate import apply_candidate_gate
+
+    pool = apply_candidate_gate(list(candidates), ocr_blocks=ocr_blocks, rules=field_rules)
     if supplier_resolution:
         from mie.recognition.supplier_resolution import apply_supplier_resolution
 
@@ -76,6 +178,11 @@ def resolve_fields(
             reason = _missing_reason(rejected)
             resolved.append(_empty(key, "NOT_FOUND", reason, [_publish(item, "REJECTED") for item in rejected]))
             continue
+        if key == "expiry_date":
+            printed_vs_computed = _resolve_expiry_printed_vs_computed(key, accepted, rejected)
+            if printed_vs_computed:
+                resolved.append(printed_vs_computed)
+                continue
         by_value: dict[str, list[dict]] = {}
         for item in accepted:
             bucket = comparison_key(key, item) or str(item["value"])

@@ -522,13 +522,37 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
         for hit_index, hit in enumerate(hits):
             anchor_end = _compound_header_end(text, hit)
             value_end = hits[hit_index + 1]["start"] if hit_index + 1 < len(hits) else len(text)
-            raw, value_start = _value_after(text, anchor_end, value_end)
             header_line = text[hit["start"]:]
             basis = "ANCHOR_SAME_LINE"
             source_blocks = header_blocks
             source_map = char_map
             anchor_blocks = _blocks_for_span(header_blocks, char_map, hit["start"], hit["end"])
             layout_pairing: list[dict] | None = [] if hit["key"] == "material_name" else None
+            _wide_table_keys = frozenset({"production_date", "expiry_date", "batch_no", "net_weight"})
+            raw, value_start = "", 0
+            if hit["key"] in _wide_table_keys and anchor_blocks:
+                column_pick = pick_column_value(
+                    layout,
+                    hit["key"],
+                    anchor_blocks,
+                    layout.row_index(anchor_blocks[0].get("block_id") or "") or index,
+                    join_line=_join_line,
+                    norm_date=norm_date,
+                    norm_batch=norm_batch,
+                    classify_weight=_classify_weight,
+                    norm_name=norm_name,
+                    find_anchors=_find_anchors,
+                )
+                if column_pick:
+                    raw, source_blocks = column_pick
+                    _, source_map = _join_line(source_blocks)
+                    joined_text, _ = _join_line(source_blocks)
+                    value_start = joined_text.find(raw)
+                    if value_start < 0:
+                        value_start = 0
+                    basis = "ANCHOR_NEXT_LINE"
+            if not raw:
+                raw, value_start = _value_after(text, anchor_end, value_end)
             if hit["kind"] == "boundary":
                 candidates.append(_candidate("background", text.strip(), None, engine, line["blocks"], "DIAGNOSTIC_BACKGROUND", 0, len(text), line["blocks"], char_map))
                 continue
@@ -752,7 +776,19 @@ def extract_fields(blocks: list[dict], *, engine: str, label_bounds) -> list[dic
             candidates.append(_candidate("material_name", joined, normalize_value("material_name", joined), engine, line["blocks"], "TITLE_CLUE", start, end, line["blocks"], char_map))
         elif _isolated_word(joined):
             candidates.append(_candidate("material_name", joined, normalize_value("material_name", joined), engine, line["blocks"], "FIELD_ROLE_UNCONFIRMED", start, end, line["blocks"], char_map))
-    return _drop_redundant_title_clues([item for item in candidates if item])
+    cleaned = reject_misassigned_field_values([item for item in candidates if item], blocks)
+    return _drop_redundant_title_clues(cleaned)
+
+
+def reject_misassigned_field_values(
+    candidates: list[dict],
+    blocks: list[dict] | None = None,
+    *,
+    rules: dict | None = None,
+) -> list[dict]:
+    from mie.recognition.candidate_gate import apply_candidate_gate
+
+    return apply_candidate_gate(candidates, ocr_blocks=blocks, rules=rules)
 
 
 def _drop_redundant_title_clues(candidates: list[dict]) -> list[dict]:
@@ -877,11 +913,43 @@ def _blocks_for_span(blocks: list[dict], char_map: list, start: int, end: int) -
     return chosen or list(blocks)
 
 
+def _blocks_reading_order(blocks: list[dict]) -> list[dict]:
+    """多块合成字段值时按版式阅读序排列：同一几何行左→右，跨行上→下。"""
+    enriched: list[dict] = []
+    for block in blocks or []:
+        if block.get("_y1") is not None and block.get("_x1") is not None:
+            enriched.append(block)
+            continue
+        poly = block.get("polygon_raw") or block.get("polygon_roi") or []
+        if not poly:
+            enriched.append({**block, "_x1": 0.0, "_y1": 0.0, "_x2": 0.0, "_y2": 0.0, "_h": 1.0})
+            continue
+        xs = [float(point[0]) for point in poly]
+        ys = [float(point[1]) for point in poly]
+        enriched.append({
+            **block,
+            "_x1": min(xs),
+            "_y1": min(ys),
+            "_x2": max(xs),
+            "_y2": max(ys),
+            "_h": max(1.0, max(ys) - min(ys)),
+        })
+    if len(enriched) <= 1:
+        return enriched
+    ys = [item["_y1"] for item in enriched]
+    heights = [item["_h"] for item in enriched]
+    median_h = sorted(heights)[len(heights) // 2]
+    same_row = max(ys) - min(ys) <= max(median_h * 0.75, 8.0)
+    if same_row:
+        return sorted(enriched, key=lambda item: (item["_x1"], item["_y1"], item.get("block_id", "")))
+    return sorted(enriched, key=lambda item: (item["_y1"], item["_x1"], item.get("block_id", "")))
+
+
 def _join_line(blocks: list[dict]) -> tuple[str, list]:
     text = ""
     char_map: list = []
     previous = None
-    for block in blocks:
+    for block in _blocks_reading_order(blocks):
         raw = block.get("text") or ""
         if previous is not None and block["_x1"] - previous["_x2"] > max(previous["_h"], 1) * 0.6:
             text += " "
@@ -996,14 +1064,29 @@ def _emit(hit: dict, raw: str, engine: str, basis: str, blocks: list[dict], char
     kind = hit["kind"]
     if kind == "observation":
         if key == "shelf_life" and norm_date(raw):
-            dated = norm_date(raw)
+            # 仅「保质期/贮存」表头不能凭日历值升格为有效期；须有失效/到期类锚词语义。
+            if mentions_role(header, "expiry_date"):
+                dated = norm_date(raw)
+                return _candidate(
+                    "expiry_date",
+                    raw,
+                    dated,
+                    engine,
+                    blocks,
+                    basis,
+                    value_start,
+                    value_start + len(raw),
+                    blocks,
+                    char_map,
+                    anchor_blocks,
+                )
             return _candidate(
-                "expiry_date",
+                key,
                 raw,
-                dated,
+                None,
                 engine,
                 blocks,
-                basis,
+                "FORMAT_INVALID",
                 value_start,
                 value_start + len(raw),
                 blocks,
@@ -1929,123 +2012,12 @@ def observation_candidates(
     return _observations_from_found(parsed)
 
 
-def _usable_value(cand: dict, key: str) -> bool:
-    return cand.get("key") == key and bool(cand.get("value")) and cand.get("role_basis") in _INPUT_BASIS
-
-
 def _is_shelf(cand: dict) -> bool:
     return cand.get("key") == "shelf_life" and bool(cand.get("value_raw") or cand.get("value"))
 
 
-def _score_of(*items) -> float:
-    scores = []
-    for item in items:
-        for attr in ("ocr_score", "engine_score"):
-            try:
-                number = float(item.get(attr))
-            except (TypeError, ValueError):
-                continue
-            if number > 0:
-                scores.append(number)
-    return min(scores) if scores else 0.75
-
-
-def _computed_candidate(value: str, production: dict, shelf: dict, derivation: dict, adoptable: bool) -> dict:
-    score = _score_of(production, shelf)
-    blocks = []
-    evidence = []
-    for item in (production, shelf):
-        for block_id in item.get("block_ids") or []:
-            if block_id not in blocks:
-                blocks.append(block_id)
-        for evid in item.get("evidence_ids") or []:
-            if evid not in evidence:
-                evidence.append(evid)
-    return {
-        "key": "expiry_date",
-        "value_raw": value,
-        "value": value if adoptable else None,
-        "engine": "rule-kie",
-        "engine_score": score,
-        "ocr_score": score,
-        "role_basis": "EXPIRY_COMPUTED" if adoptable else "DATE_POLICY_UNCONFIRMED",
-        "polygon_raw": production.get("polygon_raw") or shelf.get("polygon_raw"),
-        "block_ids": blocks,
-        "spans": list(production.get("spans") or []) + list(shelf.get("spans") or []),
-        "evidence_ids": evidence,
-        "derivation": derivation,
-        "source_kind": "COMPUTED",
-    }
-
-
-def _pending_expiry(reason: str, source: dict | None, parsed: dict | None = None) -> dict:
-    basis = reason if reason in {"START_UNCONFIRMED", "DATE_POLICY_UNCONFIRMED", "PRODUCTION_DATE_CONFLICT"} else "DATE_POLICY_UNCONFIRMED"
-    return {
-        "key": "expiry_date",
-        "value_raw": (source or {}).get("value_raw"),
-        "value": None,
-        "engine": "rule-kie",
-        "engine_score": 0,
-        "ocr_score": 0,
-        "role_basis": basis,
-        "reject_reason": reason,
-        "polygon_raw": (source or {}).get("polygon_raw"),
-        "block_ids": list((source or {}).get("block_ids") or []),
-        "derivation": {"reason": reason, "shelf_life_raw": (parsed or {}).get("raw"), "rules_version": active_rules().get("rules_version")},
-        "source_kind": "COMPUTED",
-    }
-
-
-def project_expiry(candidates: list[dict], rules: dict | None = None) -> tuple[dict | None, str]:
-    """用同一标签上的生产日期和保质期推算失效日期。口径未确认时只留线索。"""
-    rules = rules or active_rules()
-    policy = _policy(rules)
-    productions = [item for item in candidates if _usable_value(item, "production_date")]
-    directs = [item for item in candidates if _usable_value(item, "expiry_date")]
-    shelves = []
-    for cand in candidates:
-        if not _is_shelf(cand):
-            continue
-        shelves.append((cand, parse_shelf_life(cand.get("value_raw") or cand.get("value") or "", rules)))
-    prod_values = {item["value"] for item in productions}
-    if len(prod_values) > 1:
-        return _pending_expiry("PRODUCTION_DATE_CONFLICT", productions[0]), "clue"
-    ready = [(cand, parsed) for cand, parsed in shelves if parsed.get("status") == "ok"]
-    blocked = [parsed for _cand, parsed in shelves if parsed.get("reason") == "START_UNCONFIRMED"]
-    if blocked and not ready:
-        return _pending_expiry("START_UNCONFIRMED", shelves[0][0], shelves[0][1]), "clue"
-    kinds = {(parsed["count"], parsed["unit"]) for _cand, parsed in ready}
-    if len(prod_values) != 1 or len(kinds) != 1:
-        return None, "none"
-    if policy.get("default_start") != "production_date":
-        return _pending_expiry("START_UNCONFIRMED", ready[0][0], ready[0][1]), "clue"
-    count, unit = next(iter(kinds))
-    computed = add_period(next(iter(prod_values)), count, unit, policy)
-    if not computed:
-        return None, "none"
-    production = productions[0]
-    shelf = ready[0][0]
-    derivation = {
-        "method": "calendar_add",
-        "endpoint": policy.get("endpoint"),
-        "subtract_day": bool(policy.get("subtract_day")),
-        "production_date": production.get("value"),
-        "shelf_life_raw": shelf.get("value_raw"),
-        "count": count,
-        "unit": unit,
-        "computed": computed,
-        "rules_version": rules.get("rules_version"),
-        "rules_digest": rules.get("digest"),
-    }
-    direct_values = {item["value"] for item in directs}
-    if direct_values:
-        # 标签已印失效日/到期日时，以 OCR 直取为准，不用推算覆盖（推算仅作无直取时的兜底）。
-        if len(direct_values) == 1:
-            return None, "support" if computed in direct_values else "none"
-        return None, "none"
-    if not policy.get("confirmed"):
-        return _computed_candidate(computed, production, shelf, derivation, False), "clue"
-    return _computed_candidate(computed, production, shelf, derivation, True), "adopted"
+def _usable_value(cand: dict, key: str) -> bool:
+    return cand.get("key") == key and bool(cand.get("value")) and cand.get("role_basis") in _INPUT_BASIS
 
 
 def _mark_source(sources: list[dict], scores: list[dict], key: str, source: str, status: str, reason, fallback) -> None:
@@ -2081,6 +2053,17 @@ def _append_projection(kept, added, status, sources, scores, gaps):
     if status == "adopted":
         gaps = [key for key in gaps if key != "expiry_date"]
         _mark_source(sources, scores, "expiry_date", "COMPUTED", "PASS", None, None)
+    elif status == "printed_mismatch":
+        gaps = [gap for gap in gaps if gap != "expiry_date"]
+        _mark_source(
+            sources,
+            scores,
+            "expiry_date",
+            "OCR",
+            "REVIEW",
+            "EXPIRY_DATE_CONFLICT",
+            "EXPIRY_DATE_CONFLICT",
+        )
     elif status == "conflict":
         if "expiry_date" not in gaps:
             gaps.append("expiry_date")
@@ -2188,15 +2171,7 @@ def finish_vlm_entry(targets, blocks, label_bounds, *, rule_found: list[dict] | 
     return kept, gaps, internal, sources
 
 
-def rebuild_expiry(candidates: list[dict], rules: dict | None = None) -> list[dict]:
-    """每次裁定都从本轮候选重算，不沿用上一次推算。"""
-    rules = rules or active_rules()
-    dropped = {"EXPIRY_COMPUTED", "DATE_POLICY_UNCONFIRMED", "START_UNCONFIRMED", "PRODUCTION_DATE_CONFLICT"}
-    base = [item for item in candidates if item.get("role_basis") not in dropped and item.get("source_kind") != "COMPUTED"]
-    added, _status = project_expiry(base, rules)
-    if added:
-        base.append(added)
-    return base
+from mie.recognition.expiry_adjudicator import project_expiry, rebuild_expiry  # noqa: E402
 
 
 def _install_current() -> None:

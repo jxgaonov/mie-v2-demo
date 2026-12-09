@@ -25,6 +25,14 @@ mie-annotations = "mie.tools.annotations:main"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+  "layer_l0: 合成块/语义/闸门/有效期单元（秒级）",
+  "layer_l1: 版式个案（茗宝/康美类）",
+  "layer_l2: 全链路与面板",
+  "layer_expiry: 触及 expiry_adjudicator 或 project_expiry 语义",
+  "layer_gate: 触及 candidate_gate",
+  "layer_publish: 触及 present_response / 面板字段",
+]
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"

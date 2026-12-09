@@ -1,0 +1,3 @@
+[console_scripts]
+mie = mie.__main__:main
+mie-annotations = mie.tools.annotations:main

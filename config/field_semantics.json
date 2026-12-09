@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "rules_version": "field-semantics-2026-12-09-v10",
+  "rules_version": "field-semantics-2026-12-09-v11",
   "roles": [
     {
       "key": "material_name",
@@ -51,7 +51,7 @@
       "kind": "field",
       "prompt": "净重",
       "value_type": "mass",
-      "aliases": ["每包净重", "每袋净重", "净含量", "净重", "Net Content", "Net Weight"]
+      "aliases": ["每包净重", "每袋净重", "净含量", "净重", "数量", "Net Content", "Net Weight"]
     },
     {
       "key": "supplier",
@@ -105,7 +105,7 @@
     {
       "key": "address",
       "kind": "boundary",
-      "aliases": ["公司地址", "地址"]
+      "aliases": ["公司地址", "地址", "生产者地址", "生产商地址", "生产地址"]
     },
     {
       "key": "license",
@@ -204,6 +204,24 @@
   "organization_hints": ["有限公司", "有限责任公司", "股份有限公司"],
   "name_rejects": ["原产地", "产地", "地址", "规格"],
   "title_context": ["净含量", "净重", "规格", "LOT", "批号", "供应商", "生产日期"],
+  "candidate_policy": {
+    "require_anchor_binding": {
+      "keys": ["batch_no", "production_date", "expiry_date", "net_weight", "supplier"],
+      "role_basis": [
+        "ANCHOR_SAME_LINE",
+        "ANCHOR_NEXT_LINE",
+        "LAYOUT_CONTEXT",
+        "PRINTED_ROLE_SUPPLIER"
+      ]
+    },
+    "forbid_shared_value": [
+      {
+        "donor_key": "production_date",
+        "recipient_key": "expiry_date",
+        "when": "expiry_computed_differs"
+      }
+    ]
+  },
   "date_policy": {
     "confirmed": true,
     "endpoint": "inclusive",

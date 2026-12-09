@@ -1331,6 +1331,7 @@ def stage_field_vlm(task, repo, engines, settings, budget_ms: int) -> dict:
                 occluded_polygons=_region_outers(label.get("occluded_regions")),
                 supplier_resolution=task["profile_snapshot"]["business"].get("supplier_resolution"),
                 field_rules=verify_rules,
+                ocr_blocks=(documents_ocr.get(label["label_id"]) or {}).get("blocks") or [],
             )
         plan = _vlm_plan(route, resolved, required, fallback, merged=merged, business=task["profile_snapshot"]["business"])
         if plan is None:
@@ -1762,6 +1763,7 @@ def build_finalize_payload(task: dict, repo) -> dict:
                 occluded_polygons=_region_outers(label.get("occluded_regions")),
                 supplier_resolution=task["profile_snapshot"]["business"].get("supplier_resolution"),
                 field_rules=verify_rules,
+                ocr_blocks=(documents_ocr.get(label["label_id"]) or {}).get("blocks") or [],
             )
         for field in resolved:
             for cand in field.get("candidates") or []:

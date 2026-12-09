@@ -108,9 +108,61 @@ def validate(data: dict) -> dict:
         "header_composition": _header_composition(data.get("header_composition")),
         "value_decomposition": _value_decomposition(data.get("value_decomposition")),
         "organization_label_prefixes": _regex_strings(data.get("organization_label_prefixes") or [], "organization_label_prefixes"),
+        "candidate_policy": _candidate_policy(data.get("candidate_policy")),
     }
     body["digest"] = digest_of(body)
     return body
+
+
+def _candidate_policy(raw) -> dict:
+    """候选闸门策略：可配置锚词绑定范围与跨字段同值禁止，缺省用内置默认。"""
+    from mie.recognition.candidate_gate import _ANCHOR_BIND_BASIS, _DEFAULT_POLICY
+
+    if raw is None:
+        return dict(_DEFAULT_POLICY)
+    if not isinstance(raw, dict):
+        raise SemanticsError("candidate_policy 必须是对象")
+    bind = raw.get("require_anchor_binding")
+    if bind is None:
+        require_anchor_binding = dict(_DEFAULT_POLICY["require_anchor_binding"])
+    else:
+        if not isinstance(bind, dict):
+            raise SemanticsError("candidate_policy.require_anchor_binding 必须是对象")
+        keys = bind.get("keys")
+        if not isinstance(keys, list) or not all(isinstance(item, str) and item.strip() for item in keys):
+            raise SemanticsError("require_anchor_binding.keys 必须是非空字符串数组")
+        role_basis = bind.get("role_basis")
+        if role_basis is None:
+            basis_list = list(_ANCHOR_BIND_BASIS)
+        elif not isinstance(role_basis, list) or not all(isinstance(item, str) for item in role_basis):
+            raise SemanticsError("require_anchor_binding.role_basis 必须是字符串数组")
+        else:
+            basis_list = [str(item) for item in role_basis]
+        require_anchor_binding = {"keys": [item.strip() for item in keys], "role_basis": basis_list}
+    rules = raw.get("forbid_shared_value")
+    if rules is None:
+        forbid_shared_value = list(_DEFAULT_POLICY["forbid_shared_value"])
+    else:
+        if not isinstance(rules, list):
+            raise SemanticsError("candidate_policy.forbid_shared_value 必须是数组")
+        forbid_shared_value = []
+        allowed_when = {"always", "expiry_computed_differs"}
+        for item in rules:
+            if not isinstance(item, dict):
+                raise SemanticsError("forbid_shared_value 项必须是对象")
+            donor = item.get("donor_key")
+            recipient = item.get("recipient_key")
+            when = item.get("when") or "always"
+            if not isinstance(donor, str) or not isinstance(recipient, str):
+                raise SemanticsError("forbid_shared_value 需要 donor_key 与 recipient_key")
+            if when not in allowed_when:
+                raise SemanticsError(f"forbid_shared_value.when 无效：{when}")
+            forbid_shared_value.append({
+                "donor_key": donor.strip(),
+                "recipient_key": recipient.strip(),
+                "when": when,
+            })
+    return {"require_anchor_binding": require_anchor_binding, "forbid_shared_value": forbid_shared_value}
 
 
 def _alias_owners(roles: list[dict]) -> dict[str, str]:

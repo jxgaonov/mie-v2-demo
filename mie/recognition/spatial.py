@@ -12,6 +12,10 @@ _MATERIAL_NAME_CAPTION_EN = re.compile(
     r"^(?:food\s*material|raw\s*material|product\s*name)\b",
     re.I,
 )
+_QUANTITY_LEFT_LABEL_RE = re.compile(
+    r"数量|净含量|净重|毛重|每包|每袋|规格",
+    re.I,
+)
 # 二维码/纸板边缘幻读的内部料号样式（非标签品名）。
 _INTERNAL_MATERIAL_CODE_RE = re.compile(
     r"^[A-Z]{1,6}(?:[-–—][A-Z0-9]{1,6}){1,4}$",
@@ -248,12 +252,39 @@ class LabelSpatialLayout:
         row = self.blocks_in_same_row(anchor_blocks)
         anchor_right = max(block["_x2"] for block in anchor_blocks)
         gap_tol = max(self._median_h * 0.45, 4.0)
-        tail = [block for block in row if block["_x1"] >= anchor_right - gap_tol]
-        if len(tail) <= len(anchor_blocks):
-            wider = [block for block in row if block["_x1"] >= min(b["_x1"] for b in anchor_blocks)]
-            if len(wider) > len(tail):
-                tail = wider
-        tail.sort(key=lambda item: item["_x1"])
+        label_right = row_label_edge(anchor_blocks, self._median_h)
+        left_col, right_col = split_row_columns(row, label_right, self._median_h)
+        anchor_in_label_band = max(block["_x2"] for block in anchor_blocks) <= label_right + gap_tol
+        if right_col and anchor_in_label_band:
+            try:
+                from mie.recognition import norm_batch, norm_date
+            except ImportError:
+                norm_date = norm_batch = None
+            dated = []
+            if norm_date:
+                dated = [
+                    block
+                    for block in right_col
+                    if norm_date((block.get("text") or "").strip())
+                ]
+            if dated:
+                tail = sorted(dated, key=lambda item: item["_x1"])
+            elif norm_batch:
+                batched = [
+                    block
+                    for block in right_col
+                    if norm_batch((block.get("text") or "").strip())
+                ]
+                tail = sorted(batched or right_col, key=lambda item: item["_x1"])
+            else:
+                tail = sorted(right_col, key=lambda item: item["_x1"])
+        else:
+            tail = [block for block in row if block["_x1"] >= anchor_right - gap_tol]
+            if len(tail) <= len(anchor_blocks):
+                wider = [block for block in row if block["_x1"] >= min(b["_x1"] for b in anchor_blocks)]
+                if len(wider) > len(tail):
+                    tail = wider
+            tail.sort(key=lambda item: item["_x1"])
         text, char_map = join_line(tail)
         anchor_text, _ = join_line(anchor_blocks)
         if anchor_char_end is not None and 0 <= anchor_char_end <= len(text):
@@ -552,14 +583,21 @@ def pick_column_value(
     seed_row = layout.rows[row_index]
     merged_blocks: list[dict] = []
     merged_text = ""
-    for offset in range(max_rows):
+    scan_offsets = range(-1, max_rows) if key in {"production_date", "expiry_date"} else range(max_rows)
+    for offset in scan_offsets:
         target_index = row_index + offset
-        if target_index >= len(layout.rows):
-            break
+        if target_index < 0 or target_index >= len(layout.rows):
+            continue
         row = layout.rows[target_index]
-        linked = layout.associated(seed_row, row) if offset == 0 else layout.column_follows(seed_row, row, label_right)
-        if offset and not linked:
-            break
+        if offset == 0:
+            linked = True
+        elif offset < 0:
+            # 宽表错位行：日期值常在锚点行的上一印刷行右列，associated 过严会漏掉
+            linked = target_index == row_index - 1 or layout.associated(row, seed_row)
+        else:
+            linked = layout.column_follows(seed_row, row, label_right)
+        if offset != 0 and not linked:
+            continue
         left, right = split_row_columns(row, label_right, layout._median_h)
         if offset > 0 and left:
             left_text = _blocks_plain(left)
@@ -581,6 +619,20 @@ def pick_column_value(
         if find_anchors(fragment):
             continue
         if key in {"production_date", "expiry_date", "batch_no", "net_weight"}:
+            if key in {"production_date", "expiry_date"}:
+                for block in right:
+                    piece = (block.get("text") or "").strip(" ：:;，,")
+                    if not piece:
+                        continue
+                    if _column_value_ok(
+                        key,
+                        piece,
+                        norm_date=norm_date,
+                        norm_batch=norm_batch,
+                        classify_weight=classify_weight,
+                        norm_name=norm_name,
+                    ):
+                        return piece, [block]
             if _column_value_ok(
                 key,
                 fragment,
@@ -858,6 +910,44 @@ def material_name_uie_value_is_phantom(
     )
 
 
+def material_name_below_suffix_allowed(
+    fragment: str,
+    left_blocks: list[dict],
+    *,
+    find_anchors: Callable,
+) -> str | None:
+    """None 表示可拼入品名续行；否则为拒绝码。下一行左列有独立字段标签时默认不拼。"""
+    folded = _nfkc(fragment)
+    if not folded:
+        return "REJECT_SUFFIX"
+    try:
+        from mie.recognition import _classify_weight
+
+        if _classify_weight(folded)[0]:
+            return "REJECT_SUFFIX_WEIGHT"
+    except ImportError:
+        pass
+    left_text = _blocks_plain(left_blocks).strip()
+    compact_left = re.sub(r"\s+", "", left_text)
+    if compact_left and _QUANTITY_LEFT_LABEL_RE.search(compact_left):
+        return "REJECT_LEFT_QUANTITY_LABEL"
+    if left_text:
+        for hit in find_anchors(left_text) or []:
+            if hit.get("kind") not in {"field", "boundary", "exclude"}:
+                continue
+            key = hit.get("key")
+            if key == "material_name":
+                continue
+            if key == "ingredients" and re.fullmatch(r"[（(][^）)]+[）)]\s*[:：]?", folded):
+                return None
+            return "REJECT_LEFT_FIELD_ROW"
+        if re.match(r"^[\u4e00-\u9fffA-Za-z]{1,10}[:：]", compact_left):
+            if re.fullmatch(r"[（(][^）)]+[）)]\s*[:：]?", folded):
+                return None
+            return "REJECT_LEFT_LABEL_ROW"
+    return None
+
+
 def material_name_value_caption(text: str, find_anchors: Callable) -> bool:
     """值区内说明性小标题/重复字段名，不是品名本体。"""
     folded = _nfkc(text)
@@ -875,7 +965,13 @@ def material_name_value_caption(text: str, find_anchors: Callable) -> bool:
                 return False
             return True
     if re.fullmatch(r"[（(][^）)]+[）)]\s*[:：]?", folded):
-        return True
+        inner = re.sub(r"^[（(]|[）)]\s*[:：]?$", "", folded).strip()
+        if any(head in inner for head in _MATERIAL_NAME_CAPTION_HEADS):
+            return True
+        if _MATERIAL_NAME_CAPTION_EN.match(inner):
+            return True
+        # 括号内短补充（如「解散茶/散茶」）是品名续行，不是值区小标题
+        return False
     return False
 
 
@@ -1183,6 +1279,19 @@ def stitch_material_name_value_column(
             break
         if find_anchors(fragment) and "配料" in fragment:
             pairing_note(pairing, "REJECT_FRAGMENT_ANCHOR", fragment=fragment[:80], lower_row=next_index)
+            break
+        below_reject = material_name_below_suffix_allowed(fragment, left, find_anchors=find_anchors)
+        if below_reject:
+            pairing_note(
+                pairing,
+                below_reject,
+                detail="下一行左列有独立字段，或片段为重量/规格",
+                lower_row=next_index,
+                fragment=fragment[:80],
+            )
+            break
+        if ("、" in fragment or "，" in fragment) and not fragment.startswith(("(", "（")):
+            pairing_note(pairing, "REJECT_SUFFIX_INGREDIENTS", fragment=fragment[:80], lower_row=next_index)
             break
         if fragment.startswith("(") or (fragment.endswith(")") and "(" in fragment):
             merged = f"{merged}{fragment}"
