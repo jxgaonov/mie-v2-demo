@@ -8,6 +8,9 @@ $env:OCR_PORT = '8219'
 $env:OCR_DEVICE = 'gpu'
 $env:OCR_ENABLE_MKLDNN = '0'
 $env:OCR_ENGINE = 'paddle_static'
+if (-not $env:OCR_WARMUP_DIR) {
+  $env:OCR_WARMUP_DIR = Join-Path $Root 'warmup'
+}
 
 $Py = Join-Path $Root '.venv\Scripts\python.exe'
 if (-not (Test-Path $Py)) {

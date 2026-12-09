@@ -83,6 +83,8 @@ def frozen_profile(business_type: str, settings) -> dict:
             "ocr_device": settings.ocr_device,
             "ocr_base_url": settings.ocr_base_url,
             "ocr_signature": settings.ocr_signature,
+            "ocr_http_jpeg_quality": settings.ocr_http_jpeg_quality,
+            "ocr_http_transport": settings.ocr_http_transport,
             "vlm_base_url": settings.vlm_base_url,
             "vlm_model": settings.vlm_model,
             "layout_mode": settings.layout_mode,

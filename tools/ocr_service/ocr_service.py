@@ -2,6 +2,10 @@
 MIE 2.0 本机 PaddleOCR 3.8.0 CPU HTTP 服务。
 
 接口与 MIE `POST /api/ocr`、`GET /health` 契约一致；推理在单后台线程中执行。
+
+`POST /api/ocr` 支持两种请求体（响应均为 JSON，可 Gzip）：
+- `application/json` + `image_base64`（兼容旧客户端）
+- `image/jpeg` / `image/png` / `application/octet-stream`：请求体为图像二进制
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse
+from starlette.middleware.gzip import GZipMiddleware
 
 SERVICE_ROOT = Path(__file__).resolve().parent
 
@@ -103,13 +108,43 @@ def load_config() -> ServiceConfig:
     )
 
 
-def decode_image_bgr(image_b64: str) -> tuple[np.ndarray, float]:
-    """解码 Base64 PNG/JPEG，返回 BGR 与耗时（毫秒）。"""
+_WARMUP_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+
+
+def _warmup_image_paths() -> list[Path]:
+    """启动预热图：OCR_WARMUP_IMAGE > OCR_WARMUP_DIR > 本目录 warmup/。"""
+    found: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(path: Path) -> None:
+        key = str(path.resolve()).lower()
+        if key in seen or not path.is_file():
+            return
+        seen.add(key)
+        found.append(path)
+
+    explicit = (os.environ.get("OCR_WARMUP_IMAGE") or "").strip()
+    if explicit:
+        _add(Path(explicit))
+    dir_raw = (os.environ.get("OCR_WARMUP_DIR") or "").strip()
+    if dir_raw:
+        warmup_dir = Path(dir_raw)
+        if warmup_dir.is_dir():
+            for suffix in _WARMUP_SUFFIXES:
+                for path in sorted(warmup_dir.glob(f"*{suffix}")):
+                    _add(path)
+    if not found:
+        default_dir = SERVICE_ROOT / "warmup"
+        if default_dir.is_dir():
+            for suffix in _WARMUP_SUFFIXES:
+                for path in sorted(default_dir.glob(f"*{suffix}")):
+                    _add(path)
+    return found
+
+
+def decode_image_bytes(raw: bytes) -> tuple[np.ndarray, float]:
+    """解码 PNG/JPEG 二进制，返回 BGR 与耗时（毫秒）。"""
     started = time.perf_counter()
-    try:
-        raw = base64.b64decode(image_b64, validate=True)
-    except (binascii.Error, ValueError) as exc:
-        raise ValueError(f"invalid base64: {exc}") from exc
     if len(raw) > MAX_IMAGE_BYTES:
         raise PayloadTooLarge(f"compressed image exceeds {MAX_IMAGE_BYTES} bytes")
     arr = np.frombuffer(raw, dtype=np.uint8)
@@ -123,6 +158,23 @@ def decode_image_bgr(image_b64: str) -> tuple[np.ndarray, float]:
         bgr = np.ascontiguousarray(bgr)
     ms = (time.perf_counter() - started) * 1000.0
     return bgr, ms
+
+
+def decode_image_bgr(image_b64: str) -> tuple[np.ndarray, float]:
+    """解码 Base64 PNG/JPEG，返回 BGR 与耗时（毫秒）。"""
+    started = time.perf_counter()
+    try:
+        raw = base64.b64decode(image_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"invalid base64: {exc}") from exc
+    bgr, _inner_ms = decode_image_bytes(raw)
+    ms = (time.perf_counter() - started) * 1000.0
+    return bgr, ms
+
+
+_BINARY_IMAGE_CONTENT_TYPES = frozenset(
+    {"image/jpeg", "image/jpg", "image/png", "application/octet-stream"}
+)
 
 
 class PayloadTooLarge(Exception):
@@ -211,6 +263,21 @@ class InferenceGateway:
             self._ocr = build_paddle_ocr(self._cfg)
             warm = np.zeros((32, 32, 3), dtype=np.uint8)
             self._ocr.predict(warm)
+            for path in _warmup_image_paths():
+                bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
+                if bgr is None or bgr.size == 0:
+                    log.warning("warmup skip unreadable image path=%s", path)
+                    continue
+                started = time.perf_counter()
+                self._ocr.predict(bgr)
+                ms = (time.perf_counter() - started) * 1000.0
+                log.info(
+                    "warmup image path=%s shape=%sx%s ms=%.1f",
+                    path.name,
+                    bgr.shape[1],
+                    bgr.shape[0],
+                    ms,
+                )
             self._ready.set()
             log.info(
                 "OCR engine warmed det=%s rec=%s device=%s engine=%s threads=%s mkldnn=%s",
@@ -281,6 +348,7 @@ async def _lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="MIE PaddleOCR 3.8 CPU", version="1.0.0", lifespan=_lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=512)
 
 
 def _error_response(
@@ -321,8 +389,41 @@ def health() -> JSONResponse:
         "engine": CONFIG.engine,
         "cpu_threads": CONFIG.cpu_threads,
         "enable_mkldnn": CONFIG.enable_mkldnn,
+        "warmup_images": [p.name for p in _warmup_image_paths()],
+        "ocr_request_modes": ["application/json", "image/jpeg", "image/png", "application/octet-stream"],
     }
     return JSONResponse(content=body)
+
+
+async def _ocr_success_response(
+    *,
+    lines: list[dict[str, Any]],
+    decode_ms: float,
+    predict_ms: float,
+    request_id: str | None,
+    request_mode: str,
+) -> JSONResponse:
+    line_count = len(lines)
+    log.info(
+        "ocr ok request_id=%s mode=%s lines=%d decode_ms=%.1f predict_ms=%.1f",
+        request_id or "-",
+        request_mode,
+        line_count,
+        decode_ms,
+        predict_ms,
+    )
+    return JSONResponse(
+        content={
+            "success": True,
+            "lines": lines,
+            "request_id": request_id,
+            "request_mode": request_mode,
+            "timings_ms": {
+                "decode_ms": round(decode_ms, 1),
+                "predict_and_convert_ms": round(predict_ms, 1),
+            },
+        }
+    )
 
 
 @app.post("/api/ocr")
@@ -331,37 +432,67 @@ async def api_ocr(
     x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ) -> JSONResponse:
     request_id = (x_request_id or "").strip() or None
-    try:
-        body = await request.json()
-    except Exception:
-        return _error_response(
-            400,
-            error_code="OCR_BAD_REQUEST",
-            error="request body must be JSON",
-            request_id=request_id,
-        )
-    if not isinstance(body, dict):
-        return _error_response(
-            400,
-            error_code="OCR_BAD_REQUEST",
-            error="request body must be a JSON object",
-            request_id=request_id,
-        )
-    image_b64 = body.get("image_base64")
-    if not isinstance(image_b64, str) or not image_b64.strip():
-        return _error_response(
-            400,
-            error_code="OCR_BAD_REQUEST",
-            error='missing or invalid "image_base64"',
-            request_id=request_id,
-        )
+    content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    request_mode = content_type or "unknown"
+    bgr: np.ndarray | None = None
+    decode_ms = 0.0
 
-    try:
-        bgr, decode_ms = decode_image_bgr(image_b64.strip())
-    except PayloadTooLarge as exc:
-        return _error_response(413, error_code="OCR_PAYLOAD_TOO_LARGE", error=str(exc), request_id=request_id)
-    except ValueError as exc:
-        return _error_response(400, error_code="OCR_BAD_IMAGE", error=str(exc), request_id=request_id)
+    if content_type == "application/json":
+        try:
+            body = await request.json()
+        except Exception:
+            return _error_response(
+                400,
+                error_code="OCR_BAD_REQUEST",
+                error="request body must be JSON",
+                request_id=request_id,
+            )
+        if not isinstance(body, dict):
+            return _error_response(
+                400,
+                error_code="OCR_BAD_REQUEST",
+                error="request body must be a JSON object",
+                request_id=request_id,
+            )
+        image_b64 = body.get("image_base64")
+        if not isinstance(image_b64, str) or not image_b64.strip():
+            return _error_response(
+                400,
+                error_code="OCR_BAD_REQUEST",
+                error='missing or invalid "image_base64"',
+                request_id=request_id,
+            )
+        try:
+            bgr, decode_ms = decode_image_bgr(image_b64.strip())
+        except PayloadTooLarge as exc:
+            return _error_response(413, error_code="OCR_PAYLOAD_TOO_LARGE", error=str(exc), request_id=request_id)
+        except ValueError as exc:
+            return _error_response(400, error_code="OCR_BAD_IMAGE", error=str(exc), request_id=request_id)
+    elif content_type in _BINARY_IMAGE_CONTENT_TYPES:
+        raw = await request.body()
+        if not raw:
+            return _error_response(
+                400,
+                error_code="OCR_BAD_REQUEST",
+                error="empty image body",
+                request_id=request_id,
+            )
+        try:
+            bgr, decode_ms = decode_image_bytes(raw)
+        except PayloadTooLarge as exc:
+            return _error_response(413, error_code="OCR_PAYLOAD_TOO_LARGE", error=str(exc), request_id=request_id)
+        except ValueError as exc:
+            return _error_response(400, error_code="OCR_BAD_IMAGE", error=str(exc), request_id=request_id)
+    else:
+        return _error_response(
+            415,
+            error_code="OCR_BAD_REQUEST",
+            error=(
+                "unsupported Content-Type; use application/json with image_base64, "
+                "or image/jpeg / image/png binary body"
+            ),
+            request_id=request_id,
+        )
 
     try:
         gateway = _gateway()
@@ -380,24 +511,12 @@ async def api_ocr(
             request_id=request_id,
         )
 
-    line_count = len(lines)
-    log.info(
-        "ocr ok request_id=%s lines=%d decode_ms=%.1f predict_ms=%.1f",
-        request_id or "-",
-        line_count,
-        decode_ms,
-        predict_ms,
-    )
-    return JSONResponse(
-        content={
-            "success": True,
-            "lines": lines,
-            "request_id": request_id,
-            "timings_ms": {
-                "decode_ms": round(decode_ms, 1),
-                "predict_and_convert_ms": round(predict_ms, 1),
-            },
-        }
+    return await _ocr_success_response(
+        lines=lines,
+        decode_ms=decode_ms,
+        predict_ms=predict_ms,
+        request_id=request_id,
+        request_mode=request_mode,
     )
 
 

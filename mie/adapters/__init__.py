@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import threading
 import time
@@ -84,20 +85,37 @@ class Detector:
             }
             return
         try:
-            import onnxruntime as ort
+            from mie.adapters.ort_session import (
+                OnnxSessionOpenError,
+                log_onnx_session_ready,
+                open_onnx_inference_session,
+            )
 
             options = detector_session_options()
             self._intra_op_threads = int(options.intra_op_num_threads)
-            self._session = ort.InferenceSession(
-                str(onnx_path),
+
+            def _warmup(session) -> None:
+                self._check_session(manifest, session=session)
+
+            opened = open_onnx_inference_session(
+                onnx_path,
+                device_mode=getattr(self.settings, "detector_device", "cpu") or "cpu",
+                cuda_device_id=int(getattr(self.settings, "onnx_cuda_device_id", 0) or 0),
                 sess_options=options,
-                providers=["CPUExecutionProvider"],
+                model_kind="detector",
+                warmup=_warmup,
             )
-            self._check_session(manifest)
+            self._session = opened.session
+            log_onnx_session_ready(opened)
         except DetectorFault as exc:
             self._session = None
             self.backend = "fault"
             self.fault = {"code": exc.code, "message": exc.message}
+            return
+        except OnnxSessionOpenError as exc:
+            self._session = None
+            self.backend = "fault"
+            self.fault = {"code": "DETECTOR_INIT_FAILED", "message": f"检测模型初始化失败: {exc}"}
             return
         except Exception as exc:
             self._session = None
@@ -118,15 +136,16 @@ class Detector:
         self.backend = "onnx"
         self.fault = None
 
-    def _check_session(self, manifest: dict) -> None:
+    def _check_session(self, manifest: dict, session=None) -> None:
+        session = session or self._session
         size = int(manifest["input_size"])
-        shape = self._session.get_inputs()[0].shape
+        shape = session.get_inputs()[0].shape
         if len(shape) == 4:
             height, width = _static_dim(shape[2]), _static_dim(shape[3])
             if height and width and (height != size or width != size):
                 raise DetectorFault("DETECTOR_MANIFEST_MISMATCH", f"清单输入尺寸 {size} 与模型输入 {height}×{width} 不一致")
         dummy = np.zeros((1, 3, size, size), np.float32)
-        outputs = self._session.run(None, {self._session.get_inputs()[0].name: dummy})
+        outputs = session.run(None, {session.get_inputs()[0].name: dummy})
         expected = 6 if manifest["embedded_nms"] else 4 + len(manifest["classes"])
         if _prediction_rows(outputs[0], expected) is None:
             raise DetectorFault(
@@ -1368,6 +1387,107 @@ def _ms(start: float, end: float | None = None) -> int:
     return int(((end if end is not None else time.perf_counter()) - start) * 1000)
 
 
+def _optional_timing_ms(value: Any) -> float | None:
+    """非负有限毫秒数；用于透传 OCR 服务端计数字段。"""
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number < 0:
+        return None
+    return round(number, 1)
+
+
+def _ocr_http_json_only_response(response) -> bool:
+    try:
+        body = response.json()
+    except Exception:
+        return False
+    if not isinstance(body, dict):
+        return False
+    error = f"{body.get('error_code') or ''} {body.get('error') or ''}".lower()
+    return "json" in error or "image_base64" in error
+
+
+def _ocr_http_transport(settings) -> str:
+    mode = (getattr(settings, "ocr_http_transport", None) or "binary").strip().lower()
+    return mode if mode in {"binary", "json"} else "binary"
+
+
+def _ocr_http_image_media_type(input_format: str) -> str:
+    if input_format == "png":
+        return "image/png"
+    return "image/jpeg"
+
+
+def _ocr_http_jpeg_quality(settings) -> int:
+    try:
+        quality = int(getattr(settings, "ocr_http_jpeg_quality", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(100, quality))
+
+
+def _encode_ocr_http_image(
+    settings,
+    roi_bgr: np.ndarray | None,
+    png_bytes: bytes | None,
+) -> tuple[bytes | None, dict[str, Any], list[dict]]:
+    timings: dict[str, Any] = {}
+    quality = _ocr_http_jpeg_quality(settings)
+    if quality <= 0:
+        encoded: bytes | None = png_bytes
+        if encoded is None:
+            if roi_bgr is None:
+                return None, timings, [warning("OCR_ENGINE_ERROR", "OCR 缺少输入图像")]
+            encode_started = _now()
+            ok, encoded_arr = cv2.imencode(".png", roi_bgr)
+            timings["png_encode_ms"] = _ms(encode_started)
+            if not ok:
+                return None, timings, [warning("OCR_ENGINE_ERROR", "OCR 输入图像编码失败")]
+            encoded = encoded_arr.tobytes()
+        else:
+            timings["png_encode_ms"] = 0
+        timings["input_format"] = "png"
+        return encoded, timings, []
+
+    timings["png_encode_ms"] = 0
+    bgr = roi_bgr
+    if bgr is None:
+        if not png_bytes:
+            return None, timings, [warning("OCR_ENGINE_ERROR", "OCR 缺少输入图像")]
+        decode_started = _now()
+        buf = np.frombuffer(png_bytes, dtype=np.uint8)
+        bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        timings["roi_decode_ms"] = _ms(decode_started)
+        if bgr is None:
+            return None, timings, [warning("OCR_ENGINE_ERROR", "OCR ROI 解码失败")]
+    encode_started = _now()
+    ok, encoded_arr = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    timings["jpeg_encode_ms"] = _ms(encode_started)
+    if not ok:
+        return None, timings, [warning("OCR_ENGINE_ERROR", "OCR JPEG 编码失败")]
+    timings["input_format"] = "jpeg"
+    timings["jpeg_quality"] = quality
+    return encoded_arr.tobytes(), timings, []
+
+
+def _merge_ocr_server_timings(timings: dict[str, Any], body: dict | None) -> None:
+    if not isinstance(body, dict):
+        return
+    server = body.get("timings_ms")
+    if not isinstance(server, dict):
+        return
+    decode_ms = _optional_timing_ms(server.get("decode_ms"))
+    predict_ms = _optional_timing_ms(server.get("predict_and_convert_ms"))
+    if decode_ms is not None:
+        timings["server_decode_ms"] = decode_ms
+    if predict_ms is not None:
+        timings["server_predict_and_convert_ms"] = predict_ms
+
+
 def _call_parseq_http(settings, lines: list[dict]) -> tuple[list[dict], list[dict]]:
     regions = []
     for line in lines:
@@ -1429,38 +1549,60 @@ def _call_ocr_http(
     png_bytes: bytes | None = None,
     request_id: str | None = None,
 ) -> tuple[list[dict], list[dict], dict]:
-    timings: dict[str, int | None] = {}
-    encoded: bytes | None = png_bytes
-    if encoded is None:
-        if roi_bgr is None:
-            return [], [warning("OCR_ENGINE_ERROR", "OCR 缺少输入图像")], timings
-        encode_started = _now()
-        ok, encoded_arr = cv2.imencode(".png", roi_bgr)
-        timings["png_encode_ms"] = _ms(encode_started)
-        if not ok:
-            return [], [warning("OCR_ENGINE_ERROR", "OCR 输入图像编码失败")], timings
-        encoded = encoded_arr.tobytes()
-    else:
-        timings["png_encode_ms"] = 0
-    pack_started = _now()
-    payload = {"image_base64": base64.b64encode(encoded).decode("ascii")}
-    timings["base64_pack_ms"] = _ms(pack_started)
+    timings: dict[str, Any] = {}
+    encoded, encode_timings, encode_notes = _encode_ocr_http_image(settings, roi_bgr, png_bytes)
+    timings.update(encode_timings)
+    if encode_notes:
+        return [], encode_notes, timings
+    assert encoded is not None
+    timings["input_bytes"] = len(encoded)
     url = settings.ocr_base_url.rstrip("/") + "/api/ocr"
     timeout = max(1.0, (getattr(settings, "demo_stage_budget_ms", 30_000) or 30_000) / 1000)
-    headers = {"X-Request-ID": request_id} if request_id else None
+    transport = _ocr_http_transport(settings)
+    timings["http_transport"] = transport
+    header_map: dict[str, str] = {}
+    if request_id:
+        header_map["X-Request-ID"] = request_id
+    http_started = _now()
+    body: Any = None
     try:
-        http_started = _now()
-        response = _http_post(url, payload, timeout, headers=headers)
+        response = None
+        if transport == "binary":
+            timings["base64_pack_ms"] = 0
+            media_type = _ocr_http_image_media_type(str(timings.get("input_format") or "jpeg"))
+            header_map["Content-Type"] = media_type
+            response = _http_post_bytes(url, encoded, timeout, headers=header_map or None)
+            if response.status_code in {400, 415} and _ocr_http_json_only_response(response):
+                retry_started = _now()
+                pack_started = _now()
+                payload = {"image_base64": base64.b64encode(encoded).decode("ascii")}
+                timings["base64_pack_ms"] = _ms(pack_started)
+                retry_headers = {k: v for k, v in header_map.items() if k.lower() != "content-type"}
+                response = _http_post_json(url, payload, timeout, headers=retry_headers or None)
+                timings["http_transport"] = "json"
+                timings["http_transport_fallback"] = True
+                timings["http_roundtrip_ms"] = _ms(http_started)
+                timings["http_binary_retry_ms"] = _ms(retry_started)
+        if response is None:
+            pack_started = _now()
+            payload = {"image_base64": base64.b64encode(encoded).decode("ascii")}
+            timings["base64_pack_ms"] = _ms(pack_started)
+            response = _http_post_json(url, payload, timeout, headers=header_map or None)
         timings["http_roundtrip_ms"] = _ms(http_started)
-        response.raise_for_status()
         parse_started = _now()
         body = response.json()
         timings["json_parse_ms"] = _ms(parse_started)
+        _merge_ocr_server_timings(timings, body if isinstance(body, dict) else None)
+        response.raise_for_status()
     except Exception as exc:
+        timings.setdefault("http_roundtrip_ms", _ms(http_started))
+        timings["http_ok"] = False
         return [], [warning("OCR_ENGINE_ERROR", f"OCR 服务调用失败: {exc}")], timings
     if not isinstance(body, dict) or not body.get("success"):
+        timings["http_ok"] = False
         message = body.get("error") if isinstance(body, dict) else None
         return [], [warning("OCR_ENGINE_ERROR", message or "OCR 服务返回失败")], timings
+    timings["http_ok"] = True
     convert_started = _now()
     blocks = []
     for index, line in enumerate(body.get("lines") or []):
@@ -1669,10 +1811,33 @@ def _accept_vlm_fields(fields: list, spec: dict) -> tuple[list[dict], list[dict]
 _HTTP = None
 
 
-def _http_post(url: str, payload: dict, timeout: float, headers: dict | None = None):
+def _shared_http_client():
     global _HTTP
     import httpx
 
     if _HTTP is None:
-        _HTTP = httpx.Client()
-    return _HTTP.post(url, json=payload, timeout=timeout, headers=headers)
+        _HTTP = httpx.Client(trust_env=False)
+    return _HTTP
+
+
+def warmup_ocr_http(settings) -> None:
+    """进程启动时预热到 OCR 的 HTTP 连接（忽略失败）。"""
+    base = (getattr(settings, "ocr_base_url", "") or "").strip()
+    if not base:
+        return
+    try:
+        _shared_http_client().get(base.rstrip("/") + "/health", timeout=5.0)
+    except Exception:
+        pass
+
+
+def _http_post_json(url: str, payload: dict, timeout: float, headers: dict | None = None):
+    return _shared_http_client().post(url, json=payload, timeout=timeout, headers=headers)
+
+
+def _http_post_bytes(url: str, payload: bytes, timeout: float, headers: dict | None = None):
+    return _shared_http_client().post(url, content=payload, timeout=timeout, headers=headers)
+
+
+def _http_post(url: str, payload: dict, timeout: float, headers: dict | None = None):
+    return _http_post_json(url, payload, timeout, headers=headers)

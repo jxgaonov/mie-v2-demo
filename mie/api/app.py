@@ -83,6 +83,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        from mie.adapters import warmup_ocr_http
+
+        warmup_ocr_http(settings)
         consumer = app.state.result_consumer
         consumer.start()
         consumer.drain_once()

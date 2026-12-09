@@ -16,6 +16,25 @@ def _norm_name(value: str) -> str:
     return _re.sub(r"\s+", " ", _fold(value)).strip()
 
 
+_CONTACT_LABEL = re.compile(r"^(联系方式|联系电话|电话)\s*[:：]?")
+_NON_ORG_TAIL = re.compile(r"贮存条件|储藏条件|存储条件|保质期|生产日期")
+
+
+def _promotable_supplier_organization(value: str) -> bool:
+    """印刷角色提升为 supplier 时，排除联系方式、贮存条件等非主体名称。"""
+    text = _fold(value)
+    if not text:
+        return False
+    if _CONTACT_LABEL.match(text):
+        return False
+    if _NON_ORG_TAIL.search(text):
+        return False
+    digits = sum(ch.isdigit() for ch in text)
+    if digits >= 8 and digits >= len(text) * 0.45:
+        return False
+    return True
+
+
 _DEFAULT = {
     "accept_printed_roles": ["supplier", "manufacturer", "importer", "domestic_agent"],
     "promote_observation_to_field": True,
@@ -118,6 +137,8 @@ def apply_supplier_resolution(
             continue
         raw = item.get("value_raw") or item.get("value") or ""
         cleaned = strip_organization_value(str(raw), rules)
+        if not _promotable_supplier_organization(cleaned):
+            continue
         value = _norm_name(cleaned)
         if not value:
             continue

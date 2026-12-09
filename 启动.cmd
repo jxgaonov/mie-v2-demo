@@ -36,6 +36,7 @@ set "NO_PROXY=192.168.2.33,%NO_PROXY%"
 set "MIE_LAYOUT_MODE=enforce"
 set "MIE_OCR_BASE_URL=http://192.168.2.33:8219"
 set "MIE_OCR_SIGNATURE=paddleocr-3.8.0-v6-small-cpu-r1"
+set "MIE_OCR_HTTP_JPEG_QUALITY=85"
 start "" cmd /c "timeout /t 3 /nobreak >nul & start http://127.0.0.1:8080"
 "%PY%" -m mie
 if errorlevel 1 (

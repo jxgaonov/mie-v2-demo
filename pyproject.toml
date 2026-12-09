@@ -15,6 +15,7 @@ dependencies = [
 
 [project.optional-dependencies]
 onnx = ["onnx>=1.16", "onnxruntime>=1.18"]
+onnx-gpu = ["onnx>=1.16", "onnxruntime-gpu>=1.18"]
 dev = ["pytest>=8.2"]
 
 [project.scripts]

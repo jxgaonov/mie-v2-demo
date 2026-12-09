@@ -7,6 +7,7 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import sys
 import time
 import urllib.error
@@ -31,6 +32,8 @@ def _post_ocr(base_url: str, image_bytes: bytes, request_id: str, timeout: float
         },
     )
     started = time.perf_counter()
+    http_status: int | None = None
+    body = b""
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read()
@@ -38,6 +41,15 @@ def _post_ocr(base_url: str, image_bytes: bytes, request_id: str, timeout: float
     except urllib.error.HTTPError as exc:
         http_status = exc.code
         body = exc.read()
+    except Exception as exc:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        return {
+            "success": False,
+            "error": str(exc),
+            "_http_status": None,
+            "_client_elapsed_ms": round(elapsed_ms, 1),
+            "_client_transport_error": True,
+        }
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     try:
         parsed = json.loads(body.decode("utf-8"))
@@ -55,19 +67,32 @@ def _fetch_health(base_url: str, timeout: float) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _latency_ms(response: dict) -> float | None:
+def _client_elapsed_ms(response: dict) -> float | None:
+    if not isinstance(response, dict):
+        return None
+    try:
+        number = float(response.get("_client_elapsed_ms"))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number < 0:
+        return None
+    return number
+
+
+def _server_timing_ms(response: dict, key: str) -> float | None:
     timings = response.get("timings_ms") if isinstance(response, dict) else None
-    if isinstance(timings, dict) and timings.get("predict_and_convert_ms") is not None:
-        try:
-            return float(timings["predict_and_convert_ms"])
-        except (TypeError, ValueError):
-            pass
-    if isinstance(response, dict) and response.get("_client_elapsed_ms") is not None:
-        try:
-            return float(response["_client_elapsed_ms"])
-        except (TypeError, ValueError):
-            pass
-    return None
+    if not isinstance(timings, dict):
+        return None
+    raw = timings.get(key)
+    if raw is None:
+        return None
+    try:
+        number = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number < 0:
+        return None
+    return number
 
 
 def _percentile(values: list[float], pct: float) -> float | None:
@@ -80,6 +105,15 @@ def _percentile(values: list[float], pct: float) -> float | None:
     if f == c:
         return ordered[f]
     return ordered[f] + (ordered[c] - ordered[f]) * (k - f)
+
+
+def _latency_summary(values: list[float], *, metric: str) -> dict:
+    return {
+        "metric": metric,
+        "p50": _percentile(values, 0.5),
+        "p95": _percentile(values, 0.95),
+        "count": len(values),
+    }
 
 
 def main() -> int:
@@ -117,8 +151,12 @@ def main() -> int:
     except Exception as exc:
         health_new = {"error": str(exc)}
 
-    latencies_old: list[float] = []
-    latencies_new: list[float] = []
+    http_latencies_old: list[float] = []
+    http_latencies_new: list[float] = []
+    decode_old: list[float] = []
+    decode_new: list[float] = []
+    predict_old: list[float] = []
+    predict_new: list[float] = []
     errors_old = errors_new = empty_old = empty_new = 0
     measured = 0
 
@@ -152,21 +190,31 @@ def main() -> int:
                         continue
                     measured += 1
                     ok = isinstance(response, dict) and response.get("success") is True
-                    latency = _latency_ms(response)
+                    client_ms = _client_elapsed_ms(response) if isinstance(response, dict) else None
+                    decode_ms = _server_timing_ms(response, "decode_ms") if isinstance(response, dict) else None
+                    predict_ms = _server_timing_ms(response, "predict_and_convert_ms") if isinstance(response, dict) else None
                     if side == "old":
                         if ok:
                             if not (response.get("lines") or []):
                                 empty_old += 1
-                            if latency is not None:
-                                latencies_old.append(latency)
+                            if client_ms is not None:
+                                http_latencies_old.append(client_ms)
+                            if decode_ms is not None:
+                                decode_old.append(decode_ms)
+                            if predict_ms is not None:
+                                predict_old.append(predict_ms)
                         else:
                             errors_old += 1
                     else:
                         if ok:
                             if not (response.get("lines") or []):
                                 empty_new += 1
-                            if latency is not None:
-                                latencies_new.append(latency)
+                            if client_ms is not None:
+                                http_latencies_new.append(client_ms)
+                            if decode_ms is not None:
+                                decode_new.append(decode_ms)
+                            if predict_ms is not None:
+                                predict_new.append(predict_ms)
                         else:
                             errors_new += 1
 
@@ -181,20 +229,16 @@ def main() -> int:
         "health_old": health_old,
         "health_new": health_new,
         "old": {
-            "success_latency_ms": {
-                "p50": _percentile(latencies_old, 0.5),
-                "p95": _percentile(latencies_old, 0.95),
-                "count": len(latencies_old),
-            },
+            "success_latency_ms": _latency_summary(http_latencies_old, metric="client_http_roundtrip_ms"),
+            "server_decode_ms": _latency_summary(decode_old, metric="ocr_service_decode_ms"),
+            "server_predict_and_convert_ms": _latency_summary(predict_old, metric="ocr_service_predict_and_convert_ms"),
             "empty_success": empty_old,
             "errors": errors_old,
         },
         "new": {
-            "success_latency_ms": {
-                "p50": _percentile(latencies_new, 0.5),
-                "p95": _percentile(latencies_new, 0.95),
-                "count": len(latencies_new),
-            },
+            "success_latency_ms": _latency_summary(http_latencies_new, metric="client_http_roundtrip_ms"),
+            "server_decode_ms": _latency_summary(decode_new, metric="ocr_service_decode_ms"),
+            "server_predict_and_convert_ms": _latency_summary(predict_new, metric="ocr_service_predict_and_convert_ms"),
             "empty_success": empty_new,
             "errors": errors_new,
         },

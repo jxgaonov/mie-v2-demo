@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "rules_version": "field-semantics-2026-12-08-v9",
+  "rules_version": "field-semantics-2026-12-09-v10",
   "roles": [
     {
       "key": "material_name",
@@ -95,7 +95,12 @@
     {
       "key": "phone",
       "kind": "boundary",
-      "aliases": ["联系电话", "电话", "Tel"]
+      "aliases": ["生产商联系方式", "联系电话", "联系方式", "电话", "Tel"]
+    },
+    {
+      "key": "storage_condition",
+      "kind": "observation",
+      "aliases": ["贮存条件", "储藏条件", "存储条件"]
     },
     {
       "key": "address",

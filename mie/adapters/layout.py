@@ -1,11 +1,14 @@
-"""CPU 版式模型。进程内复用会话；加载失败不阻止收图。"""
+"""版式模型（ONNX 或 NPZ）。进程内复用会话；加载失败不阻止收图。"""
 
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from pathlib import Path
+
+_logger = logging.getLogger(__name__)
 
 import numpy as np
 
@@ -119,25 +122,41 @@ class LayoutEngine:
                 self.reason = problem
                 return
             if model_path.suffix.lower() == ".onnx":
-                import onnxruntime as ort
+                from mie.adapters.ort_session import (
+                    OnnxContractError,
+                    layout_session_options,
+                    log_onnx_session_ready,
+                    open_onnx_inference_session,
+                )
 
-                options = ort.SessionOptions()
-                options.intra_op_num_threads = 1
-                options.inter_op_num_threads = 1
-                self._session = ort.InferenceSession(str(model_path), sess_options=options, providers=["CPUExecutionProvider"])
-                names = {item.name for item in self._session.get_inputs()}
-                if not {"label_image", "ocr_map"} <= names:
-                    self.reason = "LAYOUT_RELEASE_UNAVAILABLE"
-                    self._session = None
-                    return
+                blank = np.zeros((1, 1, 128, 256), np.float32)
+
+                def _warmup(session) -> None:
+                    names = {item.name for item in session.get_inputs()}
+                    if not {"label_image", "ocr_map"} <= names:
+                        raise OnnxContractError("版式 ONNX 输入名与清单不一致")
+                    session.run(None, {"label_image": blank, "ocr_map": blank})
+
+                opened = open_onnx_inference_session(
+                    model_path,
+                    device_mode=getattr(self.settings, "layout_device", "cpu") or "cpu",
+                    cuda_device_id=int(getattr(self.settings, "onnx_cuda_device_id", 0) or 0),
+                    sess_options=layout_session_options(),
+                    model_kind="layout",
+                    warmup=_warmup,
+                )
+                self._session = opened.session
+                log_onnx_session_ready(opened)
             else:
                 self._weights = load_weights(model_path)
+                _logger.info("layout_backend_ready kind=layout backend=npz requested_device=n/a")
             self.release_id = manifest.get("release_id")
             self.model_sha256 = manifest.get("model_sha256")
             self.ready = True
             self.reason = None
-            blank = np.zeros((1, 1, 128, 256), np.float32)
-            self._execute(blank, blank)
+            if self._weights is not None:
+                blank = np.zeros((1, 1, 128, 256), np.float32)
+                self._execute(blank, blank)
         except Exception:
             self.ready = False
             self._session = None

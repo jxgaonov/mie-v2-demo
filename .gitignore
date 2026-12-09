@@ -12,3 +12,7 @@ models/*.onnx
 .vscode/
 .tmp-ui/
 tests/
+
+# 本地 OCR 耗时排查（compare_ocr 输出与临时 ROI，勿提交）
+ocr-bench-rois/
+ocr-bench-result*/

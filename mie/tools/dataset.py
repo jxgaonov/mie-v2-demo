@@ -456,8 +456,13 @@ def _run_ocr(roi, raw_to_roi, roi_to_raw, *, reader, ocr_url: str):
 
     from mie.adapters import _call_ocr_http
 
-    settings = SimpleNamespace(ocr_base_url=ocr_url, demo_stage_budget_ms=30_000)
-    blocks, notes = _call_ocr_http(settings, roi, roi_to_raw)
+    settings = SimpleNamespace(
+        ocr_base_url=ocr_url,
+        demo_stage_budget_ms=30_000,
+        ocr_http_jpeg_quality=85,
+        ocr_http_transport="binary",
+    )
+    blocks, notes, _timings = _call_ocr_http(settings, roi, roi_to_raw)
     failed = any((item.get("code") == "OCR_ENGINE_ERROR") for item in notes or [])
     return blocks or [], notes or [], "FAILED" if failed else "OK"
 

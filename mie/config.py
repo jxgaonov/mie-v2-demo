@@ -58,6 +58,9 @@ class Settings:
     ocr_device: str = "cpu"
     vlm_device: str = "gpu"
     detect_device: str = "gpu"
+    detector_device: str = "cpu"
+    layout_device: str = "cpu"
+    onnx_cuda_device_id: int = 0
     inline_runner: bool = False
     ocr_base_url: str = "http://192.168.2.33:8219"
     vlm_base_url: str = "http://192.168.2.33:11434"
@@ -83,6 +86,8 @@ class Settings:
     layout_manifest: Path = field(default_factory=lambda: PROJECT_ROOT / "models" / "layout.manifest.json")
     layout_max_ms: int = 50
     ocr_signature: str = ""
+    ocr_http_jpeg_quality: int = 85
+    ocr_http_transport: str = "binary"
     uie_base_url: str = ""
     parseq_base_url: str = ""
     field_semantics: Path = field(default_factory=lambda: PROJECT_ROOT / "config" / "field_semantics.json")
@@ -94,6 +99,13 @@ class Settings:
         layout_mode = os.environ.get("MIE_LAYOUT_MODE", "off").strip().lower()
         if layout_mode not in {"off", "shadow", "enforce"}:
             layout_mode = "off"
+        ocr_http_transport = os.environ.get("MIE_OCR_HTTP_TRANSPORT", "binary").strip().lower()
+        if ocr_http_transport not in {"binary", "json"}:
+            ocr_http_transport = "binary"
+        from mie.adapters.ort_session import onnx_device_mode_from_env
+
+        detector_device = onnx_device_mode_from_env("MIE_DETECTOR_DEVICE", default="cpu")
+        layout_device = onnx_device_mode_from_env("MIE_LAYOUT_DEVICE", default="cpu")
         return cls(
             data_dir=root,
             db_path=Path(os.environ.get("MIE_DB_PATH", root / "mie.sqlite")),
@@ -141,9 +153,14 @@ class Settings:
             layout_manifest=Path(os.environ.get("MIE_LAYOUT_MANIFEST", PROJECT_ROOT / "models" / "layout.manifest.json")),
             layout_max_ms=_int("MIE_LAYOUT_MAX_MS", 50),
             ocr_signature=os.environ.get("MIE_OCR_SIGNATURE", ""),
+            ocr_http_jpeg_quality=_int("MIE_OCR_HTTP_JPEG_QUALITY", 85),
+            ocr_http_transport=ocr_http_transport,
             uie_base_url=os.environ.get("MIE_UIE_BASE_URL", ""),
             parseq_base_url=os.environ.get("MIE_PARSEQ_BASE_URL", ""),
             field_semantics=Path(os.environ.get("MIE_FIELD_SEMANTICS", PROJECT_ROOT / "config" / "field_semantics.json")),
+            detector_device=detector_device,
+            layout_device=layout_device,
+            onnx_cuda_device_id=_int("MIE_ONNX_CUDA_DEVICE_ID", 0),
         )
 
     def detector_pair(self) -> tuple[Path, Path]:

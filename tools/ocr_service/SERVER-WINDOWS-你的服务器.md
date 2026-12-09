@@ -63,6 +63,9 @@ cd D:\soft\paddleocr3.8.0
 ```
 MIE_OCR_BASE_URL=http://192.168.2.33:8219
 MIE_OCR_SIGNATURE=paddleocr-3.8.0-v6-small-cpu-r1
+MIE_OCR_HTTP_TRANSPORT=binary
+
+工位 MIE 默认以 **JPEG 二进制** `POST /api/ocr`（无 Base64 JSON）；需将本目录更新版 `ocr_service.py` 同步到服务器并重启 8219 服务后生效。未升级前 MIE 会自动回退 JSON。
 ```
 
 旧线不变：`http://192.168.2.33:8199` + `paddleocr-site-v1`。

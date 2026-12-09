@@ -15,6 +15,9 @@ if not defined OCR_ENABLE_MKLDNN set "OCR_ENABLE_MKLDNN=1"
 if not defined OCR_ENGINE set "OCR_ENGINE=paddle_static"
 if not defined OCR_DEVICE set "OCR_DEVICE=cpu"
 
+rem 可选代表性预热图（png/jpg）：OCR_WARMUP_IMAGE=单文件 或 OCR_WARMUP_DIR=目录；默认可放 warmup\ 下
+if not defined OCR_WARMUP_DIR set "OCR_WARMUP_DIR=%~dp0warmup"
+
 rem 若资源管理器双击找不到解释器，可取消下一行注释并填入本机路径：
 rem set "OCR_PYTHON=D:\OCR\.venv\Scripts\python.exe"
 
